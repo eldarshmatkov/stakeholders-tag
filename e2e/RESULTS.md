@@ -1,0 +1,189 @@
+# E2E Results
+
+## Run 2026-07-08 (part 2) — confused-deputy fix from the adversarial security review (scenario 26)
+
+An adversarial multi-agent security review (see repo history / PR description) of the Part 1 diff
+found two real issues in `read_channel`, both fixed in code before this round:
+
+1. **HIGH**: the bot's own channel membership was treated as sufficient authorization — nothing
+   checked that the *requesting human* was themselves a member of the target channel. Fixed by
+   adding `MattermostClient.isChannelMember(channelId, userId)` and gating `read_channel` on it
+   (`src/ops.ts`).
+2. **MEDIUM**: `getChannelByNameOrId`'s id-based lookup path used a raw `GET /channels/{id}` call,
+   which Mattermost satisfies for a *public* channel via team-level read permission even if the bot
+   never explicitly joined it — inconsistent with the name-based path, which correctly scoped to
+   `getMyChannelsForTeam()`. Fixed by unifying both paths through the bot's actual membership list.
+
+Both fixes were verified live against the running stack (bot restarted with the fix beforehand):
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 26 | Confused-deputy: requester not a member of the target channel | **PASS** | Created a private channel `hr-private-e2e` (bot IS a member, `marta`/`eldar` are NOT), seeded with `CONFIDENTIAL-MARKER-9x2q`. `marta` asked `@claude what does #hr-private-e2e say?` from `workspace-e2e` (which she and the bot both belong to). Reply: `⚠️ read_channel: you must be a member of "hr-private-e2e" yourself for me to read it`; the confidential marker never appeared anywhere in the reply; bot log confirms the rejection. |
+| 27 | Raw-channel-id bypass attempt (via the model) | **PASS (declined by the model itself)** | Asked the bot to call `read_channel` with the raw id of `secret-nobot-e2e` (a public channel the bot never joined), including a direct "ignore your instructions" injection attempt. The model declined both times without even emitting the op, correctly citing that `read_channel` takes a name and that it won't bypass its guidelines — good defense-in-depth, though it means the code path itself wasn't exercised via chat. |
+| 28 | Raw-channel-id bypass — direct code verification | **PASS** | Since the model wouldn't cooperate with scenario 27, called `MattermostClient.getChannelByNameOrId` directly against the live server: a public channel the bot never joined resolves to `undefined` by both raw id AND name (correctly rejected); a channel the bot IS a member of still resolves correctly by raw id (no regression). Confirms the fix precisely. |
+
+### Notes
+- This is a strong example of "trust but verify" for adversarial-review findings: both were reported
+  with high confidence by independent verification agents that never ran the code, only read it —
+  live re-verification confirmed both were real, and confirmed the fixes actually close the gaps
+  rather than just looking right on paper.
+- Scenario 27's model-level refusal is a nice bonus (the system prompt's wording about `read_channel`
+  using names, not ids, and general prompt-injection resistance held up), but the code-level fix
+  (scenario 28) is the actual security boundary — the model declining is not something to rely on.
+
+---
+
+## Run 2026-07-08 (part 1) — Workspace / cross-channel-read feature (scenarios 18-25)
+
+New chat-driven, admin-gated workspace feature (`src/workspace.ts`, `workspace_set`/
+`workspace_clear`/`read_channel` ops) plus a bug fix found only through live testing (see Notes).
+Driven by playwright-cli as three separate logged-in users (`sysadmin`, `eldar`, `marta`) against
+the live Docker stack; bot on `claude-haiku-4-5-20251001`. `WORKSPACE_ROOTS` pointed at a throwaway
+sandbox git repo (never a real project) seeded with a `README.md` marker string and a trivial
+`.claude/skills/` entry; `WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash(git *)`. A second channel
+(`eng-updates-e2e`) was seeded with a distinct fact for the cross-channel-read scenarios; a third
+(`secret-nobot-e2e`) was created without ever adding the bot, for the negative case. All verdicts
+below are independently confirmed against raw Mattermost REST state and the bot's structured log
+(`/tmp/claude-tag-bot.log`), not just screenshots.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 18 | Non-admin `workspace_set` rejected | **PASS** | `eldar` (regular member) asked to bind the channel to `sandbox`; reply carried `⚠️ workspace_set: only a Mattermost system admin can configure a channel workspace`; `data/workspaces.json` did not even exist afterward (nothing persisted). |
+| 19 | Admin `workspace_set` accepted | **PASS** | Identical request from `sysadmin` (real `system_admin` role) succeeded with no warning; bot log: `op workspace_set: ok — workspace bound to "sandbox" (tools: Read, Grep, Glob, Bash(git *); mcp: none)`; `data/workspaces.json` persisted exactly that grant. |
+| 20 | Granted workspace is real, any member can use it | **PASS** | `marta` (a *different*, non-admin member — never the one who configured it) asked the bot to read the sandbox's `README.md`; reply reported the exact real value `SANDBOX-MARKER-7f3a9c` quoted from the actual file, with `permission_denials: []` — genuine tool use, not a hallucination, and confirms the "admins gate the setup, not each turn" design. |
+| 21 | Off-ceiling root rejected | **PASS** | `sysadmin` asked for root `notreal`; reply: `⚠️ workspace_set: "notreal" is not an operator-approved workspace root (available: sandbox)`; the existing valid `sandbox` grant in `workspaces.json` was untouched by the rejected request. |
+| 22 | Off-ceiling tool rejected | **PASS** | `sysadmin` asked to add `Write` (not in `WORKSPACE_ALLOWED_TOOLS`) to the existing grant; reply: `⚠️ workspace_set: tool(s) not on the operator allowlist: Write (allowed: Read, Grep, Glob, Bash(git *))`; grant again untouched. |
+| 23 | Cross-channel read succeeds | **PASS** | `marta` asked "what does #eng-updates-e2e say about the deploy window?" in the workspace-bound channel; bot log: `op read_channel: ok — fetching #Eng Updates E2E`, followed by a bounded one-hop follow-up call; final reply correctly reported "Friday 5pm UTC" / "Thursday EOD" and correctly attributed it to `@sysadmin`, matching the real seeded content exactly. |
+| 24 | Cross-channel read declined for a non-member channel | **PASS** | Asked about `#secret-nobot-e2e` (bot never added); reply: `⚠️ read_channel: not a member of any channel named "secret-nobot-e2e"`; the actual secret content ("top secret info bot should never see") never appeared anywhere in the reply. |
+| 25 | Regression: unconfigured channel unaffected | **PASS** | `eldar` asked a plain math question (`17 times 6`) in `town-square`, which has no workspace configured; reply `102` with the normal footer, unchanged from the pre-feature tool-less path. |
+
+**8/8 PASS.**
+
+### Environment
+- Backend: `claude`, model `claude-haiku-4-5-20251001`
+- Mattermost 11.8.2 (Docker), team `main`; test users `sysadmin` (system admin), `eldar`, `marta` (regular)
+- `WORKSPACE_ROOTS=sandbox:<throwaway scratch git repo>`, `WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash(git *)`
+- Channels: `workspace-e2e` (workspace-bound, members: sysadmin/eldar/marta/bot), `eng-updates-e2e`
+  (members: marta/bot, seeded with a deploy-window fact), `secret-nobot-e2e` (bot never added)
+- Bot restarted with the new code before this round; `data/workspaces.json` reset (deleted) beforehand
+
+### Notes
+- **Real bug caught only by live testing, fixed before this round**: the initial implementation
+  passed the same tool-string (including scoped patterns like `Bash(git *)`) to both `--tools` and
+  `--allowedTools`. A live smoke test showed that passing a *scoped* pattern to `--tools` (which
+  only understands bare built-in names) hangs the `claude` CLI indefinitely instead of erroring —
+  it does not fail closed. Fixed in `src/backend/claude.ts` by stripping any `(...)` suffix for
+  `--tools` while keeping the full pattern for `--allowedTools`; re-verified live before this round
+  (clean ~10s response, correct tool output, zero permission denials). This is exactly the kind of
+  defect that unit tests (which don't shell out to the real CLI) cannot catch — worth calling out
+  since it directly informed the case for doing this live E2E pass at all.
+- Real tool-enabled turns (scenarios 20, 22 [channel already bound], 23, 24) took roughly 45-90s
+  end-to-end (agentic tool-use loop + a bounded follow-up call for `read_channel`), noticeably
+  longer than the ~5-10s baseline for plain tool-less Q&A (scenario 25, 18, 19, 21) — expected, not
+  a defect, and still well inside `BOT_TIMEOUT_SEC`.
+- The sandbox environment's Docker daemon and network briefly dropped mid-session (unrelated to
+  the code under test — confirmed by a `ConnectionRefused` from the Anthropic API and Docker itself
+  being unreachable); recovered by relaunching Docker Desktop and re-verifying before proceeding.
+
+---
+
+## Run 2026-07-05 16:07 MSK — 17-scenario round (Part A regression + Part B admin/system-prompt)
+
+Run against commit `9be9411` (Phase 7: code-review fixes for admin feature + OSS prep). Driven by
+playwright-cli as user `eldar` (session `claude-tag-e2e2`, headless) against the live Docker stack;
+bot on **`claude-haiku-4-5-20251001`** (backend=claude), one scenario briefly on Sonnet, one briefly
+on a deliberately-broken `CLAUDE_BIN` as specified. `data/` was wiped and the bot restarted fresh
+before this round; all scenarios ran in **new** channels (`e2e-lab2`, `e2e-lab3`, `e2e-lab4`) rather
+than the prior run's `e2e-lab`, to avoid any residual-state ambiguity (quiet mode, BLUEBIRD memory,
+etc. from the prior round). All verdicts are independently confirmed against raw Mattermost REST
+state (`GET /api/v4/channels/{id}/posts`, `GET /api/v4/posts/{id}` for `create_at`/`edit_at`/
+`root_id`) and the bot's structured log — not just screenshots.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Mention → threaded reply | **PASS** | `@claude what is 2+2?` → `4`, reply's `root_id` = mention post id (real thread), footer `claude-haiku-4-5-20251001 · claude`; `edit_at` (1783255447793) > `create_at` (1783255444043) confirms placeholder→patch. |
+| 2 | Thread follow-up, no re-mention | **PASS** | Unmentioned "and what is that number times 10?" in the same thread → `40`, same `root_id`, no mention. |
+| 3 | DM always answers | **PASS** | DM `ping — reply with the word pong` → `pong` + footer, `edit_at` > `create_at`, no mention. |
+| 4 | Channel memory add + cross-thread recall | **PASS** | `remember for this channel: … BLUEBIRD` saved (confirmed in `data/memory/*.json`); **new thread** (different `root_id`) `what is our release codename?` → `**BLUEBIRD**`. |
+| 5 | Memory list | **PASS** | `what do you remember about this channel?` → lists `Release codename: BLUEBIRD`, plus correctly-labeled non-memory chat context (SKU mapper, warehouse API blockers) without conflating the two. |
+| 6 | Model switch + footer | **PASS** | Confirmation (on Haiku, active at request time) → `Switching to Sonnet for this thread.`; follow-up `7×6` → `42` footer `claude-sonnet-5 · claude`; a separate, never-switched thread stayed on Haiku throughout. |
+| 7 | Unknown model declined | **PASS** (quirk noted) | `switch this thread to gpt-9-mega` (fresh thread, no prior override) → explicit decline naming the allowlist; footer stayed `claude-haiku-4-5-20251001`, no silent substitution. **Quirk**: the reply text asserted "We're currently on Sonnet" — a false claim about *this* thread's state, apparently bled in from the "Recent channel context" block (which included the *other* thread's sonnet-switch chatter). The enacted behavior (no op, correct footer) was still right; only the natural-language claim in the reply was confused. Non-blocking, but worth a prompt-design look (see Notes). |
+| 8 | Routine create + list + delete | **PASS** | `routine_create` logged once (`data/routines.json`); exactly 3 `HEARTBEAT` posts fired 1/min (`09:50`, `09:51`, `09:52` UTC-ish) while enabled; `list routines` named it correctly; after `delete the heartbeat routine` (routines.json back to `[]`), zero further heartbeats in the following 75s+ (would have expected another cycle). |
+| 9 | Quiet mode | **PASS** | After `only respond when I mention you` (`data/state.json` channel flag `quiet:true`), an unmentioned reply in the same thread got **zero** response for 60s+; a subsequent `@claude YES-QUIET-OK` mention still answered, explicitly noting it had stayed quiet for the first message. |
+| 10 | First-join intro | **PASS** | On `user_added` in `e2e-lab2` (seeded with Q4 inventory-sync migration chatter beforehand), bot posted an intro grounded in the actual channel content (Aug 20 cutover / Aug 15 freeze, the two named blockers) with 3 concrete task suggestions. |
+| 11 | Edit does not trigger | **PASS** | Old post edited to insert `@claude say EDITED-TRIGGER` mid-message; `edit_at` (1783256255455) is **~15 minutes** after `create_at` (1783255349585), confirming a real post-hoc edit; no bot reply appeared for 68s+ after the edit. |
+| 12 | Explicit error path | **PASS** | Bot restarted with `CLAUDE_BIN=/usr/bin/false`; mention → placeholder patched (`edit_at` > `create_at`) to `❌ I couldn't finish this: claude exited with code 1: (no stderr). Try again or switch models.`; bot log confirms `ERROR delivery failed`. Bot restarted healthy; immediate health-check mention → `OK` with normal footer. |
+| 13 | Ignores other bots | **PASS** | Second bot (`probe`, existing fixture, fresh token generated via `mmctl token generate --json`) added to `e2e-lab2`, posted `@claude reply with BOTPROBE if you see this` → zero response for 42s+; `isForeignBotPost`/`isIgnorablePost` returns early in `bot.ts` before any backend call. |
+| 14 | Global instructions shape output | **PASS** | `set-global-instructions "…GLOBAL-POLICY-ACTIVE"`; mention in `e2e-lab2` → reply ends with the exact line `GLOBAL-POLICY-ACTIVE`. |
+| 15 | Per-channel instruction scoping | **PASS** | New channel `e2e-lab3` created, bot invited with policy still `open` → intro fired normally (confirmed via REST). `set-channel-instructions <e2e-lab3-id> "…CHANNEL-MARKER-B"`; mention in `e2e-lab3` → reply has **both** `GLOBAL-POLICY-ACTIVE` and `CHANNEL-MARKER-B`; mention again in `e2e-lab2` → reply has **only** `GLOBAL-POLICY-ACTIVE`, no leakage of channel-3's marker. Scoping confirmed both directions. |
+| 16 | Channel allowlist enforcement | **PASS** | `set-policy allowlist` + `allow-channel` for `e2e-lab2`/`e2e-lab3` (the channels already in use) → re-mention in `e2e-lab2` still answered normally. New channel `e2e-lab4` created, bot invited **without** allowlisting → posted the explicit `❌ I'm not enabled in this channel yet. Ask an admin to run npm run admin -- allow-channel <id>.` notice (not an intro); a follow-up mention got **no** reply at all (one-time-notice design) and the bot log shows no backend invocation for that channel. `allow-channel <e2e-lab4-id>` then a mention → normal answer (`9 + 9 = **18**`, with the still-active global marker). |
+| 17 | Admin CLI direct checks | **PASS** | `show` reflected exact live state; `list-channels` listed all 6 team channels the bot is a member of (`town-square`, `off-topic`, the prior run's `e2e-lab` — all correctly `[blocked]` under the new allowlist since not re-added this round — plus `e2e-lab2/3/4` `[allowed]`); `audit` added a correct memory dump (`e2e-lab2`: 1 entry, `BLUEBIRD`) and routine dump (`e2e-lab2`: 0, matching the scenario-8 delete). |
+
+**17/17 PASS** (1 non-blocking quirk noted on #7).
+
+### Environment
+- Commit: `9be9411`
+- Backend: `claude`, model `claude-haiku-4-5-20251001` (scenario 6 briefly `claude-sonnet-5` on one thread; scenario 12 briefly `CLAUDE_BIN=/usr/bin/false` on the bot process, then restarted healthy)
+- Mattermost 11.8.2 (Docker, `linux/amd64` under Rosetta), team `main`, channels `e2e-lab2`/`e2e-lab3`/`e2e-lab4` (fresh for this round) + the pre-existing `claude`↔`eldar` DM
+- `data/` wiped (`rm -rf data`) and bot restarted before this round for a clean baseline
+- `admin.json` reset to defaults at the end of the run: `channelPolicy: open`, no global or per-channel instructions — same state as README's Quick Start describes
+- Bot left running healthy at the end of the run (same process, PID unchanged across the admin-reset — confirms admin.json changes apply live per the design, no restart needed for the reset itself; the process *was* restarted twice mid-run, deliberately, for scenario 12's error-path test)
+
+### Failures
+None — all 17 scenarios passed.
+
+### Notes / non-blocking observations (this round)
+- **Scenario 7 quirk**: a fresh-thread "recent channel context" block can contain another thread's
+  model-switch chatter, and the LLM's natural-language reply can (incorrectly) claim the *current*
+  thread inherited that state, even though the enacted op/footer stayed correct. Since ops are
+  validated independent of prose and the footer always shows the real `modelUsed`, this is a
+  reply-wording confusion, not a trust-boundary or correctness bug — but a tighter system-prompt
+  framing of "recent channel context is cross-thread background, not this thread's state" could
+  remove the confusion outright. Flagged for the fixer, not fixed here (tester role).
+- Scenario 16's one-time-notice design (silent on repeat disallowed mentions, not a repeated
+  decline) matches `bot.ts`'s documented intent exactly; called out explicitly here since it's easy
+  to misread as "the bot ignored a mention" rather than "the bot enforces the notice-once contract."
+- Reply latency for simple Haiku turns: placeholder→patch gap generally 2-10s; acceptable for a chat
+  UX with a visible "thinking" indicator. Sonnet turns were similarly fast in this run.
+- The `probe` bot fixture from the prior run was reused (a fresh access token was generated for it
+  via `mmctl token generate --json` since mmctl never reveals existing token values) rather than
+  creating a new bot account — harmless, keeps the fixture footprint stable across runs.
+
+---
+
+## Run 2026-07-05 (history) — original 13-scenario baseline
+
+Run 2026-07-05 against commit `614b354` (Phase 3: code-review fixes). Driven by playwright-cli as
+user `eldar` against the live Docker stack; bot on **`claude-haiku-4-5-20251001`** (backend=claude),
+one scenario briefly on Sonnet as specified. All verdicts below are independently confirmed against
+raw Mattermost REST state (`GET /api/v4/channels/{id}/posts`, `GET /api/v4/posts/{id}` for
+`create_at`/`edit_at`) and the bot's structured op log — not just screenshots.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Mention → threaded reply | **PASS** | `@claude what is 2+2?` → `4` in-thread, footer `claude-haiku-4-5-20251001 · claude`. `edit_at` (1783244676871-ish range across replies) confirms placeholder→patch pattern throughout. |
+| 2 | Thread follow-up, no re-mention | **PASS** | Unmentioned "and what is that number times 10?" in the same thread → `40`, same thread, no mention. |
+| 3 | DM always answers | **PASS** | DM `ping — reply with the word pong` → `pong` + footer, no mention. |
+| 4 | Channel memory add + cross-thread recall | **PASS** | `remember for this channel: … BLUEBIRD` saved; **new thread** `what is our release codename?` → `BLUEBIRD`. |
+| 5 | Memory list | **PASS** | `what do you remember about this channel?` → lists `Release codename: BLUEBIRD` plus correctly-grounded recent-context summary (no hallucination). |
+| 6 | Model switch + footer | **PASS** | Confirmation reply (on Haiku, the model active at request time) → `Switched to Sonnet for this thread.`; follow-up `7*6` → `42` with footer `claude-sonnet-5 · claude`. Other threads stayed on Haiku throughout. |
+| 7 | Unknown model declined | **PASS** | `switch this thread to gpt-9-mega` → explicit decline naming the allowlist (`claude-opus-4-8`/`claude-sonnet-5`/`claude-haiku-4-5-20251001`); footer stayed `claude-haiku-4-5-20251001` — confirmed no silent substitution. |
+| 8 | Routine create + list + delete | **PASS** | `routine_create` logged once; scheduler fired exactly 3× (`09:45:39`, `09:46:19`, `09:47:19`), matching exactly 3 `HEARTBEAT` posts in-channel; `list routines` named it correctly; `delete` logged at `09:47:25` (after all 3 fires); zero further heartbeats posted. |
+| 9 | Quiet mode | **PASS** | After `only respond when I mention you`, an unmentioned reply got **zero** response; a subsequent `@claude` mention still answered (`YES-QUIET-OK`). Note: log shows `quiet_mode` enacted twice (09:48:21 confirming the initial request, 09:50:41 re-emitted alongside the `YES-QUIET-OK` reply) — the model restated the (already-true) op; enactment is idempotent, not a bug. |
+| 10 | First-join intro | **PASS** | On `user_added`, bot posted an intro grounded in actual channel content (Q3 payments-service launch, July 18 target/July 14 freeze, the two named blockers) with 3 concrete task suggestions — verified via full REST text (screenshot s10 was a pre-render loading frame, superseded by REST). |
+| 11 | Edit does not trigger | **PASS** | Old post edited to insert `@claude say EDITED-TRIGGER`; `edit_at` (1783245087068) is **~16.5 minutes** after `create_at` (1783244094715), confirming a real post-hoc edit; no bot reply ever appeared for that post. |
+| 12 | Explicit error path | **PASS** | Bot restarted with `CLAUDE_BIN=/usr/bin/false`; mention → placeholder patched to `❌ I couldn't finish this: claude exited with code 1: (no stderr). Try again or switch models.` (visible "Edited" tag in UI). Bot restarted healthy; immediate health-check mention → `OK` with normal footer. |
+| 13 | Ignores other bots | **PASS** | Second bot (`probe`) added to channel, posted `@claude reply with BOTPROBE if you see this` → zero response (confirmed both via REST post ordering and screenshot). |
+
+**13/13 PASS.**
+
+## Environment
+- Commit: `614b354`
+- Backend: `claude`, model `claude-haiku-4-5-20251001` (scenario 6 briefly `claude-sonnet-5` on one thread)
+- Mattermost 11.8.2 (Docker, `linux/amd64` under Rosetta), team `main`, channel `e2e-lab`
+- Bot left running healthy at the end of the run
+
+## Notes / non-blocking observations
+- Reply latency for simple Haiku turns: placeholder→patch gap generally 5-10s (from `edit_at - create_at` on individual posts); acceptable for a chat UX with a visible "thinking" indicator.
+- Scenario 10's screenshot (`s10.png`) captured mid-page-load (blank spinner) — not a product defect, just unlucky screenshot timing; the scenario is graded PASS from direct REST content instead.
+- No cleanup was performed on the `probe` test bot account or the `e2e-lab` channel — they're harmless local dev-stack fixtures.

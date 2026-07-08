@@ -1,0 +1,218 @@
+// Configuration: tiny hand-rolled .env loader + typed config from process.env.
+// No secrets in code — BOT_TOKEN must come from the environment.
+
+import { readFileSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import type { LogLevel } from "./log.ts";
+import type { AdminBootstrap } from "./admin.ts";
+
+export type BackendName = "claude" | "opencode";
+
+/** Strip trailing slashes; the single base-URL normalizer (used by REST + WS). */
+export function normalizeBaseUrl(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+export interface Config {
+  mattermostUrl: string;
+  botToken: string;
+  backend: BackendName;
+  claudeBin: string;
+  claudeModel: string;
+  opencodeBin: string;
+  opencodeModel: string;
+  opencodeDataDir?: string;
+  /** The configured backend's default model (claudeModel or opencodeModel). */
+  defaultModel: string;
+  dataDir: string;
+  allowedModels: string[];
+  /** alias (lowercase) -> full model id, derived from allowedModels */
+  modelAliases: Record<string, string>;
+  botTimeoutSec: number;
+  threadWindow: number;
+  channelHistoryLimit: number;
+  logLevel: LogLevel;
+  /** First-run-only seed for DATA_DIR/admin.json; ignored once that file exists (see admin.ts). */
+  adminBootstrap: AdminBootstrap;
+  /**
+   * Operator-declared ceiling for chat-driven workspace config (src/workspace.ts): the ONLY
+   * directories/tools a `workspace_set` op may ever bind a channel to, no matter what an admin
+   * asks for in chat. Env-only (unlike admin.json) so widening it always requires a restart —
+   * the ceiling can never silently grow. Empty roots means the feature is off entirely.
+   */
+  workspaceRoots: Record<string, string>;
+  workspaceAllowedTools: string[];
+  /** Path to an operator-authored MCP server catalog JSON file; chat can only select names from it. */
+  workspaceMcpCatalogFile?: string;
+  /** Timeout ceiling for workspace-enabled (tool-using) backend calls; falls back to botTimeoutSec. */
+  workspaceTimeoutSec: number;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+/**
+ * Keys that loadDotEnv actually populated from the .env file (i.e. were absent from the real
+ * environment before load). Backend subprocesses scrub these — see src/backend/subprocess.ts —
+ * so a Bash-granted workspace can't exfiltrate operator secrets kept in .env (e.g. an opencode
+ * provider key). Keys the operator exported in their own shell are NOT recorded and NOT scrubbed
+ * (they were set deliberately and the CLI may need them). Populated once at startup.
+ */
+export const dotenvKeys = new Set<string>();
+
+/**
+ * Minimal .env loader: KEY=VALUE lines, ignores comments/blank lines,
+ * never overrides variables already present in process.env.
+ */
+export function loadDotEnv(path = ".env", env: NodeJS.ProcessEnv = process.env): void {
+  const file = resolve(path);
+  if (!existsSync(file)) return;
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    // strip one layer of matching quotes
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key !== "" && env[key] === undefined) {
+      env[key] = value;
+      dotenvKeys.add(key);
+    }
+  }
+}
+
+const DEFAULT_ALLOWED_MODELS = "claude-opus-4-8,claude-sonnet-5,claude-haiku-4-5-20251001";
+
+function intOr(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** Comma list -> trimmed, non-empty entries. */
+function splitCsv(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+}
+
+/**
+ * Parse `WORKSPACE_ROOTS` ("name:/abs/path,name2:/abs/path2") into a name->path map — the
+ * operator ceiling `workspace_set` ops are validated against (src/workspace.ts). Fails loud
+ * (ConfigError), not silently-drop, because a malformed ceiling entry is an operator mistake
+ * worth surfacing at startup, unlike a stray blank CSV entry elsewhere in this file.
+ */
+export function parseWorkspaceRoots(value: string | undefined): Record<string, string> {
+  const roots: Record<string, string> = {};
+  for (const entry of splitCsv(value)) {
+    const colon = entry.indexOf(":");
+    if (colon <= 0 || colon === entry.length - 1) {
+      throw new ConfigError(`WORKSPACE_ROOTS entry "${entry}" must look like "name:/absolute/path"`);
+    }
+    const name = entry.slice(0, colon).trim();
+    const path = entry.slice(colon + 1).trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+      throw new ConfigError(`WORKSPACE_ROOTS name "${name}" must be alphanumeric (with "_"/"-" only)`);
+    }
+    if (!path.startsWith("/")) {
+      throw new ConfigError(`WORKSPACE_ROOTS path for "${name}" must be an absolute path, got "${path}"`);
+    }
+    roots[name] = path;
+  }
+  return roots;
+}
+
+/** Build alias map: opus/sonnet/haiku -> first allowed model containing that substring. */
+export function buildAliases(allowedModels: string[]): Record<string, string> {
+  const aliases: Record<string, string> = {};
+  for (const alias of ["opus", "sonnet", "haiku"]) {
+    const hit = allowedModels.find((m) => m.toLowerCase().includes(alias));
+    if (hit !== undefined) aliases[alias] = hit;
+  }
+  return aliases;
+}
+
+export interface LoadConfigOptions {
+  /** False for admin-cli commands that only touch admin.json and never call the live Mattermost API. */
+  requireBotToken?: boolean;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfigOptions = {}): Config {
+  const requireBotToken = opts.requireBotToken ?? true;
+  const botToken = env.BOT_TOKEN ?? "";
+  if (requireBotToken && botToken.trim() === "") {
+    throw new ConfigError(
+      "BOT_TOKEN is not set. Create a bot access token in Mattermost (or run scripts/mattermost-up.sh) " +
+        "and put it in .env or the environment.",
+    );
+  }
+
+  const backendRaw = (env.BACKEND ?? "claude").toLowerCase();
+  if (backendRaw !== "claude" && backendRaw !== "opencode") {
+    throw new ConfigError(`BACKEND must be "claude" or "opencode", got "${env.BACKEND}"`);
+  }
+  const backend: BackendName = backendRaw === "opencode" ? "opencode" : "claude";
+
+  const allowedModels = splitCsv(env.ALLOWED_MODELS ?? DEFAULT_ALLOWED_MODELS);
+
+  const levelRaw = (env.LOG_LEVEL ?? "info").toLowerCase();
+  const logLevel: LogLevel =
+    levelRaw === "debug" || levelRaw === "info" || levelRaw === "warn" || levelRaw === "error"
+      ? levelRaw
+      : "info";
+
+  const claudeModel = env.CLAUDE_MODEL ?? "claude-opus-4-8";
+  const opencodeModel = env.OPENCODE_MODEL ?? "openai/gpt-5.5";
+  const botTimeoutSec = intOr(env.BOT_TIMEOUT_SEC, 300);
+
+  return {
+    mattermostUrl: normalizeBaseUrl(env.MATTERMOST_URL ?? "http://localhost:8065"),
+    botToken: botToken.trim(),
+    backend,
+    claudeBin: env.CLAUDE_BIN ?? "claude",
+    claudeModel,
+    opencodeBin: env.OPENCODE_BIN ?? "opencode",
+    opencodeModel,
+    opencodeDataDir: env.OPENCODE_DATA_DIR,
+    defaultModel: backend === "claude" ? claudeModel : opencodeModel,
+    dataDir: env.DATA_DIR ?? "./data",
+    allowedModels,
+    modelAliases: buildAliases(allowedModels),
+    botTimeoutSec,
+    threadWindow: intOr(env.THREAD_WINDOW, 50),
+    channelHistoryLimit: intOr(env.CHANNEL_HISTORY_LIMIT, 30),
+    logLevel,
+    // First-run-only convenience: seeds admin.json if it doesn't exist yet.
+    // Once admin.json exists, it is the sole source of truth (see admin.ts).
+    adminBootstrap: {
+      channelPolicy: env.CHANNEL_POLICY ?? "open",
+      allowedChannels: splitCsv(env.ALLOWED_CHANNELS),
+      allowedTeams: splitCsv(env.ALLOWED_TEAMS),
+      globalInstructions: env.GLOBAL_INSTRUCTIONS ?? "",
+    },
+    // Operator-only ceiling for chat-driven workspace config (see workspace.ts). Empty by
+    // default — the whole feature is off unless an operator explicitly declares roots.
+    workspaceRoots: parseWorkspaceRoots(env.WORKSPACE_ROOTS),
+    workspaceAllowedTools: splitCsv(env.WORKSPACE_ALLOWED_TOOLS),
+    workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
+    workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
+  };
+}

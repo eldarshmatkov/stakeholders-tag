@@ -1,0 +1,68 @@
+name: stakeholders-tag
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: stakeholders-tag-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mattermost
+      POSTGRES_USER: mmuser
+      POSTGRES_PASSWORD: mmuser_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mmuser -d mattermost"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  mattermost:
+    # Pinned for reproducibility — bump deliberately (a major bump can change mmctl/API behavior
+    # the provision script and E2E scenarios rely on).
+    image: mattermost/mattermost-team-edition:11.9
+    # mattermost-team-edition publishes amd64 ONLY (no arm64 manifest), so this pin is required,
+    # not an Apple-Silicon workaround. arm64 hosts (M-series Macs, Graviton) run it under
+    # emulation — install qemu/binfmt if `docker compose up` reports "no matching manifest".
+    platform: linux/amd64
+    container_name: stakeholders-tag-mattermost
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8065:8065"
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: postgres
+      MM_SQLSETTINGS_DATASOURCE: "postgres://mmuser:mmuser_password@postgres:5432/mattermost?sslmode=disable&connect_timeout=10"
+      MM_SERVICESETTINGS_SITEURL: http://localhost:8065
+      MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
+      MM_SERVICESETTINGS_ENABLEBOTACCOUNTCREATION: "true"
+      MM_SERVICESETTINGS_ENABLEUSERACCESSTOKENS: "true"
+      MM_TEAMSETTINGS_ENABLEOPENSERVER: "true"
+      MM_LOGSETTINGS_CONSOLELEVEL: ERROR
+    volumes:
+      - mattermost-data:/mattermost/data
+      - mattermost-logs:/mattermost/logs
+      - mattermost-config:/mattermost/config
+      - mattermost-plugins:/mattermost/plugins
+      - mattermost-client-plugins:/mattermost/client/plugins
+      - mattermost-bleve:/mattermost/bleve-indexes
+    healthcheck:
+      # The image is distroless (no /bin/sh, no curl), so CMD-SHELL/curl can
+      # never run. `mmctl --local system status` pings /api/v4/system/ping
+      # through the local-mode socket and exits non-zero until the API is up.
+      test: ["CMD", "mmctl", "--local", "system", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+
+volumes:
+  postgres-data:
+  mattermost-data:
+  mattermost-logs:
+  mattermost-config:
+  mattermost-plugins:
+  mattermost-client-plugins:
+  mattermost-bleve:

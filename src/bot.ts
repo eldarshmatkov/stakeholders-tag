@@ -1,0 +1,672 @@
+// Orchestrator: wires WebSocket events to the respond pipeline.
+//   posted      -> respond policy (DM / mention / joined thread, quiet mode)
+//                  -> typing + placeholder -> deliver(): context -> backend ->
+//                     enact ops -> patch placeholder (errors explicit)
+//   user_added  -> first-join intro grounded in recent channel history
+//   post_edited -> explicitly ignored
+// All work is serialized per thread (KeyedQueue), tracked for graceful drain
+// on shutdown, and caught up after WebSocket reconnects.
+
+import type { Config } from "./config.ts";
+import { errMessage } from "./log.ts";
+import type { Logger } from "./log.ts";
+import type { MattermostClient, MmChannel, MmPost, MmUser } from "./mattermost.ts";
+import type { StateStore, ThreadState } from "./state.ts";
+import type { MemoryStore } from "./memory.ts";
+import type { RoutineStore, Routine } from "./routines.ts";
+import type { AdminStore, AdminConfig } from "./admin.ts";
+import { resolveChannelAllowed } from "./admin.ts";
+import type { Backend, WorkspaceInvocation } from "./backend/types.ts";
+import { buildSystemPrompt, buildUserPrompt, formatTranscript, appendExternalChannelContext } from "./prompt.ts";
+import { enactOps, opWarnings } from "./ops.ts";
+import type { OpContext } from "./ops.ts";
+import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
+import { resolveWorkspace, loadMcpCatalog } from "./workspace.ts";
+import { KeyedQueue } from "./queue.ts";
+
+const PLACEHOLDER = "🤔 _Thinking…_";
+const CATCHUP_THREADS = 20;
+
+/**
+ * Channel types exempt from channelPolicy: DMs ("D") and group messages ("G")
+ * both carry no team_id and can never be meaningfully allow-listed (see
+ * MmChannel.team_id and admin-cli's collectChannelRows, which excludes both
+ * from list-channels/audit for the same reason) — so both are always allowed
+ * regardless of policy, exactly like DMs. Pure and exported for testing.
+ */
+export function isPolicyExemptChannel(channel: Pick<MmChannel, "type">): boolean {
+  return channel.type === "D" || channel.type === "G";
+}
+
+/**
+ * Case-insensitive word-boundary @mention check (pure, exported for tests).
+ * `@claude!` and trailing sentence punctuation (`@claude.`) count; longer
+ * usernames (`@claudette`, `@claude_bot`) and email-like `me@claude` do not.
+ */
+export function hasMention(message: string, username: string): boolean {
+  const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // After the name: no letter/digit, and no username separator (._-) that is
+  // itself followed by a letter/digit (i.e. we are mid-username).
+  const re = new RegExp(`(?<![A-Za-z0-9])@${escaped}(?![A-Za-z0-9]|[._-][A-Za-z0-9])`, "i");
+  return re.test(message);
+}
+
+export interface BotDeps {
+  cfg: Config;
+  mm: MattermostClient;
+  state: StateStore;
+  memory: MemoryStore;
+  routines: RoutineStore;
+  admin: AdminStore;
+  workspace: WorkspaceStore;
+  backend: Backend;
+  log: Logger;
+}
+
+export class Bot {
+  private cfg: Config;
+  private mm: MattermostClient;
+  private state: StateStore;
+  private memory: MemoryStore;
+  private routines: RoutineStore;
+  private admin: AdminStore;
+  private workspace: WorkspaceStore;
+  private backend: Backend;
+  private log: Logger;
+  private me: MmUser | null;
+  /** Per-thread serialization (F2): key = rootId, intros use channelId. */
+  private queue: KeyedQueue;
+  /** In-flight work awaited by drain() on shutdown (F6), labeled for logging. */
+  private inflight: Map<Promise<void>, string>;
+  /** ms epoch of the newest posted event seen; reconnect catch-up baseline (F7). */
+  private lastEventAt: number;
+
+  constructor(deps: BotDeps) {
+    this.cfg = deps.cfg;
+    this.mm = deps.mm;
+    this.state = deps.state;
+    this.memory = deps.memory;
+    this.routines = deps.routines;
+    this.admin = deps.admin;
+    this.workspace = deps.workspace;
+    this.backend = deps.backend;
+    this.log = deps.log;
+    this.me = null;
+    this.queue = new KeyedQueue();
+    this.inflight = new Map();
+    this.lastEventAt = 0;
+  }
+
+  /** Resolve the bot's own account; must run before events are handled. */
+  async init(): Promise<MmUser> {
+    this.me = await this.mm.getMe();
+    return this.me;
+  }
+
+  private footer(modelUsed: string): string {
+    return `\n\n---\n_🤖 ${modelUsed} · ${this.backend.name}_`;
+  }
+
+  /**
+   * requesterId is the triggering post's real author id (ground truth from the Mattermost
+   * event) — never anything the model's JSON claims. "" for routine/intro deliveries, which have
+   * no live human requester: workspace_set/workspace_clear always reject in that context (there is
+   * no one to admin-check), which is the correct, safe outcome.
+   */
+  private opContext(channelId: string, rootId: string, requesterId: string): OpContext {
+    return {
+      channelId,
+      rootId,
+      memory: this.memory,
+      state: this.state,
+      routines: this.routines,
+      allowedModels: this.cfg.allowedModels,
+      modelAliases: this.cfg.modelAliases,
+      requesterId,
+      mm: this.mm,
+      admin: this.admin,
+      workspace: this.workspace,
+      workspaceCeiling: this.ceiling(),
+    };
+  }
+
+  /** Operator ceiling for chat-driven workspace config (config.ts + the MCP catalog file, read
+   * fresh every call like admin.get() — a catalog edit applies live, no restart needed). */
+  private ceiling(): WorkspaceCeiling {
+    return {
+      roots: this.cfg.workspaceRoots,
+      allowedTools: this.cfg.workspaceAllowedTools,
+      mcpCatalog: loadMcpCatalog(this.cfg.workspaceMcpCatalogFile),
+    };
+  }
+
+  /** System-prompt context describing what's available/currently bound (see prompt.ts's Workspace section). */
+  private workspacePromptContext(channelId: string): {
+    workspaceRootNames: string[];
+    workspaceAllowedTools: string[];
+    workspaceMcpNames: string[];
+    currentWorkspace?: { rootName: string; tools: string[]; mcpServers: string[] };
+  } {
+    const ceiling = this.ceiling();
+    const stored = this.workspace.get(channelId);
+    const resolved = resolveWorkspace(stored, ceiling);
+    return {
+      workspaceRootNames: Object.keys(ceiling.roots),
+      workspaceAllowedTools: ceiling.allowedTools,
+      workspaceMcpNames: Object.keys(ceiling.mcpCatalog),
+      currentWorkspace:
+        resolved !== undefined && stored !== undefined
+          ? { rootName: stored.rootName, tools: stored.tools, mcpServers: stored.mcpServers }
+          : undefined,
+    };
+  }
+
+  /**
+   * Effective-allowed check for a channel under the CURRENT admin policy
+   * (admin.json is read fresh by default, so CLI edits apply live). Never
+   * influenced by channel content — this is the trusted-config side of the
+   * split, not an LLM-emittable op (see admin.ts / docs/DESIGN.md). Callers
+   * that already have a same-tick AdminConfig on hand (no intervening queue
+   * hop) may pass it to avoid a redundant disk read; callers separated from
+   * their next admin.get() by a per-thread queue (respond/intro builds)
+   * should NOT pass one, so that read stays fresh across the gap.
+   */
+  private isChannelAllowed(channel: MmChannel, admin: AdminConfig = this.admin.get()): boolean {
+    return resolveChannelAllowed({
+      policy: admin.channelPolicy,
+      isDm: isPolicyExemptChannel(channel),
+      channelId: channel.id,
+      teamId: channel.team_id,
+      allowedChannels: admin.allowedChannels,
+      allowedTeams: admin.allowedTeams,
+    });
+  }
+
+  /**
+   * Post the "not enabled in this channel" notice exactly once per channel
+   * (tracked via ChannelState.policyNotified), then stay silent on every
+   * subsequent disallowed message — no backend call is ever made either way.
+   */
+  private async notifyDisallowed(channelId: string): Promise<void> {
+    if (this.state.getChannel(channelId).policyNotified) return;
+    this.state.setChannelPolicyNotified(channelId);
+    await this.mm
+      .createPost({
+        channel_id: channelId,
+        message: `❌ I'm not enabled in this channel yet. Ask an admin to run \`npm run admin -- allow-channel ${channelId}\`.`,
+      })
+      .catch((err) => this.log.error("failed to post channel-not-allowed notice", err));
+  }
+
+  /** Register work for graceful shutdown; rejections stay the caller's job. */
+  private track(work: Promise<void>, label: string): Promise<void> {
+    const settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inflight.set(settled, label);
+    void settled.then(() => this.inflight.delete(settled));
+    return work;
+  }
+
+  /** Wait (bounded) for in-flight responses/routines to finish (F6). */
+  async drain(timeoutMs = 20_000): Promise<void> {
+    if (this.inflight.size === 0) return;
+    this.log.info(
+      `draining ${this.inflight.size} in-flight task(s) (max ${timeoutMs}ms): ${[...this.inflight.values()].join(", ")}`,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolveTimeout) => {
+      timer = setTimeout(resolveTimeout, timeoutMs);
+      timer.unref();
+    });
+    await Promise.race([Promise.allSettled([...this.inflight.keys()]), timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (this.inflight.size > 0) {
+      this.log.warn(`giving up on ${this.inflight.size} task(s): ${[...this.inflight.values()].join(", ")}`);
+    }
+  }
+
+  handleEvent(event: string, data: Record<string, unknown>, broadcast: Record<string, unknown>): void {
+    if (event === "posted") {
+      this.handlePosted(data).catch((err) => this.log.error("posted handler failed", err));
+    } else if (event === "user_added") {
+      this.handleUserAdded(data, broadcast).catch((err) => this.log.error("user_added handler failed", err));
+    } else if (event === "post_edited") {
+      // Edits never trigger a response and never change what was already seen.
+      this.log.debug("post_edited ignored");
+    }
+  }
+
+  /** True for posts authored by a bot other than us (or bot-flagged props). */
+  private async isForeignBotPost(post: MmPost): Promise<boolean> {
+    const me = this.me;
+    if (me === null || post.user_id === me.id) return false;
+    const props = post.props ?? {};
+    if (props.from_bot === "true" || props.from_bot === true) return true;
+    const user = await this.mm.getUser(post.user_id).catch(() => null);
+    return user?.is_bot === true;
+  }
+
+  /** True for posts we never treat as conversation: system posts + other bots'. */
+  private async isIgnorablePost(post: MmPost): Promise<boolean> {
+    if (post.type !== undefined && post.type !== "") return true;
+    return this.isForeignBotPost(post);
+  }
+
+  /** Drop system posts, other bots' posts, and (optionally) specific post ids. */
+  private async filterPosts(posts: MmPost[], excludeIds: string[]): Promise<MmPost[]> {
+    const candidates = posts.filter((p) => !excludeIds.includes(p.id));
+    const ignorable = await Promise.all(candidates.map((p) => this.isIgnorablePost(p)));
+    return candidates.filter((_, i) => !ignorable[i]);
+  }
+
+  /** Resolve unique author ids to usernames; cold-cache misses run in parallel. */
+  private async usernameMap(posts: MmPost[]): Promise<Map<string, string>> {
+    const ids = [...new Set(posts.map((p) => p.user_id))];
+    const entries = await Promise.all(
+      ids.map(async (id): Promise<[string, string]> => {
+        const u = await this.mm.getUser(id).catch(() => null);
+        return [id, u?.username ?? "unknown-user"];
+      }),
+    );
+    return new Map(entries);
+  }
+
+  private async handlePosted(data: Record<string, unknown>): Promise<void> {
+    const me = this.me;
+    if (me === null) return;
+    if (typeof data.post !== "string") return;
+    let post: MmPost;
+    try {
+      post = JSON.parse(data.post) as MmPost;
+    } catch {
+      return;
+    }
+
+    // High-water mark of seen events; catch-up only looks past this (F7).
+    if (typeof post.create_at === "number" && post.create_at > this.lastEventAt) {
+      this.lastEventAt = post.create_at;
+    }
+
+    // Ignore: own posts, other bots, system posts.
+    if (post.user_id === me.id) return;
+    if (await this.isIgnorablePost(post)) return;
+
+    const mentioned = hasMention(post.message ?? "", me.username);
+    const rootId = post.root_id !== undefined && post.root_id !== "" ? post.root_id : post.id;
+
+    try {
+      const channel = await this.mm.getChannel(post.channel_id);
+      const isDm = channel.type === "D";
+      const threadState = this.state.getThread(rootId);
+      const channelState = this.state.getChannel(post.channel_id);
+
+      // Respond policy. Quiet mode suppresses everything except explicit
+      // mentions and DMs (including joined-thread replies).
+      const triggered = isDm || mentioned || (threadState.joined && !channelState.quiet);
+      if (!triggered) return;
+
+      // Admin channel policy (F-admin): DMs are always exempt. A disallowed
+      // channel never reaches the backend; the notice fires once per channel.
+      if (!isDm && !this.isChannelAllowed(channel)) {
+        await this.notifyDisallowed(channel.id);
+        return;
+      }
+
+      // Join on mention; refresh lastActivity on every handled thread reply (F14).
+      if (mentioned || threadState.joined) this.state.setThreadJoined(rootId);
+
+      const isFreshRootMention = mentioned && !isDm && (post.root_id === undefined || post.root_id === "");
+      // Serialize per thread (F2): thread state is re-read when the task runs.
+      await this.track(
+        this.queue.run(rootId, () =>
+          this.respond(post, rootId, channel, this.state.getThread(rootId), isFreshRootMention),
+        ),
+        `respond thread=${rootId}`,
+      );
+    } catch (err) {
+      // Pre-placeholder failures: best-effort explicit error into the thread.
+      this.log.error("posted handler failed", err);
+      if (mentioned || this.state.getThread(rootId).joined) {
+        await this.mm
+          .createPost({
+            channel_id: post.channel_id,
+            root_id: rootId,
+            message: `❌ I couldn't finish this: ${errMessage(err)}. Try again or switch models.`,
+          })
+          .catch((postErr) => this.log.error("failed to post error reply", postErr));
+      }
+    }
+  }
+
+  /**
+   * The one delivery pipeline (F5): build context, call the backend, enact
+   * ops, append warnings + a footer naming the model that actually answered,
+   * and hand the message to the sink. Any failure goes through the SAME sink
+   * as an explicit ❌ decline. Returns true when the reply was delivered.
+   */
+  private async deliver(args: {
+    channelId: string;
+    /** Thread root id; "" when there is no thread context (routines, intros). */
+    rootId: string;
+    /** The triggering post's real author id; "" for routine/intro deliveries (no live requester). */
+    requesterId: string;
+    model: string;
+    /** Error lead-in, e.g. `I couldn't finish this`. */
+    errorLead: string;
+    /** Optional reply prefix, e.g. the routine banner. */
+    prefix?: string;
+    build: () => Promise<{ system: string; prompt: string }>;
+    sink: (message: string) => Promise<unknown>;
+  }): Promise<boolean> {
+    try {
+      const { system, prompt } = await args.build();
+      // Resolved+ceiling-revalidated fresh every call (like admin.get()) — if the operator
+      // shrank the ceiling since this channel was configured, it silently falls back to the safe
+      // tool-less path rather than erroring (same posture as isChannelAllowed/runRoutine).
+      const resolvedWorkspace: WorkspaceInvocation | undefined = resolveWorkspace(this.workspace.get(args.channelId), this.ceiling());
+      const timeoutSec = resolvedWorkspace !== undefined ? this.cfg.workspaceTimeoutSec : this.cfg.botTimeoutSec;
+      const result = await this.backend.complete({ system, prompt, model: args.model, timeoutSec, workspace: resolvedWorkspace });
+      const outcomes = await enactOps(result.ops, this.opContext(args.channelId, args.rootId, args.requesterId));
+      for (const o of outcomes) this.log.info(`op ${o.op}: ${o.ok ? "ok" : "rejected"} — ${o.detail}`);
+
+      // Bounded one-hop follow-up for read_channel: the model had no data yet when it emitted the
+      // op, so — only on a successful resolution — run exactly one more backend call with the
+      // fetched content appended. Never chained: a second read_channel in the follow-up is simply
+      // not enacted (filtered out below), so there's no cross-channel traversal loop.
+      let finalResult = result;
+      let finalOutcomes = outcomes;
+      const readChannel = outcomes.find((o) => o.op === "read_channel" && o.ok);
+      const target =
+        readChannel !== undefined && typeof readChannel.data === "object" && readChannel.data !== null
+          ? (readChannel.data as { channelId?: unknown; channelName?: unknown })
+          : undefined;
+      if (target !== undefined && typeof target.channelId === "string" && typeof target.channelName === "string") {
+        const me = this.me;
+        const posts = await this.mm.getChannelPosts(target.channelId, this.cfg.channelHistoryLimit).catch(() => [] as MmPost[]);
+        const filtered = await this.filterPosts(posts, []);
+        const users = await this.usernameMap(filtered);
+        const externalTranscript = formatTranscript(filtered, users, me?.id ?? "");
+        const followUpPrompt = appendExternalChannelContext(prompt, target.channelName, externalTranscript);
+        const followUp = await this.backend.complete({
+          system,
+          prompt: followUpPrompt,
+          model: args.model,
+          timeoutSec,
+          workspace: resolvedWorkspace,
+        });
+        const followUpOps = followUp.ops.filter((o) => o.op !== "read_channel");
+        const followUpOutcomes = await enactOps(followUpOps, this.opContext(args.channelId, args.rootId, args.requesterId));
+        for (const o of followUpOutcomes) this.log.info(`op ${o.op}: ${o.ok ? "ok" : "rejected"} — ${o.detail} (follow-up)`);
+        finalResult = followUp;
+        finalOutcomes = [...outcomes, ...followUpOutcomes];
+      }
+
+      const warnings = opWarnings(finalOutcomes);
+      const message =
+        (args.prefix ?? "") +
+        finalResult.reply.trim() +
+        (warnings.length > 0 ? "\n\n" + warnings.join("\n") : "") +
+        this.footer(finalResult.modelUsed);
+      await args.sink(message);
+      return true;
+    } catch (err) {
+      // Errors are explicit, never silent.
+      this.log.error(`delivery failed (${args.errorLead})`, err);
+      await args
+        .sink(`❌ ${args.errorLead}: ${errMessage(err)}. Try again or switch models.`)
+        .catch((sinkErr) => this.log.error("failed to deliver error message", sinkErr));
+      return false;
+    }
+  }
+
+  private async respond(
+    post: MmPost,
+    rootId: string,
+    channel: MmChannel,
+    threadState: ThreadState,
+    isFreshRootMention: boolean,
+  ): Promise<void> {
+    const me = this.me;
+    if (me === null) return;
+    const isDm = channel.type === "D";
+
+    this.mm.typing(me.id, channel.id, rootId).catch((err) => this.log.debug("typing failed", err));
+
+    // Placeholder failures propagate to handlePosted's catch (best-effort error post).
+    const placeholder = await this.mm.createPost({
+      channel_id: channel.id,
+      root_id: rootId,
+      message: PLACEHOLDER,
+    });
+
+    // Model: thread override -> channel default -> global default.
+    const model = threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
+
+    await this.deliver({
+      channelId: channel.id,
+      rootId,
+      requesterId: post.user_id,
+      model,
+      errorLead: "I couldn't finish this",
+      sink: (message) => this.mm.patchPost(placeholder.id, message),
+      build: async () => {
+        // Thread context: capped at THREAD_WINDOW from the thread START (like
+        // Claude Tag) — the server bounds the fetch (see mm.getThread). The
+        // triggering post is always kept so we never reply blind. Independent
+        // fetches run in parallel.
+        const [threadRaw, recentRaw] = await Promise.all([
+          this.mm.getThread(rootId, this.cfg.threadWindow),
+          isFreshRootMention
+            ? this.mm.getChannelPosts(channel.id, this.cfg.channelHistoryLimit).catch(() => [] as MmPost[])
+            : Promise.resolve([] as MmPost[]),
+        ]);
+        const threadPosts = await this.filterPosts(threadRaw, [placeholder.id]);
+        let windowed = threadPosts.slice(0, this.cfg.threadWindow);
+        if (!windowed.some((p) => p.id === post.id)) windowed = [...windowed, post];
+
+        const users = await this.usernameMap(windowed);
+        const transcript = formatTranscript(windowed, users, me.id);
+
+        // Fresh root mentions get recent channel context for grounding.
+        let recentChannelContext: string | undefined;
+        if (isFreshRootMention) {
+          const ctxPosts = await this.filterPosts(recentRaw, [post.id, placeholder.id]);
+          if (ctxPosts.length > 0) {
+            const ctxUsers = await this.usernameMap(ctxPosts);
+            recentChannelContext = formatTranscript(ctxPosts, ctxUsers, me.id);
+          }
+        }
+
+        const admin = this.admin.get();
+        const system = buildSystemPrompt({
+          botUsername: me.username,
+          channelName: isDm ? null : channel.name,
+          memory: this.memory.list(channel.id),
+          routines: this.routines.list(channel.id),
+          allowedModels: this.cfg.allowedModels,
+          modelAliases: this.cfg.modelAliases,
+          globalInstructions: admin.globalInstructions,
+          channelInstructions: admin.channelInstructions[channel.id],
+          ...this.workspacePromptContext(channel.id),
+        });
+        const prompt = buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext });
+        return { system, prompt };
+      },
+    });
+  }
+
+  private async handleUserAdded(data: Record<string, unknown>, broadcast: Record<string, unknown>): Promise<void> {
+    const me = this.me;
+    if (me === null || data.user_id !== me.id) return;
+    const channelId = broadcast.channel_id;
+    if (typeof channelId !== "string" || channelId === "") return;
+
+    const channel = await this.mm.getChannel(channelId);
+    if (channel.type === "D") return; // no intros in DMs
+
+    // Admin channel policy (F-admin): post the SAME notice instead of the
+    // normal intro when disallowed, never both.
+    if (!this.isChannelAllowed(channel)) {
+      await this.notifyDisallowed(channelId);
+      return;
+    }
+
+    const channelState = this.state.getChannel(channelId);
+    // Skip when already introduced or the channel already has memory (re-adds
+    // to a known channel stay silent — matches Claude Tag).
+    if (channelState.introPosted || this.memory.list(channelId).length > 0) return;
+
+    const model = channelState.defaultModel ?? this.cfg.defaultModel;
+    await this.track(
+      this.queue.run(channelId, async () => {
+        const ok = await this.deliver({
+          channelId,
+          rootId: "",
+          requesterId: "",
+          model,
+          errorLead: "I couldn't put together an intro",
+          sink: (message) => this.mm.createPost({ channel_id: channelId, message }),
+          build: async () => {
+            const recent = await this.mm
+              .getChannelPosts(channelId, this.cfg.channelHistoryLimit)
+              .catch(() => [] as MmPost[]);
+            const history = await this.filterPosts(recent, []);
+            const users = await this.usernameMap(history);
+            const transcript = formatTranscript(history, users, me.id);
+            const admin = this.admin.get();
+            const system = buildSystemPrompt({
+              botUsername: me.username,
+              channelName: channel.name,
+              memory: [],
+              routines: this.routines.list(channelId),
+              allowedModels: this.cfg.allowedModels,
+              modelAliases: this.cfg.modelAliases,
+              globalInstructions: admin.globalInstructions,
+              channelInstructions: admin.channelInstructions[channelId],
+              ...this.workspacePromptContext(channelId),
+            });
+            const prompt =
+              `You were just added to channel #${channel.name}. Recent channel history:\n` +
+              (transcript !== "" ? transcript : "(no visible history yet)") +
+              `\n\nIntroduce yourself to the channel in a few sentences and suggest 2-3 concrete tasks you could ` +
+              `take on for this team, grounded in the history above (be specific, not generic). Return JSON per the schema.`;
+            return { system, prompt };
+          },
+        });
+        if (ok) this.state.setChannelIntroPosted(channelId);
+      }),
+      `intro channel=${channelId}`,
+    );
+  }
+
+  /** Run a scheduled routine: backend call + post result to the channel with footer. */
+  async runRoutine(routine: Routine): Promise<void> {
+    const me = this.me;
+    if (me === null) return;
+
+    const channel = await this.mm.getChannel(routine.channelId).catch((err) => {
+      this.log.warn(`routine "${routine.name}": could not resolve channel ${routine.channelId}, skipping`, err);
+      return null;
+    });
+    if (channel === null) return;
+
+    // Admin channel policy (F-admin): a routine created while its channel was
+    // allowed must not keep firing after the operator later denies/tightens
+    // access — same defense-in-depth as handleReconnect (line ~528). Skip
+    // silently: routines are automated, unlike a live trigger there's no
+    // human post to reply to, and repeating the notice every tick would spam.
+    // Fetched once and reused below (no queue hop separates the two uses).
+    const admin = this.admin.get();
+    if (!this.isChannelAllowed(channel, admin)) {
+      this.log.info(`routine "${routine.name}": channel ${routine.channelId} no longer allowed, skipping`);
+      return;
+    }
+
+    const model = this.state.getChannel(routine.channelId).defaultModel ?? this.cfg.defaultModel;
+    await this.track(
+      this.deliver({
+        channelId: routine.channelId,
+        rootId: "",
+        requesterId: "",
+        model,
+        prefix: `⏰ **${routine.name}**\n\n`,
+        errorLead: `Routine "${routine.name}" failed`,
+        sink: (message) => this.mm.createPost({ channel_id: routine.channelId, message }),
+        build: async () => {
+          const system = buildSystemPrompt({
+            botUsername: me.username,
+            channelName: channel.type === "D" ? null : channel.name,
+            memory: this.memory.list(routine.channelId),
+            routines: this.routines.list(routine.channelId),
+            allowedModels: this.cfg.allowedModels,
+            modelAliases: this.cfg.modelAliases,
+            globalInstructions: admin.globalInstructions,
+            channelInstructions: admin.channelInstructions[routine.channelId],
+            ...this.workspacePromptContext(routine.channelId),
+          });
+          const prompt =
+            `Scheduled routine "${routine.name}" (cron: ${routine.schedule}) just fired in this channel. ` +
+            `Its instruction:\n${routine.instruction}\n\nCarry out the instruction now; "reply" is the message ` +
+            `posted to the channel. Return JSON per the schema.`;
+          return { system, prompt };
+        },
+      }).then(() => undefined),
+      `routine "${routine.name}"`,
+    );
+  }
+
+  /**
+   * Reconnect catch-up (F7): after a WS drop, check the most recently active
+   * joined threads for qualifying human posts newer than the last event we
+   * saw, and respond once per such thread (triggered by the newest one).
+   * Remaining gap: fresh mentions in threads we had NOT joined before the
+   * outage are lost (no event, no thread-state entry to check).
+   */
+  async handleReconnect(): Promise<void> {
+    const me = this.me;
+    if (me === null || this.lastEventAt === 0) return;
+    const since = this.lastEventAt;
+    const rootIds = this.state.recentJoinedThreads(CATCHUP_THREADS);
+    if (rootIds.length === 0) return;
+    this.log.info(
+      `ws reconnected — checking ${rootIds.length} recent thread(s) for posts missed since ${new Date(since).toISOString()}`,
+    );
+    await Promise.allSettled(
+      rootIds.map(async (rootId) => {
+        try {
+          const newest = await this.mm.getThread(rootId, this.cfg.threadWindow, "up");
+          const channelId = newest[0]?.channel_id;
+          if (channelId === undefined) return;
+          const channel = await this.mm.getChannel(channelId);
+          const isDm = channel.type === "D";
+          // Defense in depth: policy may have been tightened after this
+          // thread was joined; skip silently (no repeat notice — one was
+          // already posted, or will be, on the next live trigger).
+          if (!isDm && !this.isChannelAllowed(channel)) return;
+          const quiet = this.state.getChannel(channelId).quiet;
+
+          let trigger: MmPost | undefined;
+          for (const p of newest) {
+            if (p.create_at <= since || p.user_id === me.id) continue;
+            if (await this.isIgnorablePost(p)) continue;
+            const wouldTrigger = isDm || hasMention(p.message ?? "", me.username) || !quiet;
+            if (wouldTrigger) trigger = p; // posts are oldest-first; keep the newest
+          }
+          if (trigger === undefined) return;
+
+          if (trigger.create_at > this.lastEventAt) this.lastEventAt = trigger.create_at;
+          this.state.setThreadJoined(rootId);
+          const post = trigger;
+          await this.track(
+            this.queue.run(rootId, () => this.respond(post, rootId, channel, this.state.getThread(rootId), false)),
+            `catch-up thread=${rootId}`,
+          );
+        } catch (err) {
+          this.log.warn(`catch-up failed for thread ${rootId}`, err);
+        }
+      }),
+    );
+  }
+}

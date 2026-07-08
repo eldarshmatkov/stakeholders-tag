@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Runtime state
+*.log
+logs/
+data/
+.tmp/
+
+# E2E artifacts
+e2e/artifacts/
+.playwright-cli/
+
+# Local review scratch output
+.security-review-diff.txt
+
+# OS noise
+.DS_Store

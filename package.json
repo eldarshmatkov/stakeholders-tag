@@ -1,0 +1,34 @@
+{
+  "name": "stakeholders-tag",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted AI teammate for Mattermost — @claude in any channel, powered by your Claude Code subscription. Channel memory, cron routines, admin-gated coding workspaces. Zero dependencies.",
+  "license": "MIT",
+  "author": "Eldar Shmatkov",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eldarshmatkov/stakeholders-tag.git"
+  },
+  "bugs": {
+    "url": "https://github.com/eldarshmatkov/stakeholders-tag/issues"
+  },
+  "homepage": "https://github.com/eldarshmatkov/stakeholders-tag#readme",
+  "keywords": [
+    "mattermost",
+    "claude",
+    "claude-code",
+    "bot",
+    "ai",
+    "chatops"
+  ],
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "admin": "node src/admin-cli.ts",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "typecheck": "npm i --no-save --no-package-lock typescript@5.8 @types/node@22 && npx tsc --noEmit"
+  }
+}

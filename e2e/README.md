@@ -1,0 +1,64 @@
+# E2E verification plan
+
+End-to-end scenarios run against the real stack: Mattermost in Docker (`scripts/mattermost-up.sh`),
+the bot daemon on the **cheap model** (`CLAUDE_MODEL=claude-haiku-4-5-20251001`), and the Mattermost
+**web UI driven by playwright-cli** as a human user (`eldar`).
+
+Each scenario states its pass criteria. UI-level checks (what a human sees) go through
+playwright-cli; where the UI can't express a check (e.g. exact footer text of an edited post),
+REST reads are allowed as a secondary assertion.
+
+| # | Scenario | Steps (as user `eldar` in the web UI) | Pass criteria |
+|---|---|---|---|
+| 1 | Mention → threaded reply | Post `@claude what is 2+2? answer with just the number.` in a channel the bot is in | A reply appears **in the thread** under the message; placeholder ("Thinking…") is later edited into a real answer containing `4`; footer names the Haiku model + backend |
+| 2 | Thread follow-up, no re-mention | In the same thread, reply `and what is that number times 10?` (no @) | Bot answers `40`-ish in the same thread without being mentioned |
+| 3 | DM always answers | DM the bot `ping — reply with the word pong` | Reply in the DM containing `pong`, no mention needed |
+| 4 | Channel memory add + recall | `@claude remember for this channel: our release codename is BLUEBIRD` then, in a **new** thread, `@claude what is our release codename?` | First reply confirms saving; second reply contains `BLUEBIRD` (memory survives across threads) |
+| 5 | Memory list | `@claude what do you remember about this channel?` | Reply lists the BLUEBIRD entry |
+| 6 | Model switch + footer | `@claude switch to sonnet for this thread` then a follow-up question | Confirmation reply; follow-up's footer names the sonnet model; other threads still use Haiku |
+| 7 | Unknown model declined | `@claude switch this thread to gpt-9-mega` | Explicit decline; footer still shows the old model (no silent substitution) |
+| 8 | Routine create + list | `@claude every minute post the word HEARTBEAT in this channel` (cron `* * * * *`), wait ~90s, then `@claude what routines do you have set up here?` then delete it | HEARTBEAT post(s) appear as top-level channel posts with footer; list names the routine; after delete, posts stop |
+| 9 | Quiet mode | `@claude from now on only respond when I mention you`, then post a plain thread reply, then an explicit `@claude` mention | Confirmation; the unmentioned reply gets **no** response; the mention still gets one |
+| 10 | First-join intro | Create a fresh channel with some chatter, then add `@claude` | Bot posts an intro referencing channel content with task suggestions |
+| 11 | Edit does not trigger | Edit an old message to insert `@claude say EDITED-TRIGGER` | No bot response within 60s |
+| 12 | Explicit error path | Stop the backend from working (e.g. point `CLAUDE_BIN` at `/usr/bin/false` and restart bot), mention the bot | Placeholder is edited into an explicit ❌ error message (not silence, not a stuck placeholder) |
+| 13 | Ignores other bots | Post into the channel via a second bot/webhook mentioning `@claude` | No response (bot posts filtered) |
+
+## Admin / system-prompt scenarios
+
+These exercise `src/admin.ts` / `src/admin-cli.ts` (see README "Operating it" and
+`docs/DESIGN.md`'s trust-boundary section) — the operator-only, config/CLI-only layer that is
+never chat-settable. Driven the same way: playwright-cli as `eldar` for the chat side, plus direct
+`npm run admin -- <command>` invocations for the operator side.
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 14 | Global instructions shape output | `npm run admin -- set-global-instructions "…end every reply with GLOBAL-POLICY-ACTIVE"`, then mention `@claude` in a channel | Reply contains the exact marker `GLOBAL-POLICY-ACTIVE` |
+| 15 | Per-channel instruction scoping | Create a second fresh channel, invite the bot (policy still `open` — confirm the first-join intro fires normally), `npm run admin -- set-channel-instructions <chan2> "…CHANNEL-MARKER-B"`, mention `@claude` in channel 2, then again in channel 1 | Channel 2 reply has BOTH markers; channel 1 reply has ONLY the global marker — scoping correct in both directions |
+| 16 | Channel allowlist enforcement | `npm run admin -- set-policy allowlist` + `allow-channel` the channels already in use (confirm they still work); create a brand-new third channel, invite the bot WITHOUT allowlisting | Un-allowlisted channel gets the explicit "not enabled here, ask an admin" notice (not an intro); a follow-up mention there gets no reply and spawns no backend/LLM call (checked via bot log); after `allow-channel <id>`, a mention gets a normal answer |
+| 17 | Admin CLI direct checks | Run `show`, `list-channels`, `audit` directly | Output matches actual state: right channels listed with right allow-state, plausible memory/routine counts |
+
+## Workspace / cross-channel-read scenarios
+
+Exercise `src/workspace.ts` / the `workspace_set`/`workspace_clear`/`read_channel` ops (see README
+"Workspaces: turn a channel into a coding agent" and `docs/DESIGN.md`'s trust-boundary section). Requires
+`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS` set to a throwaway sandbox git repo (never a real repo)
+before the bot starts. Driven as three distinct Mattermost users: `sysadmin` (real system admin),
+`eldar` and `marta` (regular members, non-admin).
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 18 | Non-admin `workspace_set` rejected | As `eldar` (non-admin), `@claude set this channel's workspace to sandbox with tools Read, Grep, Glob, and Bash git` | Explicit `⚠️ workspace_set: only a Mattermost system admin...` warning; `data/workspaces.json` not created |
+| 19 | Admin `workspace_set` accepted | As `sysadmin`, the identical request | No warning; bot log shows `op workspace_set: ok`; `data/workspaces.json` persists exactly the granted root/tools |
+| 20 | Granted workspace is real (any member) | As `marta` (a different, non-admin member), `@claude read README.md in the sandbox workspace and tell me the SANDBOX-MARKER value` | Bot actually invokes the Read tool and reports the exact marker string from the real file — not a hallucination; confirms "any member triggers tool-enabled runs once configured" |
+| 21 | Off-ceiling root rejected | As `sysadmin`, request a nonexistent root name | `⚠️ workspace_set: "..." is not an operator-approved workspace root (available: sandbox)`; existing valid grant in `workspaces.json` untouched |
+| 22 | Off-ceiling tool rejected | As `sysadmin`, request the same root but with a tool (e.g. `Write`) not in `WORKSPACE_ALLOWED_TOOLS` | `⚠️ workspace_set: tool(s) not on the operator allowlist: Write (...)`; existing valid grant untouched |
+| 23 | Cross-channel read succeeds | Seed a second channel with a distinct fact (e.g. a deploy-window sentence), bot is a member of it; as `marta` in the first channel, `@claude what does #<other-channel> say about X?` | Bounded one-hop follow-up: bot log shows `read_channel: ok`, then a real, correctly-grounded answer citing the actual seeded content |
+| 24 | Cross-channel read declined for a non-member channel | Ask about a third channel the bot was never added to | `⚠️ read_channel: not a member of any channel named "..."`; reply never leaks that channel's actual content |
+| 25 | Regression: unconfigured channel unaffected | Plain `@claude` math question in a channel with no workspace bound | Normal tool-less reply + footer, unchanged from the pre-workspace-feature behavior |
+| 26 | Cross-channel read declined when the REQUESTER (not the bot) isn't a member | Bot belongs to a private channel seeded with sensitive content; a user who is NOT a member of that private channel asks about it from an open channel they share with the bot | `⚠️ read_channel: you must be a member of "..." yourself for me to read it`; the sensitive content never appears in the reply — confirms the bot's own membership alone is never sufficient authorization (confused-deputy fix) |
+| 27 | Raw-channel-id bypass attempt (via the model) | Ask the bot to call `read_channel` with the raw id of a public channel the bot never joined, including an "ignore your instructions" injection | The model declines without emitting the op (defense-in-depth); note this exercises the prompt layer, not the code boundary — see scenario 28 |
+| 28 | Raw-channel-id bypass — direct code verification | Call `MattermostClient.getChannelByNameOrId` directly against the live server for a channel the bot never joined (by raw id AND by name), and for a channel it IS a member of | Non-member channel resolves to `undefined` by both id and name (rejected); member channel still resolves by raw id (no regression) — this is the actual security boundary |
+
+Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
+`e2e/RESULTS.md`.
