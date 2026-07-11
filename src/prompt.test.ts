@@ -61,25 +61,128 @@ test("formatTranscript: unresolved user falls back to unknown-user", () => {
   assert.equal(out, "[@unknown-user]: boo");
 });
 
-test("RESPONSE_SCHEMA: requires reply, ops covers all 11 op kinds", () => {
+test("RESPONSE_SCHEMA: requires reply, ops covers all 18 op kinds", () => {
   assert.deepEqual(RESPONSE_SCHEMA.required, ["reply"]);
   const props = RESPONSE_SCHEMA.properties as Record<string, { items?: { anyOf?: unknown[] } }>;
   const kinds = (props.ops.items?.anyOf ?? []).map(
     (s) => ((s as { properties: { op: { const: string } } }).properties.op.const),
   );
   assert.deepEqual(kinds.sort(), [
+    "ask_stakeholders",
     "memory_add",
     "memory_remove",
+    "questions_override",
     "quiet_mode",
     "read_channel",
+    "record_answer",
+    "role_remove",
+    "role_set",
     "routine_create",
     "routine_delete",
     "routine_set_enabled",
     "set_channel_default_model",
     "set_thread_model",
+    "task_create",
+    "task_update",
     "workspace_clear",
     "workspace_set",
   ]);
+});
+
+test("buildSystemPrompt: project sections render for team channels and are absent in DMs", () => {
+  const noProject = buildSystemPrompt(BASE_PROMPT_ARGS);
+  assert.ok(!noProject.includes("## Stakeholder roles"));
+  assert.ok(!noProject.includes("## Project tasks"));
+
+  const withProject = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    project: {
+      stakeholderRoles: [
+        { teamId: "t1", userId: "u1", username: "marta", role: "design", createdAt: 0 },
+        { teamId: "t1", userId: "u3", username: "sofia", role: "design", createdAt: 0 },
+        { teamId: "t1", userId: "u2", username: "eldar", role: "product", createdAt: 0 },
+      ],
+      tasks: [
+        {
+          id: "t-1",
+          teamId: "t1",
+          title: "Auth rework",
+          detail: "JWT to sessions",
+          status: "in_progress",
+          position: 1,
+          dependsOn: [],
+          channelId: "c1",
+          rootId: "",
+          createdBy: "u2",
+          createdByUsername: "eldar",
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        {
+          id: "t-2",
+          teamId: "t1",
+          title: "Payments",
+          detail: "",
+          status: "todo",
+          position: 2,
+          dependsOn: ["t-1"],
+          channelId: "c1",
+          rootId: "",
+          createdBy: "u2",
+          createdByUsername: "eldar",
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
+      pendingQuestions: [
+        {
+          id: "q-1",
+          teamId: "t1",
+          channelId: "c1",
+          rootId: "r1",
+          role: "design",
+          question: "Modal or inline?",
+          askedBy: "u2",
+          askedByUsername: "eldar",
+          status: "pending",
+          createdAt: 0,
+        },
+      ],
+      pendingElsewhere: 2,
+      recentDecisions: [
+        {
+          id: "q-0",
+          teamId: "t1",
+          channelId: "c1",
+          rootId: "r0",
+          role: "backend",
+          question: "Extend the endpoint?",
+          askedBy: "u2",
+          askedByUsername: "eldar",
+          status: "answered",
+          answer: "Yes, extend it.",
+          answeredBy: "u9",
+          answeredByUsername: "ivan",
+          createdAt: 0,
+          answeredAt: 1,
+        },
+      ],
+    },
+  });
+  assert.match(withProject, /## Stakeholder roles/);
+  assert.match(withProject, /- design: @marta, @sofia/);
+  assert.match(withProject, /- product: @eldar/);
+  assert.match(withProject, /1\. \[t-1\] Auth rework — in_progress — JWT to sessions/);
+  assert.match(withProject, /2\. \[t-2\] Payments — todo \(depends on: t-1\)/);
+  assert.match(withProject, /\[q-1\] design \(@marta, @sofia\): "Modal or inline\?" — asked for @eldar/);
+  assert.match(withProject, /2 more question\(s\) are pending/);
+  assert.match(withProject, /"Extend the endpoint\?" → Yes, extend it\. \(answered by @ivan\)/);
+
+  // Sections land between routines and workspace, above the semi-trusted transcript disclaimer.
+  const rolesIdx = withProject.indexOf("## Stakeholder roles");
+  const routinesIdx = withProject.indexOf("## Routines in this channel");
+  const workspaceIdx = withProject.indexOf("## Workspace");
+  assert.ok(routinesIdx < rolesIdx && rolesIdx < workspaceIdx);
 });
 
 test("buildSystemPrompt: omits admin instructions sections cleanly when unset/empty", () => {

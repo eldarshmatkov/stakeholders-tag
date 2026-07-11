@@ -23,6 +23,7 @@ TOKEN_DESCRIPTION="bot-token"
 ADMIN_EMAIL="admin@example.local"; ADMIN_USER="sysadmin"; ADMIN_PASS='Admin123456!'
 ELDAR_EMAIL="eldar@example.local"; ELDAR_USER="eldar";    ELDAR_PASS='Eldar123456!'
 MARTA_EMAIL="marta@example.local"; MARTA_USER="marta";    MARTA_PASS='Marta123456!'
+SOFIA_EMAIL="sofia@example.local"; SOFIA_USER="sofia";    SOFIA_PASS='Sofia123456!'
 
 mm() { docker exec "$CONTAINER" mmctl --local "$@"; }
 
@@ -63,6 +64,7 @@ echo "==> Users"
 ensure_user "$ADMIN_EMAIL" "$ADMIN_USER" "$ADMIN_PASS" --system-admin
 ensure_user "$ELDAR_EMAIL" "$ELDAR_USER" "$ELDAR_PASS"
 ensure_user "$MARTA_EMAIL" "$MARTA_USER" "$MARTA_PASS"
+ensure_user "$SOFIA_EMAIL" "$SOFIA_USER" "$SOFIA_PASS"
 
 echo "==> Team '$TEAM_NAME'"
 # NB: `mmctl team search` exits 0 even on a miss and prints
@@ -94,7 +96,7 @@ fi
 echo "==> Team membership"
 # Adding an existing member only prints a per-user notice; tolerate it.
 mm team users add "$TEAM_NAME" \
-  "$ADMIN_USER" "$ELDAR_USER" "$MARTA_USER" "$BOT_USERNAME" 2>&1 \
+  "$ADMIN_USER" "$ELDAR_USER" "$MARTA_USER" "$SOFIA_USER" "$BOT_USERNAME" 2>&1 \
   | sed 's/^/  /' || true
 
 echo "==> Bot access token"
@@ -142,6 +144,7 @@ cat <<SUMMARY
  System admin:  $ADMIN_USER / $ADMIN_PASS  ($ADMIN_EMAIL)
  Test user:     $ELDAR_USER / $ELDAR_PASS  ($ELDAR_EMAIL)
  Test user:     $MARTA_USER / $MARTA_PASS  ($MARTA_EMAIL)
+ Test user:     $SOFIA_USER / $SOFIA_PASS  ($SOFIA_EMAIL)
 
  Bot:        @$BOT_USERNAME ("$BOT_DISPLAY")
  BOT_TOKEN:  $BOT_TOKEN

@@ -19,6 +19,15 @@ import type { AdminStore } from "./admin.ts";
 import { resolveChannelAllowed } from "./admin.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
 import { validateWorkspaceRequest } from "./workspace.ts";
+import type { ProjectStore } from "./project.ts";
+import {
+  normalizeRole,
+  isTaskStatus,
+  TASK_STATUSES,
+  MAX_PENDING_PER_THREAD,
+  MAX_PENDING_PER_ROLE_IN_THREAD,
+  MAX_ACTIVE_TASKS,
+} from "./project.ts";
 
 /** Resolve a model name or alias to an allowed model id, or null if not allowed. */
 export function resolveModel(
@@ -38,6 +47,9 @@ export interface OpContext {
   channelId: string;
   /** Thread root id; "" when there is no thread context (e.g. routine runs). */
   rootId: string;
+  /** The channel's team id — the project key for the stakeholder layer; "" for DMs/group
+   * messages, where every project/stakeholder op declines explicitly. */
+  teamId: string;
   memory: MemoryStore;
   state: StateStore;
   routines: RoutineStore;
@@ -53,6 +65,19 @@ export interface OpContext {
   admin: AdminStore;
   workspace: WorkspaceStore;
   workspaceCeiling: WorkspaceCeiling;
+  project: ProjectStore;
+}
+
+/**
+ * Display-only username for the requester; ids stay the authorization ground truth.
+ * A failed lookup THROWS (surfacing as an explicit rejected-op warning via enactOps'
+ * per-op catch) rather than silently persisting a placeholder name into durable
+ * attribution records — "explicit errors, never silence".
+ */
+async function requesterUsername(ctx: OpContext): Promise<string> {
+  if (ctx.requesterId === "") return "";
+  const user = await ctx.mm.getUser(ctx.requesterId);
+  return user.username;
 }
 
 export interface OpOutcome {
@@ -230,6 +255,286 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         data: { channelId: target.id, channelName: target.display_name },
       };
     }
+    case "role_set":
+    case "role_remove": {
+      if (typeof op.username !== "string" || op.username.trim() === "") {
+        return { op: op.op, ok: false, detail: "username must be a non-empty string" };
+      }
+      if (typeof op.role !== "string") {
+        return { op: op.op, ok: false, detail: "role must be a string" };
+      }
+      const role = normalizeRole(op.role);
+      if (role === null) {
+        return { op: op.op, ok: false, detail: `"${op.role}" is not a valid role name (1-32 chars: letters/digits/spaces/_/-)` };
+      }
+      if (ctx.teamId === "") {
+        return { op: op.op, ok: false, detail: "stakeholder roles live on a team — not available in DMs/group messages" };
+      }
+      // Same live admin gate as workspace_set: the REAL requester's fresh roles, never model JSON.
+      const requester = await ctx.mm.getUserFresh(ctx.requesterId).catch(() => null);
+      if (requester === null || !isSystemAdmin(requester)) {
+        return { op: op.op, ok: false, detail: "only a Mattermost system admin can manage stakeholder roles" };
+      }
+      const username = op.username.trim().replace(/^@/, "");
+      const target = await ctx.mm.getUserByUsername(username).catch(() => undefined);
+      if (target === undefined) {
+        return { op: op.op, ok: false, detail: `no Mattermost user named "@${username}"` };
+      }
+      if (op.op === "role_set") {
+        if (target.is_bot === true) {
+          return { op: op.op, ok: false, detail: "bots cannot hold stakeholder roles" };
+        }
+        ctx.project.assignRole(ctx.teamId, target.id, target.username, role);
+        return { op: op.op, ok: true, detail: `@${target.username} now holds the "${role}" role for this team` };
+      }
+      const removed = ctx.project.removeRole(ctx.teamId, target.id, role);
+      return removed
+        ? { op: op.op, ok: true, detail: `removed the "${role}" role from @${target.username}` }
+        : { op: op.op, ok: false, detail: `@${target.username} does not hold the "${role}" role in this team` };
+    }
+    case "task_create": {
+      if (typeof op.title !== "string" || op.title.trim() === "") {
+        return { op: op.op, ok: false, detail: "task title must be a non-empty string" };
+      }
+      if (op.detail !== undefined && typeof op.detail !== "string") {
+        return { op: op.op, ok: false, detail: "task detail must be a string when present" };
+      }
+      if (ctx.teamId === "") {
+        return { op: op.op, ok: false, detail: "project tasks live on a team — not available in DMs/group messages" };
+      }
+      const title = op.title.trim();
+      if (title.length > 200) {
+        return { op: op.op, ok: false, detail: "task title must be at most 200 characters" };
+      }
+      const dependsOn = Array.isArray(op.dependsOn)
+        ? op.dependsOn.filter((d): d is string => typeof d === "string").map((d) => d.trim())
+        : [];
+      // Resolve the display username FIRST: everything from the duplicate/cap checks to the
+      // insert below is then synchronous, so no concurrent turn can slip a duplicate title or
+      // an over-cap task through the check-then-act window (single-threaded once awaits are done).
+      const createdByUsername = await requesterUsername(ctx);
+      for (const depId of dependsOn) {
+        if (ctx.project.getTask(ctx.teamId, depId) === undefined) {
+          return { op: op.op, ok: false, detail: `dependsOn references an unknown task id "${depId}"` };
+        }
+      }
+      if (ctx.project.countActiveTasks(ctx.teamId) >= MAX_ACTIVE_TASKS) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `this project already has ${MAX_ACTIVE_TASKS} open tasks — close or cancel some before adding more`,
+        };
+      }
+      if (ctx.project.findActiveTaskByTitle(ctx.teamId, title) !== undefined) {
+        return { op: op.op, ok: false, detail: `an open task titled "${title}" already exists in this project` };
+      }
+      const task = ctx.project.createTask({
+        teamId: ctx.teamId,
+        title,
+        detail: (op.detail ?? "").trim().slice(0, 2000),
+        dependsOn,
+        channelId: ctx.channelId,
+        rootId: ctx.rootId,
+        createdBy: ctx.requesterId,
+        createdByUsername,
+      });
+      return { op: op.op, ok: true, detail: `created task [${task.id}] "${task.title}" at position ${task.position}` };
+    }
+    case "task_update": {
+      if (typeof op.id !== "string" || op.id.trim() === "") {
+        return { op: op.op, ok: false, detail: "task id must be a non-empty string" };
+      }
+      if (ctx.teamId === "") {
+        return { op: op.op, ok: false, detail: "project tasks live on a team — not available in DMs/group messages" };
+      }
+      if (op.status === undefined && op.detail === undefined && op.position === undefined) {
+        return { op: op.op, ok: false, detail: "nothing to update — provide status, detail, and/or position" };
+      }
+      if (op.status !== undefined && (typeof op.status !== "string" || !isTaskStatus(op.status))) {
+        return { op: op.op, ok: false, detail: `status must be one of: ${TASK_STATUSES.join(", ")}` };
+      }
+      if (op.detail !== undefined && typeof op.detail !== "string") {
+        return { op: op.op, ok: false, detail: "task detail must be a string when present" };
+      }
+      if (op.position !== undefined && (typeof op.position !== "number" || !Number.isInteger(op.position) || op.position < 1)) {
+        return { op: op.op, ok: false, detail: "position must be a positive integer (1 = first)" };
+      }
+      const id = op.id.trim();
+      const current = ctx.project.getTask(ctx.teamId, id);
+      if (current === undefined) {
+        return { op: op.op, ok: false, detail: `no task with id "${id}" in this project` };
+      }
+      // Position = rank among IN-FLIGHT tasks; a task that is (or is becoming) done/cancelled
+      // has no rank to move to — decline explicitly rather than pretending to reorder history.
+      const statusAfter = op.status !== undefined && isTaskStatus(op.status) ? op.status : current.status;
+      if (op.position !== undefined && (statusAfter === "done" || statusAfter === "cancelled")) {
+        return { op: op.op, ok: false, detail: `cannot re-position a ${statusAfter} task — only open tasks have an order` };
+      }
+      const updated = ctx.project.updateTask(ctx.teamId, id, {
+        status: op.status !== undefined && isTaskStatus(op.status) ? op.status : undefined,
+        detail: op.detail?.trim().slice(0, 2000),
+        position: op.position,
+      });
+      if (updated === undefined) {
+        return { op: op.op, ok: false, detail: `no task with id "${id}" in this project` };
+      }
+      const positionNote = op.position !== undefined ? `, position ${updated.position}` : "";
+      return {
+        op: op.op,
+        ok: true,
+        detail: `task [${updated.id}] "${updated.title}" updated (status: ${updated.status}${positionNote})`,
+      };
+    }
+    case "ask_stakeholders": {
+      if (!Array.isArray(op.questions) || op.questions.length === 0) {
+        return { op: op.op, ok: false, detail: "questions must be a non-empty array of {role, question}" };
+      }
+      if (ctx.teamId === "") {
+        return { op: op.op, ok: false, detail: "stakeholder questions live on a team — not available in DMs/group messages" };
+      }
+      if (ctx.rootId === "") {
+        return { op: op.op, ok: false, detail: "stakeholder questions can only be asked inside a thread" };
+      }
+      if (ctx.requesterId === "") {
+        return { op: op.op, ok: false, detail: "no live requester to attribute these questions to" };
+      }
+      const pendingNow = ctx.project.pendingForThread(ctx.rootId);
+      if (pendingNow.length + op.questions.length > MAX_PENDING_PER_THREAD) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `this thread would exceed ${MAX_PENDING_PER_THREAD} pending questions (${pendingNow.length} already pending)`,
+        };
+      }
+      // Validate the WHOLE batch against ground truth before recording anything — never a partial ask.
+      const validated: Array<{ role: string; question: string; holders: string[] }> = [];
+      const perRoleInBatch = new Map<string, number>();
+      for (const item of op.questions) {
+        if (typeof item !== "object" || item === null || typeof item.role !== "string" || typeof item.question !== "string") {
+          return { op: op.op, ok: false, detail: "each question must be an object with string role and question" };
+        }
+        const role = normalizeRole(item.role);
+        if (role === null) {
+          return { op: op.op, ok: false, detail: `"${item.role}" is not a valid role name` };
+        }
+        const question = item.question.trim();
+        if (question === "" || question.length > 1000) {
+          return { op: op.op, ok: false, detail: "each question must be non-empty and at most 1000 characters" };
+        }
+        const holders = ctx.project.holdersOf(ctx.teamId, role);
+        if (holders.length === 0) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `no one holds the "${role}" role in this team — an admin can assign it with role_set`,
+          };
+        }
+        // Only holders who are live members of THIS channel can be asked here (ground truth,
+        // same isChannelMember check as read_channel's confused-deputy guard).
+        const memberships = await Promise.all(
+          holders.map((h) => ctx.mm.isChannelMember(ctx.channelId, h.userId).catch(() => false)),
+        );
+        const present = holders.filter((_, i) => memberships[i]);
+        if (present.length === 0) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `none of the "${role}" holders are members of this channel, so they can't be asked here`,
+          };
+        }
+        const inBatch = (perRoleInBatch.get(role) ?? 0) + 1;
+        perRoleInBatch.set(role, inBatch);
+        if (ctx.project.pendingCountForRoleInThread(ctx.rootId, role) + inBatch > MAX_PENDING_PER_ROLE_IN_THREAD) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `at most ${MAX_PENDING_PER_ROLE_IN_THREAD} questions may be pending for "${role}" in one thread`,
+          };
+        }
+        validated.push({ role, question, holders: present.map((h) => h.username) });
+      }
+      const askedByUsername = await requesterUsername(ctx);
+      const recorded = validated.map((v) => {
+        const q = ctx.project.createQuestion({
+          teamId: ctx.teamId,
+          channelId: ctx.channelId,
+          rootId: ctx.rootId,
+          role: v.role,
+          question: v.question,
+          askedBy: ctx.requesterId,
+          askedByUsername,
+        });
+        return { id: q.id, role: v.role, question: v.question, holders: v.holders };
+      });
+      return {
+        op: op.op,
+        ok: true,
+        detail: `recorded ${recorded.length} question(s) for: ${[...new Set(recorded.map((r) => r.role))].join(", ")}`,
+        data: { questions: recorded },
+      };
+    }
+    case "record_answer": {
+      if (typeof op.questionId !== "string" || op.questionId.trim() === "") {
+        return { op: op.op, ok: false, detail: "questionId must be a non-empty string" };
+      }
+      if (typeof op.answer !== "string" || op.answer.trim() === "") {
+        return { op: op.op, ok: false, detail: "answer must be a non-empty string" };
+      }
+      const q = ctx.project.getQuestion(op.questionId.trim());
+      if (q === undefined) {
+        return { op: op.op, ok: false, detail: `no stakeholder question with id "${op.questionId.trim()}"` };
+      }
+      if (q.rootId !== ctx.rootId) {
+        return { op: op.op, ok: false, detail: "that question belongs to a different thread" };
+      }
+      if (q.status !== "pending") {
+        return { op: op.op, ok: false, detail: `question [${q.id}] is already ${q.status}` };
+      }
+      // Ground truth: the TRIGGERING post's real author must currently hold the question's role.
+      // The model can never record an answer on someone else's behalf.
+      if (ctx.requesterId === "" || !ctx.project.userHasRole(q.teamId, ctx.requesterId, q.role)) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `only a current "${q.role}" holder can answer [${q.id}] — the triggering message's author doesn't hold it`,
+        };
+      }
+      const username = await requesterUsername(ctx);
+      const ok = ctx.project.answerQuestion(q.id, {
+        answeredBy: ctx.requesterId,
+        answeredByUsername: username,
+        answer: op.answer.trim().slice(0, 2000),
+      });
+      return ok
+        ? { op: op.op, ok: true, detail: `recorded @${username}'s answer to [${q.id}]` }
+        : { op: op.op, ok: false, detail: `question [${q.id}] is no longer pending` };
+    }
+    case "questions_override": {
+      if (typeof op.questionId !== "string" || op.questionId.trim() === "") {
+        return { op: op.op, ok: false, detail: "questionId must be a non-empty string" };
+      }
+      if (typeof op.assumption !== "string" || op.assumption.trim() === "") {
+        return { op: op.op, ok: false, detail: "assumption must be a non-empty string" };
+      }
+      const q = ctx.project.getQuestion(op.questionId.trim());
+      if (q === undefined) {
+        return { op: op.op, ok: false, detail: `no stakeholder question with id "${op.questionId.trim()}"` };
+      }
+      if (q.rootId !== ctx.rootId) {
+        return { op: op.op, ok: false, detail: "that question belongs to a different thread" };
+      }
+      if (q.status !== "pending") {
+        return { op: op.op, ok: false, detail: `question [${q.id}] is already ${q.status}` };
+      }
+      // Only the ORIGINAL requester (ground truth id captured at ask time) may waive their question.
+      if (ctx.requesterId === "" || ctx.requesterId !== q.askedBy) {
+        return { op: op.op, ok: false, detail: `only the original requester can override [${q.id}]` };
+      }
+      const ok = ctx.project.overrideQuestion(q.id, op.assumption.trim().slice(0, 1000));
+      return ok
+        ? { op: op.op, ok: true, detail: `question [${q.id}] overridden — proceeding on the stated assumption` }
+        : { op: op.op, ok: false, detail: `question [${q.id}] is no longer pending` };
+    }
     default: {
       const unknown = op as { op?: unknown };
       return { op: String(unknown.op ?? "unknown"), ok: false, detail: "unknown op" };
@@ -237,21 +542,32 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
   }
 }
 
-/** Validate + enact each op (concurrently); returns per-op outcomes in the original order. */
-export function enactOps(ops: Op[], ctx: OpContext): Promise<OpOutcome[]> {
-  return Promise.all(
-    ops.map(async (op) => {
-      try {
-        return await enactOne(op, ctx);
-      } catch (err) {
-        return {
-          op: typeof op === "object" && op !== null ? String((op as { op?: unknown }).op) : "unknown",
-          ok: false,
-          detail: errMessage(err),
-        };
-      }
-    }),
-  );
+/**
+ * Validate + enact each op SEQUENTIALLY, in the model's emitted order.
+ *
+ * Sequential is load-bearing, not a style choice: several ops have await points
+ * (live membership/user fetches) between their validation reads and their store
+ * writes. Enacted concurrently, N ask_stakeholders ops in one reply would each
+ * validate against the same pre-batch pending count and blow past the per-thread/
+ * per-role caps (and two task_create ops could land duplicate titles) — a
+ * check-then-act race that re-checking cannot fully close. One op at a time,
+ * every check sees every earlier op's writes. A reply carries at most a handful
+ * of ops, so the latency cost is negligible.
+ */
+export async function enactOps(ops: Op[], ctx: OpContext): Promise<OpOutcome[]> {
+  const outcomes: OpOutcome[] = [];
+  for (const op of ops) {
+    try {
+      outcomes.push(await enactOne(op, ctx));
+    } catch (err) {
+      outcomes.push({
+        op: typeof op === "object" && op !== null ? String((op as { op?: unknown }).op) : "unknown",
+        ok: false,
+        detail: errMessage(err),
+      });
+    }
+  }
+  return outcomes;
 }
 
 /** Format rejected outcomes as warning lines for the reply. */

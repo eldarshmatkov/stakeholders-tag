@@ -104,6 +104,18 @@ Mattermost? Create a bot account, drop its token in `.env`, and skip step 2.
 - **Cross-channel reads** — "what did #eng-updates say about the deploy window?" pulls context
   from another channel, but only if **both** the bot **and the requester** are members of it
 
+**Stakeholders & project awareness**
+
+- **Stakeholder roles** — admins assign team-scoped roles ("@marta is design"); the bot knows who
+  owns which decisions
+- **Decision questions** — a request that needs another role's call makes the bot **ask that
+  role-holder in-thread** and wait; it proceeds only on their answer (attributed to their real
+  account, never to whoever claims to speak for them) or the requester's explicit "proceed anyway"
+- **Project relevance layer** — project = your Mattermost team: in-flight tasks (status, order,
+  dependencies) and the decision log are shared across all the team's channels, so a request in
+  one channel is weighed against work already running in another (SQLite via Node's built-in
+  `node:sqlite` — still zero dependencies)
+
 The full feature catalog and architecture live in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## The trust model
@@ -115,8 +127,8 @@ the bot can affect lives in one of three tiers:
 
 | Tier | What lives there | Who changes it | How it's enforced |
 |---|---|---|---|
-| **Chat ops** | memory, model switching, routines, quiet mode, cross-channel reads | anyone, by talking to the bot | daemon validates every op against ground truth: model allowlist, cron syntax, live channel-membership lookups |
-| **Workspaces** | per-channel tool/directory grants | Mattermost **system admins** (chat or CLI) | the daemon re-fetches the triggering user's real roles over the API — never trusting who the model *says* asked — then caps the grant at an env-only operator ceiling |
+| **Chat ops** | memory, model switching, routines, quiet mode, cross-channel reads, project tasks, stakeholder Q&A | anyone, by talking to the bot | daemon validates every op against ground truth: model allowlist, cron syntax, live channel-membership lookups, the role registry (an "answer" only counts from the real account that holds the role) |
+| **Workspaces & roles** | per-channel tool/directory grants; stakeholder role assignments | Mattermost **system admins** (chat or CLI) | the daemon re-fetches the triggering user's real roles over the API — never trusting who the model *says* asked — then caps workspace grants at an env-only operator ceiling |
 | **`admin.json`** | where the bot runs, standing instructions | the operator, **CLI only** | deliberately not an op: no schema entry, no code path from channel content to this store |
 
 The worst prompt injection in a channel can do is produce a bad reply or an op that gets rejected.
@@ -192,7 +204,9 @@ environment. Variables you exported in your own shell before starting the daemon
 login; the `opencode` backend uses a ChatGPT subscription.
 
 **Where does my data live?** Durable state (memory, routines, thread state, admin config) is plain
-JSON files under `DATA_DIR` on your machine. Conversations go from your Mattermost server to the
+JSON files under `DATA_DIR` on your machine, plus one SQLite database (`stakeholders.db`, via
+Node's built-in `node:sqlite` — no npm dependency) for stakeholder roles, project tasks, and the
+decision log. Conversations go from your Mattermost server to the
 daemon to the model backend — nowhere else.
 
 **Can it answer in a channel it wasn't invited to?** No. Mattermost only delivers events for the

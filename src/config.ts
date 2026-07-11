@@ -46,6 +46,8 @@ export interface Config {
   workspaceMcpCatalogFile?: string;
   /** Timeout ceiling for workspace-enabled (tool-using) backend calls; falls back to botTimeoutSec. */
   workspaceTimeoutSec: number;
+  /** Minutes before a pending stakeholder question gets its one reminder post; 0 disables nudges. */
+  nudgeAfterMinutes: number;
 }
 
 export class ConfigError extends Error {
@@ -104,6 +106,13 @@ function intOr(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** Like intOr, but 0 is a valid value (used where 0 means "feature off"). */
+function intOrAllowZero(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 /** Comma list -> trimmed, non-empty entries. */
@@ -214,5 +223,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     workspaceAllowedTools: splitCsv(env.WORKSPACE_ALLOWED_TOOLS),
     workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
     workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
+    nudgeAfterMinutes: intOrAllowZero(env.NUDGE_AFTER_MINUTES, 240),
   };
 }

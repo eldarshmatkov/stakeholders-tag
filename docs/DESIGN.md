@@ -60,6 +60,8 @@ public docs:
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `npm run admin --` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
 | Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/MCP catalog, env/file-only, restart-required) | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
+| — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
+| — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
 
 ## Architecture
 
@@ -79,6 +81,7 @@ bot daemon (Node ≥22, TypeScript, ZERO runtime deps)
    ├─ state.ts       thread/channel state (joined, model override, quiet, intro)
    ├─ routines.ts    routine store + minimal 5-field cron scheduler
    ├─ workspace.ts   chat-settable, admin-gated per-channel tool/MCP grants + operator ceiling
+   ├─ project.ts     stakeholder roles + tasks + pending questions/decisions (node:sqlite, DATA_DIR/stakeholders.db)
    └─ config.ts      env config
 ```
 
@@ -135,6 +138,81 @@ admins gate the setup, not each individual turn — and those calls run with `--
 project` + `--permission-mode dontAsk`, so the bot host's own personal Claude config never leaks in
 and anything outside the granted tools is denied without ever prompting or hanging.
 
+### Stakeholder layer: roles, decision questions, and the project relevance layer (`src/project.ts`)
+
+The stakeholder layer turns the bot from "an assistant you mention" into a coordination layer for
+a team's decision-making. It is backed by the one non-JSON store in the project:
+`DATA_DIR/stakeholders.db`, opened with Node's built-in `node:sqlite` (`DatabaseSync`, WAL mode,
+foreign keys on) — still zero npm dependencies. SQLite is used here *deliberately* where JSON
+files were used elsewhere: this store is written by both the daemon (ops) and the operator CLI,
+potentially concurrently, and WAL gives real cross-process transactions where
+`atomicWriteJson` cannot. Existing JSON stores are untouched. Node ≥ 22.13 ships `DatabaseSync`
+unflagged (our engines floor is higher); it prints one `ExperimentalWarning` to stderr on boot,
+which is accepted and documented.
+
+**Project = Mattermost team.** Mattermost's only shared grouping above a channel is the team
+(sidebar "categories" are per-user UI state, invisible to other users and to the bot), so the
+relevance layer is keyed by `team_id`: every open/private channel of a team shares one project's
+roles, tasks, and decisions. DMs and group messages (`team_id ""`) have no project context, and
+project ops decline explicitly there.
+
+**Roles are team-scoped and admin-gated (tier-3 pattern, like `workspace_set`).**
+`role_set`/`role_add`-style assignment ("@marta is design") IS an op — but enactment re-fetches
+the *real* triggering user via `mm.getUserFresh(requesterId)` and requires live `system_admin`,
+never trusting the model's JSON about who asked. The target username is resolved live via
+`GET /users/username/{username}` (fresh, never cached), so a chat message can never invent a
+holder the server doesn't know. Roles determine *who the bot consults before acting on decisions
+it doesn't own* — precisely the thing prompt injection would want to reshape, hence the admin
+gate. `npm run admin -- set-role/remove-role/list-roles` covers the same operations
+operator-side.
+
+**Decision questions are in-thread, durable, and ground-truth-attributed.** When a request
+involves decisions owned by other roles, the model emits
+`ask_stakeholders {questions:[{role,question}]}`. The daemon validates each item against ground
+truth: thread context exists, a live human requester exists, the role has holders in this team's
+registry, and at least one holder is a **live member of this channel** (`isChannelMember` — the
+same never-trust-the-model move as `read_channel`). Valid questions are recorded as durable
+`pending` rows, and the daemon appends a deterministic "⏳ Waiting on" block to the reply with
+@usernames resolved from the registry — never from the model's text. Caps (≤ 5 pending per
+thread, ≤ 3 per role per thread) bound injection-driven spam.
+
+**Waiting is durable state, never a paused process.** Per-thread serialization (`queue.ts`) means
+a turn can never block awaiting future posts (the answers would queue behind it — deadlock). But
+the stateless-per-turn design resolves the flow for free: a role-holder's reply in the (already
+joined) thread is an ordinary new trigger; the turn re-reads the transcript, sees the pending
+questions injected into its prompt, and the model emits `record_answer {questionId, answer}` —
+enacted **only if the triggering post's real author currently holds the question's role** (the
+model cannot fake an answer on someone's behalf; a non-holder's "answer" is a rejected op).
+The turn that records the last pending answer simply proceeds with the original task in the same
+reply — auto-resume is emergent, not machinery. The original requester (and only them, verified
+by `requesterId === asked_by`) can say "proceed anyway": `questions_override {questionId,
+assumption}` marks the question overridden with the stated assumption on record.
+Pending questions in a thread bypass quiet mode for that thread (a bot-initiated request for
+input must be answerable); they do not bypass admin channel policy. A daemon-side sweep (no
+backend call) posts at most one reminder per question after `NUDGE_AFTER_MINUTES` (default 240,
+`0` disables).
+
+**Tasks are tier-1 chat ops with daemon validation.** `task_create {title, detail?, dependsOn?}`
+and `task_update {id, status?, detail?, position?}` follow the `routine_create` pattern: any
+channel member's turn may emit them; the daemon rejects duplicate titles (case-insensitive,
+among active tasks), unknown dependency ids, and unknown statuses
+(`todo | in_progress | blocked | done | cancelled`). `dependsOn` may only reference tasks that
+already exist and is immutable afterward — the dependency graph is acyclic *by construction*, no
+cycle detection needed. Ordering is an explicit integer `position` = rank among open tasks
+(create appends; re-positioning renumbers every open task 1..n in one transaction, so "move to
+position 1" always really moves it; closed tasks have no rank and decline re-positioning). Open
+tasks are capped at 50 per team (the task-list counterpart of the question caps), and prompts
+render at most the first 30 with an explicit "+K more" line, so injected replies can never bloat
+every prompt in the team. Ops in one reply are enacted **sequentially, in emitted order** — several
+ops await network ground-truth checks between validation and write, and concurrent enactment would
+let a batch race past the caps and duplicate-title checks. Every turn in a team channel gets the active task list (ordered, with deps), this
+thread's pending questions, a count of pending questions elsewhere in the project, and the recent
+decision log (answered/overridden questions, with who answered) injected into the system prompt —
+so a new request in `#payments` is weighed against in-flight work from `#auth`, and decisions
+made once are not re-litigated per channel. Recorded answers are deliberately attributed to
+individuals (unlike channel memory, which forbids attribution): "who decided" is the point of a
+decision log. That deviation is scoped to this layer and stated here.
+
 ### Backends
 
 1. **`claude`** (primary): `claude -p --output-format json --json-schema <schema> --tools ""
@@ -169,7 +247,9 @@ exported in their own shell are preserved, since the CLI needs `HOME`/`PATH`.
 Stateless per turn, like Claude Tag's rebuilt-fresh sandboxes: every turn re-reads the thread from
 Mattermost (source of truth) and the channel memory. Durable state on disk (`DATA_DIR`): joined
 threads (with a `lastActivity` timestamp; entries idle >30 days are pruned), model overrides,
-quiet flags, memory entries, routines. Nothing else persists.
+quiet flags, memory entries, routines (all JSON), plus the stakeholder layer's roles, tasks, and
+pending questions/decisions in `stakeholders.db` (SQLite — see the stakeholder-layer section).
+Nothing else persists.
 
 Work is **serialized per thread** (keyed promise chains): two triggers in the same thread can never
 produce overlapping responses, duplicate placeholders, or a live placeholder leaking into the next
@@ -201,7 +281,10 @@ bot.
 ## Testing
 
 - **Unit** (`node --test`): cron parser, mention detection, op validation, transcript formatting,
-  memory store.
+  memory store, project store (roles/tasks/questions in a temp SQLite db), stakeholder-op
+  validation against the fake Mattermost client (admin gate, role-holder attribution, caps).
 - **E2E** (`e2e/`): drive the real Mattermost web UI with **playwright-cli** against the Docker
   stack, bot on **claude-haiku-4-5** (cheap): mention→reply, thread follow-up without mention, DM,
-  memory add/list, model switch + footer check, quiet mode, first-join intro, error path.
+  memory add/list, model switch + footer check, quiet mode, first-join intro, error path,
+  stakeholder flows (role assignment by admin vs non-admin, ask→answer→auto-resume, override,
+  cross-channel task relevance, injection attempts on roles/answers).

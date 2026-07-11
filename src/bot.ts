@@ -22,6 +22,7 @@ import { enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
 import { resolveWorkspace, loadMcpCatalog } from "./workspace.ts";
+import type { ProjectStore } from "./project.ts";
 import { KeyedQueue } from "./queue.ts";
 
 const PLACEHOLDER = "🤔 _Thinking…_";
@@ -59,6 +60,7 @@ export interface BotDeps {
   routines: RoutineStore;
   admin: AdminStore;
   workspace: WorkspaceStore;
+  project: ProjectStore;
   backend: Backend;
   log: Logger;
 }
@@ -71,6 +73,7 @@ export class Bot {
   private routines: RoutineStore;
   private admin: AdminStore;
   private workspace: WorkspaceStore;
+  private project: ProjectStore;
   private backend: Backend;
   private log: Logger;
   private me: MmUser | null;
@@ -89,6 +92,7 @@ export class Bot {
     this.routines = deps.routines;
     this.admin = deps.admin;
     this.workspace = deps.workspace;
+    this.project = deps.project;
     this.backend = deps.backend;
     this.log = deps.log;
     this.me = null;
@@ -113,10 +117,11 @@ export class Bot {
    * no live human requester: workspace_set/workspace_clear always reject in that context (there is
    * no one to admin-check), which is the correct, safe outcome.
    */
-  private opContext(channelId: string, rootId: string, requesterId: string): OpContext {
+  private opContext(channelId: string, rootId: string, requesterId: string, teamId: string): OpContext {
     return {
       channelId,
       rootId,
+      teamId,
       memory: this.memory,
       state: this.state,
       routines: this.routines,
@@ -127,7 +132,47 @@ export class Bot {
       admin: this.admin,
       workspace: this.workspace,
       workspaceCeiling: this.ceiling(),
+      project: this.project,
     };
+  }
+
+  /**
+   * Stakeholder/project context for buildSystemPrompt — team channels only (project = team).
+   * DMs and group messages (team_id "") get undefined: no sections, and the ops decline anyway.
+   */
+  private projectPromptContext(
+    teamId: string,
+    rootId: string,
+  ): { project?: NonNullable<Parameters<typeof buildSystemPrompt>[0]["project"]> } {
+    if (teamId === "") return {};
+    return {
+      project: {
+        stakeholderRoles: this.project.listRoles(teamId),
+        tasks: this.project.listActiveTasks(teamId),
+        pendingQuestions: rootId === "" ? [] : this.project.pendingForThread(rootId),
+        pendingElsewhere: this.project.pendingCountElsewhere(teamId, rootId),
+        recentDecisions: this.project.recentDecisions(teamId, 15),
+      },
+    };
+  }
+
+  /**
+   * Deterministic "Waiting on" block appended after ops are enacted, built ONLY from the durable
+   * store + role registry (ground truth) — never from anything the model's reply claims. Empty
+   * when the thread has no pending questions, so it also vanishes on the resuming turn.
+   */
+  private waitingBlock(teamId: string, rootId: string): string {
+    if (teamId === "" || rootId === "") return "";
+    const pending = this.project.pendingForThread(rootId);
+    if (pending.length === 0) return "";
+    // The "proceed anyway" right is PER QUESTION (its own original requester —
+    // ops.ts verifies exactly that), so attribute it per line, never via one header.
+    const lines = pending.map((q) => {
+      const holders = this.project.holdersOf(teamId, q.role);
+      const mentions = holders.length > 0 ? holders.map((h) => `@${h.username}`).join(" ") : "(role no longer assigned)";
+      return `- **${q.role}** ${mentions}: ${q.question} _[${q.id}]_ (asked for @${q.askedByUsername}, who can say "proceed anyway")`;
+    });
+    return `\n\n⏳ **Waiting on stakeholders** (reply in this thread to answer):\n${lines.join("\n")}`;
   }
 
   /** Operator ceiling for chat-driven workspace config (config.ts + the MCP catalog file, read
@@ -303,8 +348,13 @@ export class Bot {
       const channelState = this.state.getChannel(post.channel_id);
 
       // Respond policy. Quiet mode suppresses everything except explicit
-      // mentions and DMs (including joined-thread replies).
-      const triggered = isDm || mentioned || (threadState.joined && !channelState.quiet);
+      // mentions and DMs (including joined-thread replies) — with one carve-out:
+      // a thread holding pending stakeholder questions stays answerable, because
+      // the bot itself asked for input there (see docs/DESIGN.md stakeholder layer).
+      const triggered =
+        isDm ||
+        mentioned ||
+        (threadState.joined && (!channelState.quiet || this.project.hasPendingForThread(rootId)));
       if (!triggered) return;
 
       // Admin channel policy (F-admin): DMs are always exempt. A disallowed
@@ -352,6 +402,8 @@ export class Bot {
     rootId: string;
     /** The triggering post's real author id; "" for routine/intro deliveries (no live requester). */
     requesterId: string;
+    /** The channel's team id ("" for DMs/group messages) — the stakeholder layer's project key. */
+    teamId: string;
     model: string;
     /** Error lead-in, e.g. `I couldn't finish this`. */
     errorLead: string;
@@ -368,7 +420,7 @@ export class Bot {
       const resolvedWorkspace: WorkspaceInvocation | undefined = resolveWorkspace(this.workspace.get(args.channelId), this.ceiling());
       const timeoutSec = resolvedWorkspace !== undefined ? this.cfg.workspaceTimeoutSec : this.cfg.botTimeoutSec;
       const result = await this.backend.complete({ system, prompt, model: args.model, timeoutSec, workspace: resolvedWorkspace });
-      const outcomes = await enactOps(result.ops, this.opContext(args.channelId, args.rootId, args.requesterId));
+      const outcomes = await enactOps(result.ops, this.opContext(args.channelId, args.rootId, args.requesterId, args.teamId));
       for (const o of outcomes) this.log.info(`op ${o.op}: ${o.ok ? "ok" : "rejected"} — ${o.detail}`);
 
       // Bounded one-hop follow-up for read_channel: the model had no data yet when it emitted the
@@ -388,7 +440,14 @@ export class Bot {
         const filtered = await this.filterPosts(posts, []);
         const users = await this.usernameMap(filtered);
         const externalTranscript = formatTranscript(filtered, users, me?.id ?? "");
-        const followUpPrompt = appendExternalChannelContext(prompt, target.channelName, externalTranscript);
+        // The follow-up model call sees pre-enactment context, so (a) tell it which ops already
+        // ran, and (b) drop any follow-up op IDENTICAL to one that already succeeded — otherwise
+        // a re-emitted ask_stakeholders/memory_add would duplicate durable state this same turn.
+        const enactedNotes = outcomes.filter((o) => o.ok).map((o) => `${o.op}: ${o.detail}`);
+        const alreadyEnacted = new Set(
+          result.ops.filter((_, i) => outcomes[i]?.ok).map((o) => JSON.stringify(o)),
+        );
+        const followUpPrompt = appendExternalChannelContext(prompt, target.channelName, externalTranscript, enactedNotes);
         const followUp = await this.backend.complete({
           system,
           prompt: followUpPrompt,
@@ -396,18 +455,22 @@ export class Bot {
           timeoutSec,
           workspace: resolvedWorkspace,
         });
-        const followUpOps = followUp.ops.filter((o) => o.op !== "read_channel");
-        const followUpOutcomes = await enactOps(followUpOps, this.opContext(args.channelId, args.rootId, args.requesterId));
+        const followUpOps = followUp.ops.filter(
+          (o) => o.op !== "read_channel" && !alreadyEnacted.has(JSON.stringify(o)),
+        );
+        const followUpOutcomes = await enactOps(followUpOps, this.opContext(args.channelId, args.rootId, args.requesterId, args.teamId));
         for (const o of followUpOutcomes) this.log.info(`op ${o.op}: ${o.ok ? "ok" : "rejected"} — ${o.detail} (follow-up)`);
         finalResult = followUp;
         finalOutcomes = [...outcomes, ...followUpOutcomes];
       }
 
       const warnings = opWarnings(finalOutcomes);
+      // Read AFTER enactment so a just-asked question appears and a just-answered one is gone.
       const message =
         (args.prefix ?? "") +
         finalResult.reply.trim() +
         (warnings.length > 0 ? "\n\n" + warnings.join("\n") : "") +
+        this.waitingBlock(args.teamId, args.rootId) +
         this.footer(finalResult.modelUsed);
       await args.sink(message);
       return true;
@@ -448,6 +511,7 @@ export class Bot {
       channelId: channel.id,
       rootId,
       requesterId: post.user_id,
+      teamId: channel.team_id,
       model,
       errorLead: "I couldn't finish this",
       sink: (message) => this.mm.patchPost(placeholder.id, message),
@@ -490,6 +554,7 @@ export class Bot {
           globalInstructions: admin.globalInstructions,
           channelInstructions: admin.channelInstructions[channel.id],
           ...this.workspacePromptContext(channel.id),
+          ...this.projectPromptContext(channel.team_id, rootId),
         });
         const prompt = buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext });
         return { system, prompt };
@@ -525,6 +590,7 @@ export class Bot {
           channelId,
           rootId: "",
           requesterId: "",
+          teamId: channel.team_id,
           model,
           errorLead: "I couldn't put together an intro",
           sink: (message) => this.mm.createPost({ channel_id: channelId, message }),
@@ -546,6 +612,7 @@ export class Bot {
               globalInstructions: admin.globalInstructions,
               channelInstructions: admin.channelInstructions[channelId],
               ...this.workspacePromptContext(channelId),
+              ...this.projectPromptContext(channel.team_id, ""),
             });
             const prompt =
               `You were just added to channel #${channel.name}. Recent channel history:\n` +
@@ -590,6 +657,7 @@ export class Bot {
         channelId: routine.channelId,
         rootId: "",
         requesterId: "",
+        teamId: channel.team_id,
         model,
         prefix: `⏰ **${routine.name}**\n\n`,
         errorLead: `Routine "${routine.name}" failed`,
@@ -605,6 +673,7 @@ export class Bot {
             globalInstructions: admin.globalInstructions,
             channelInstructions: admin.channelInstructions[routine.channelId],
             ...this.workspacePromptContext(routine.channelId),
+            ...this.projectPromptContext(channel.team_id, ""),
           });
           const prompt =
             `Scheduled routine "${routine.name}" (cron: ${routine.schedule}) just fired in this channel. ` +
@@ -615,6 +684,45 @@ export class Bot {
       }).then(() => undefined),
       `routine "${routine.name}"`,
     );
+  }
+
+  /**
+   * Nudge sweep for stale pending stakeholder questions: a deterministic daemon
+   * post (no backend call — nothing here is model-generated) in the question's
+   * thread, at most ONCE per question, after cfg.nudgeAfterMinutes (0 = off).
+   * Ticked from index.ts every minute; failures are logged and the question is
+   * still marked nudged — one attempt, never reminder spam.
+   */
+  async sweepQuestionNudges(now = Date.now()): Promise<void> {
+    if (this.cfg.nudgeAfterMinutes <= 0) return;
+    // track() so drain() waits for an in-flight sweep on shutdown — otherwise a restart between
+    // markNudged and the post would silently consume a question's single lifetime reminder.
+    await this.track(this.runNudgeSweep(now), "question nudge sweep");
+  }
+
+  private async runNudgeSweep(now: number): Promise<void> {
+    const due = this.project.needingNudge(now - this.cfg.nudgeAfterMinutes * 60_000);
+    for (const q of due) {
+      this.project.markNudged(q.id);
+      try {
+        const channel = await this.mm.getChannel(q.channelId);
+        // Same defense-in-depth as runRoutine: policy may have been tightened since the ask.
+        if (!isPolicyExemptChannel(channel) && !this.isChannelAllowed(channel)) {
+          this.log.info(`nudge for question ${q.id}: channel ${q.channelId} no longer allowed, skipping`);
+          continue;
+        }
+        const holders = this.project.holdersOf(q.teamId, q.role);
+        const message =
+          holders.length === 0
+            ? `⏳ Still waiting on a **${q.role}** answer for: "${q.question}" — but no one holds that role anymore. ` +
+              `An admin can re-assign it, or @${q.askedByUsername} can say "proceed anyway".`
+            : `⏳ ${holders.map((h) => `@${h.username}`).join(" ")} — still waiting on your **${q.role}** answer for: ` +
+              `"${q.question}" (asked for @${q.askedByUsername}). Reply in this thread, or @${q.askedByUsername} can say "proceed anyway".`;
+        await this.mm.createPost({ channel_id: q.channelId, root_id: q.rootId, message });
+      } catch (err) {
+        this.log.error(`nudge failed for question ${q.id}`, err);
+      }
+    }
   }
 
   /**
@@ -651,7 +759,8 @@ export class Bot {
           for (const p of newest) {
             if (p.create_at <= since || p.user_id === me.id) continue;
             if (await this.isIgnorablePost(p)) continue;
-            const wouldTrigger = isDm || hasMention(p.message ?? "", me.username) || !quiet;
+            const wouldTrigger =
+              isDm || hasMention(p.message ?? "", me.username) || !quiet || this.project.hasPendingForThread(rootId);
             if (wouldTrigger) trigger = p; // posts are oldest-first; keep the newest
           }
           if (trigger === undefined) return;

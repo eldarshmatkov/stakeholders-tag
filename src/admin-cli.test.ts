@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nonEmpty, mattermostId, sanitizeForTerminal, collectChannelRows } from "./admin-cli.ts";
+import { nonEmpty, mattermostId, mmUsername, sanitizeForTerminal, collectChannelRows } from "./admin-cli.ts";
 import type { AdminConfig } from "./admin.ts";
 import type { MattermostClient } from "./mattermost.ts";
 import { MemoryStore } from "./memory.ts";
@@ -28,6 +28,26 @@ test("nonEmpty: trims and passes through non-empty values", () => {
 test("mattermostId: trims and passes through id-shaped values", () => {
   assert.equal(mattermostId("  chan1  ", "channelId"), "chan1");
   assert.equal(mattermostId("abcDEF012-_", "channelId"), "abcDEF012-_");
+});
+
+test("mmUsername: strips a leading @, lowercases, allows dots that mattermostId rejects", () => {
+  assert.equal(mmUsername("@Marta", "username"), "marta");
+  assert.equal(mmUsername("  jane.doe ", "username"), "jane.doe");
+  assert.equal(mmUsername("dev_ops-2", "username"), "dev_ops-2");
+});
+
+test("mmUsername via the real CLI: control chars in a username are rejected before any live lookup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-cli-"));
+  try {
+    const run = spawnSync(process.execPath, [ADMIN_CLI_PATH, "set-role", "main", "user\x1b[2J", "design"], {
+      env: { ...process.env, BOT_TOKEN: "", DATA_DIR: dir },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /must look like a Mattermost username/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("mattermostId via the real CLI: rejects control chars and oversized input (exit 1, no mutation), accepts a normal id", () => {

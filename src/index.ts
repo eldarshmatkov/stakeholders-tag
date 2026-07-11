@@ -12,6 +12,7 @@ import { MemoryStore } from "./memory.ts";
 import { RoutineStore, RoutineScheduler } from "./routines.ts";
 import { AdminStore } from "./admin.ts";
 import { WorkspaceStore } from "./workspace.ts";
+import { ProjectStore } from "./project.ts";
 import { ClaudeBackend } from "./backend/claude.ts";
 import { OpencodeBackend } from "./backend/opencode.ts";
 import type { Backend } from "./backend/types.ts";
@@ -40,13 +41,14 @@ async function main(): Promise<void> {
   const routines = new RoutineStore(cfg.dataDir, log);
   const admin = new AdminStore(cfg.dataDir, cfg.adminBootstrap);
   const workspace = new WorkspaceStore(cfg.dataDir);
+  const project = new ProjectStore(cfg.dataDir);
 
   const backend: Backend =
     cfg.backend === "claude"
       ? new ClaudeBackend({ bin: cfg.claudeBin, dataDir: cfg.dataDir, log })
       : new OpencodeBackend({ bin: cfg.opencodeBin, dataDir: cfg.opencodeDataDir, log });
 
-  const bot = new Bot({ cfg, mm, state, memory, routines, admin, workspace, backend, log });
+  const bot = new Bot({ cfg, mm, state, memory, routines, admin, workspace, project, backend, log });
 
   let me;
   try {
@@ -71,6 +73,12 @@ async function main(): Promise<void> {
   const scheduler = new RoutineScheduler(routines, (routine) => bot.runRoutine(routine), log);
   scheduler.start();
 
+  // Stale-stakeholder-question reminders: minute tick, at most one nudge per question (see bot.ts).
+  const nudgeTimer = setInterval(() => {
+    bot.sweepQuestionNudges().catch((err) => log.error("question nudge sweep failed", err));
+  }, 60_000);
+  nudgeTimer.unref();
+
   const workspaceRootNames = Object.keys(cfg.workspaceRoots);
   log.info(
     `stakeholders-tag up — @${me.username} on ${cfg.mattermostUrl} · backend=${backend.name} ` +
@@ -84,6 +92,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     log.info(`${signal} received — shutting down`);
     scheduler.stop();
+    clearInterval(nudgeTimer);
     ws.close();
     await bot.drain(20_000);
     process.exit(0);

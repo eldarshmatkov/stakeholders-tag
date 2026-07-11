@@ -1,0 +1,282 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ProjectStore, normalizeRole, isTaskStatus } from "./project.ts";
+
+function withStore(fn: (store: ProjectStore, dir: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-proj-"));
+  const store = new ProjectStore(dir);
+  try {
+    fn(store, dir);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("normalizeRole: lowercases, collapses whitespace, rejects junk", () => {
+  assert.equal(normalizeRole("  Design "), "design");
+  assert.equal(normalizeRole("Back  End"), "back end");
+  assert.equal(normalizeRole("QA_lead-2"), "qa_lead-2");
+  assert.equal(normalizeRole(""), null);
+  assert.equal(normalizeRole("-starts-bad"), null);
+  assert.equal(normalizeRole("x".repeat(33)), null);
+  assert.equal(normalizeRole("naughty\nrole"), "naughty role", "newlines collapse to spaces");
+  assert.equal(normalizeRole("role!injection"), null, "punctuation outside [a-z0-9 _-] rejects");
+});
+
+test("isTaskStatus: accepts the five statuses only", () => {
+  assert.equal(isTaskStatus("todo"), true);
+  assert.equal(isTaskStatus("in_progress"), true);
+  assert.equal(isTaskStatus("cancelled"), true);
+  assert.equal(isTaskStatus("shipped"), false);
+});
+
+test("roles: assign/list/holders/has/remove round-trip, team isolation", () => {
+  withStore((store) => {
+    store.assignRole("teamA", "u1", "marta", "design");
+    store.assignRole("teamA", "u2", "eldar", "product");
+    store.assignRole("teamA", "u3", "sofia", "design");
+    store.assignRole("teamB", "u1", "marta", "backend");
+
+    assert.deepEqual(
+      store.listRoles("teamA").map((r) => `${r.role}:${r.username}`),
+      ["design:marta", "design:sofia", "product:eldar"],
+    );
+    assert.deepEqual(
+      store.holdersOf("teamA", "design").map((r) => r.userId),
+      ["u1", "u3"],
+    );
+    assert.equal(store.userHasRole("teamA", "u1", "design"), true);
+    assert.equal(store.userHasRole("teamA", "u1", "backend"), false);
+    assert.equal(store.userHasRole("teamB", "u1", "backend"), true);
+
+    // re-assign refreshes the username snapshot instead of duplicating
+    store.assignRole("teamA", "u1", "marta-renamed", "design");
+    assert.equal(store.holdersOf("teamA", "design").length, 2);
+    assert.equal(store.holdersOf("teamA", "design").find((r) => r.userId === "u1")?.username, "marta-renamed");
+
+    assert.equal(store.removeRole("teamA", "u1", "design"), true);
+    assert.equal(store.removeRole("teamA", "u1", "design"), false, "second remove fails");
+    assert.equal(store.userHasRole("teamA", "u1", "design"), false);
+  });
+});
+
+test("tasks: create appends position, duplicate-title lookup is active-only and case-insensitive", () => {
+  withStore((store) => {
+    const base = {
+      teamId: "teamA",
+      detail: "",
+      dependsOn: [] as string[],
+      channelId: "chan1",
+      rootId: "root1",
+      createdBy: "u1",
+      createdByUsername: "eldar",
+    };
+    const t1 = store.createTask({ ...base, title: "Auth rework" });
+    const t2 = store.createTask({ ...base, title: "Payments flow" });
+    assert.equal(t1.position, 1);
+    assert.equal(t2.position, 2);
+    assert.equal(t1.status, "todo");
+
+    assert.equal(store.findActiveTaskByTitle("teamA", "auth REWORK")?.id, t1.id);
+    assert.equal(store.findActiveTaskByTitle("teamB", "auth rework"), undefined, "team isolation");
+
+    // done/cancelled tasks stop blocking the title
+    store.updateTask("teamA", t1.id, { status: "done" });
+    assert.equal(store.findActiveTaskByTitle("teamA", "Auth rework"), undefined);
+    assert.deepEqual(
+      store.listActiveTasks("teamA").map((t) => t.id),
+      [t2.id],
+    );
+    assert.equal(store.listAllTasks("teamA").length, 2);
+  });
+});
+
+test("tasks: update patches status/detail, unknown id returns undefined", () => {
+  withStore((store) => {
+    const t = store.createTask({
+      teamId: "teamA",
+      title: "Modal design",
+      detail: "old",
+      dependsOn: [],
+      channelId: "c",
+      rootId: "",
+      createdBy: "u1",
+      createdByUsername: "eldar",
+    });
+    const updated = store.updateTask("teamA", t.id, { status: "in_progress", detail: "new" });
+    assert.equal(updated?.status, "in_progress");
+    assert.equal(updated?.detail, "new");
+    assert.ok((updated?.updatedAt ?? 0) >= t.updatedAt);
+    assert.equal(store.updateTask("teamA", "nope", { status: "done" }), undefined);
+    assert.equal(store.updateTask("teamB", t.id, { status: "done" }), undefined, "wrong team never matches");
+  });
+});
+
+test("tasks: reposition renumbers ranks — a NEWER task really moves to position 1, past-the-end means last", () => {
+  withStore((store) => {
+    const base = {
+      teamId: "teamA",
+      detail: "",
+      dependsOn: [] as string[],
+      channelId: "c",
+      rootId: "",
+      createdBy: "u1",
+      createdByUsername: "eldar",
+    };
+    const a = store.createTask({ ...base, title: "alpha" });
+    const b = store.createTask({ ...base, title: "beta" });
+    const c = store.createTask({ ...base, title: "gamma" });
+
+    // The regression the review caught: without renumbering, a rank collision made
+    // the OLDER task sort first and "move to position 1" silently did nothing.
+    store.updateTask("teamA", c.id, { position: 1 });
+    assert.deepEqual(
+      store.listActiveTasks("teamA").map((t) => t.title),
+      ["gamma", "alpha", "beta"],
+    );
+    assert.deepEqual(
+      store.listActiveTasks("teamA").map((t) => t.position),
+      [1, 2, 3],
+      "ranks stay contiguous after a move",
+    );
+
+    store.updateTask("teamA", c.id, { position: 99 });
+    assert.deepEqual(
+      store.listActiveTasks("teamA").map((t) => t.title),
+      ["alpha", "beta", "gamma"],
+      "past-the-end clamps to last",
+    );
+
+    // Completed tasks drop out of the ranked list; repositioning the rest stays coherent.
+    store.updateTask("teamA", a.id, { status: "done" });
+    store.updateTask("teamA", c.id, { position: 1 });
+    assert.deepEqual(
+      store.listActiveTasks("teamA").map((t) => t.title),
+      ["gamma", "beta"],
+    );
+  });
+});
+
+test("tasks: dependsOn persists and reads back", () => {
+  withStore((store) => {
+    const base = {
+      teamId: "teamA",
+      detail: "",
+      channelId: "c",
+      rootId: "",
+      createdBy: "u1",
+      createdByUsername: "eldar",
+    };
+    const t1 = store.createTask({ ...base, title: "first", dependsOn: [] });
+    const t2 = store.createTask({ ...base, title: "second", dependsOn: [t1.id] });
+    assert.deepEqual(store.getTask("teamA", t2.id)?.dependsOn, [t1.id]);
+  });
+});
+
+test("questions: ask -> pending -> answer lifecycle with counts", () => {
+  withStore((store) => {
+    const q1 = store.createQuestion({
+      teamId: "teamA",
+      channelId: "chan1",
+      rootId: "rootX",
+      role: "design",
+      question: "Modal or inline?",
+      askedBy: "u-req",
+      askedByUsername: "eldar",
+    });
+    const q2 = store.createQuestion({
+      teamId: "teamA",
+      channelId: "chan1",
+      rootId: "rootX",
+      role: "backend",
+      question: "New endpoint or extend existing?",
+      askedBy: "u-req",
+      askedByUsername: "eldar",
+    });
+    store.createQuestion({
+      teamId: "teamA",
+      channelId: "chan2",
+      rootId: "rootY",
+      role: "design",
+      question: "Elsewhere",
+      askedBy: "u-req",
+      askedByUsername: "eldar",
+    });
+
+    assert.equal(store.hasPendingForThread("rootX"), true);
+    assert.equal(store.pendingForThread("rootX").length, 2);
+    assert.equal(store.pendingCountForRoleInThread("rootX", "design"), 1);
+    assert.equal(store.pendingCountElsewhere("teamA", "rootX"), 1);
+
+    assert.equal(store.answerQuestion(q1.id, { answeredBy: "u-marta", answeredByUsername: "marta", answer: "Modal." }), true);
+    assert.equal(
+      store.answerQuestion(q1.id, { answeredBy: "u-x", answeredByUsername: "x", answer: "again" }),
+      false,
+      "answering twice fails",
+    );
+    const answered = store.getQuestion(q1.id);
+    assert.equal(answered?.status, "answered");
+    assert.equal(answered?.answeredBy, "u-marta");
+    assert.equal(answered?.answer, "Modal.");
+
+    assert.equal(store.overrideQuestion(q2.id, "Assume: extend existing endpoint"), true);
+    assert.equal(store.overrideQuestion(q2.id, "again"), false);
+    assert.equal(store.getQuestion(q2.id)?.status, "overridden");
+    assert.equal(store.hasPendingForThread("rootX"), false);
+
+    const decisions = store.recentDecisions("teamA", 10);
+    assert.equal(decisions.length, 2);
+    assert.ok(decisions.every((d) => d.status !== "pending"));
+  });
+});
+
+test("questions: nudge selection honors cutoff and once-only marking", () => {
+  withStore((store) => {
+    const q = store.createQuestion({
+      teamId: "teamA",
+      channelId: "chan1",
+      rootId: "rootX",
+      role: "design",
+      question: "Ping?",
+      askedBy: "u-req",
+      askedByUsername: "eldar",
+    });
+    assert.equal(store.needingNudge(Date.now() - 60_000).length, 0, "too fresh to nudge");
+    assert.equal(store.needingNudge(Date.now() + 60_000).length, 1);
+    store.markNudged(q.id);
+    assert.equal(store.needingNudge(Date.now() + 60_000).length, 0, "never nudged twice");
+  });
+});
+
+test("persistence: a reopened store sees the same data (real file, WAL mode)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-proj-"));
+  try {
+    const store = new ProjectStore(dir);
+    store.assignRole("teamA", "u1", "marta", "design");
+    store.createTask({
+      teamId: "teamA",
+      title: "persisted",
+      detail: "",
+      dependsOn: [],
+      channelId: "c",
+      rootId: "",
+      createdBy: "u1",
+      createdByUsername: "eldar",
+    });
+    store.close();
+
+    const reopened = new ProjectStore(dir);
+    try {
+      assert.equal(reopened.listRoles("teamA").length, 1);
+      assert.equal(reopened.listAllTasks("teamA")[0]?.title, "persisted");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

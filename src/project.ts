@@ -1,0 +1,563 @@
+// Stakeholder layer store: DATA_DIR/stakeholders.db (node:sqlite, WAL).
+//
+// The one non-JSON store in the project, deliberately: it is written by both the
+// daemon (ops.ts enactment) and the operator CLI (admin-cli.ts), potentially
+// concurrently — WAL gives real cross-process transactions where atomicWriteJson
+// cannot. Everything is keyed by team_id: "project = Mattermost team" (see
+// docs/DESIGN.md's stakeholder-layer section). DMs/group messages (team_id "")
+// never reach this store — ops decline explicitly there.
+//
+// Trust tiers (docs/DESIGN.md): role assignment is admin-gated (tier 3, like
+// workspace_set); tasks and questions are tier-1 chat ops — but answer/override
+// attribution is always validated by ops.ts against the triggering post's REAL
+// author, never the model's JSON.
+
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { shortId } from "./state.ts";
+
+export const TASK_STATUSES = ["todo", "in_progress", "blocked", "done", "cancelled"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export function isTaskStatus(value: string): value is TaskStatus {
+  return (TASK_STATUSES as readonly string[]).includes(value);
+}
+
+/** Statuses that count as "in flight" for relevance context and duplicate-title checks. */
+const ACTIVE_STATUSES = ["todo", "in_progress", "blocked"] as const;
+
+/** Injection-spam bounds enforced by ops.ts when enacting ask_stakeholders. */
+export const MAX_PENDING_PER_THREAD = 5;
+export const MAX_PENDING_PER_ROLE_IN_THREAD = 3;
+/** Ceiling on open tasks per team (ops.ts rejects task_create beyond it) — the task-list
+ * counterpart of the question caps, so injected replies can't bloat every prompt in the team. */
+export const MAX_ACTIVE_TASKS = 50;
+/** How many open tasks prompts render before summarizing the rest (prompt.ts). */
+export const TASKS_SHOWN_IN_PROMPT = 30;
+
+/** Lowercase, trim, collapse inner whitespace. Returns null when the result is not a valid role name. */
+export function normalizeRole(raw: string): string | null {
+  const role = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  return /^[a-z0-9][a-z0-9 _-]{0,31}$/.test(role) ? role : null;
+}
+
+export interface RoleAssignment {
+  teamId: string;
+  userId: string;
+  /** Username snapshot from live resolution at assignment time (display only; ids are ground truth). */
+  username: string;
+  role: string;
+  createdAt: number;
+}
+
+export interface Task {
+  id: string;
+  teamId: string;
+  title: string;
+  detail: string;
+  status: TaskStatus;
+  /** Explicit ordering within the team; lower runs earlier. Create appends; task_update can re-position. */
+  position: number;
+  /** Ids of tasks this one depends on. Only ever references tasks that existed at create time and
+   * is immutable afterward — the graph is acyclic by construction, no cycle detection needed. */
+  dependsOn: string[];
+  /** Origin references, for tracing a task back to the conversation that created it. */
+  channelId: string;
+  rootId: string;
+  createdBy: string;
+  createdByUsername: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type QuestionStatus = "pending" | "answered" | "overridden";
+
+export interface Question {
+  id: string;
+  teamId: string;
+  channelId: string;
+  /** Thread the question was asked in — answers arrive as ordinary replies there. */
+  rootId: string;
+  role: string;
+  question: string;
+  /** The real triggering post's author at ask time (ground truth requester). */
+  askedBy: string;
+  /** Username snapshot for display; the id above is what authorization checks use. */
+  askedByUsername: string;
+  status: QuestionStatus;
+  answer?: string;
+  answeredBy?: string;
+  answeredByUsername?: string;
+  /** For overridden questions: the assumption the requester chose to proceed on. */
+  assumption?: string;
+  createdAt: number;
+  answeredAt?: number;
+  nudgedAt?: number;
+}
+
+type Row = Record<string, string | number | bigint | Uint8Array | null>;
+
+function asString(v: Row[string]): string {
+  return typeof v === "string" ? v : String(v ?? "");
+}
+
+function asNumber(v: Row[string]): number {
+  return typeof v === "number" ? v : Number(v ?? 0);
+}
+
+function optString(v: Row[string]): string | undefined {
+  return typeof v === "string" ? v : undefined;
+}
+
+function optNumber(v: Row[string]): number | undefined {
+  return typeof v === "number" ? v : undefined;
+}
+
+function rowToRole(r: Row): RoleAssignment {
+  return {
+    teamId: asString(r.team_id),
+    userId: asString(r.user_id),
+    username: asString(r.username),
+    role: asString(r.role),
+    createdAt: asNumber(r.created_at),
+  };
+}
+
+function rowToTask(r: Row): Task {
+  const raw = asString(r.depends_on);
+  let dependsOn: string[];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string")) {
+      throw new Error("not a string array");
+    }
+    dependsOn = parsed as string[];
+  } catch {
+    // Never a silent fallback: a corrupt row is an explicit error, not an empty list.
+    throw new Error(`task ${asString(r.id)} has a corrupt depends_on column: ${raw}`);
+  }
+  const status = asString(r.status);
+  if (!isTaskStatus(status)) {
+    throw new Error(`task ${asString(r.id)} has an unknown status "${status}"`);
+  }
+  return {
+    id: asString(r.id),
+    teamId: asString(r.team_id),
+    title: asString(r.title),
+    detail: asString(r.detail),
+    status,
+    position: asNumber(r.position),
+    dependsOn,
+    channelId: asString(r.channel_id),
+    rootId: asString(r.root_id),
+    createdBy: asString(r.created_by),
+    createdByUsername: asString(r.created_by_username),
+    createdAt: asNumber(r.created_at),
+    updatedAt: asNumber(r.updated_at),
+  };
+}
+
+function rowToQuestion(r: Row): Question {
+  const status = asString(r.status);
+  if (status !== "pending" && status !== "answered" && status !== "overridden") {
+    throw new Error(`question ${asString(r.id)} has an unknown status "${status}"`);
+  }
+  return {
+    id: asString(r.id),
+    teamId: asString(r.team_id),
+    channelId: asString(r.channel_id),
+    rootId: asString(r.root_id),
+    role: asString(r.role),
+    question: asString(r.question),
+    askedBy: asString(r.asked_by),
+    askedByUsername: asString(r.asked_by_username),
+    status,
+    answer: optString(r.answer),
+    answeredBy: optString(r.answered_by),
+    answeredByUsername: optString(r.answered_by_username),
+    assumption: optString(r.assumption),
+    createdAt: asNumber(r.created_at),
+    answeredAt: optNumber(r.answered_at),
+    nudgedAt: optNumber(r.nudged_at),
+  };
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS roles (
+  team_id    TEXT NOT NULL,
+  user_id    TEXT NOT NULL,
+  role       TEXT NOT NULL,
+  username   TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, user_id, role)
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id                  TEXT PRIMARY KEY,
+  team_id             TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  detail              TEXT NOT NULL DEFAULT '',
+  status              TEXT NOT NULL DEFAULT 'todo',
+  position            INTEGER NOT NULL,
+  depends_on          TEXT NOT NULL DEFAULT '[]',
+  channel_id          TEXT NOT NULL,
+  root_id             TEXT NOT NULL DEFAULT '',
+  created_by          TEXT NOT NULL,
+  created_by_username TEXT NOT NULL DEFAULT '',
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_team ON tasks(team_id, status);
+CREATE TABLE IF NOT EXISTS questions (
+  id                   TEXT PRIMARY KEY,
+  team_id              TEXT NOT NULL,
+  channel_id           TEXT NOT NULL,
+  root_id              TEXT NOT NULL,
+  role                 TEXT NOT NULL,
+  question             TEXT NOT NULL,
+  asked_by             TEXT NOT NULL,
+  asked_by_username    TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'pending',
+  answer               TEXT,
+  answered_by          TEXT,
+  answered_by_username TEXT,
+  assumption           TEXT,
+  created_at           INTEGER NOT NULL,
+  answered_at          INTEGER,
+  nudged_at            INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_questions_root ON questions(root_id, status);
+CREATE INDEX IF NOT EXISTS idx_questions_team ON questions(team_id, status);
+`;
+
+export class ProjectStore {
+  private db: DatabaseSync;
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true });
+    this.db = new DatabaseSync(join(dataDir, "stakeholders.db"));
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    // The CLI and the daemon may write concurrently; wait briefly instead of failing on a lock.
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec(SCHEMA);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /** A shortId not already used in `table`'s id column (same retry discipline as memory.ts). */
+  private freshId(table: "tasks" | "questions"): string {
+    const stmt = this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`);
+    let id = shortId();
+    while (stmt.get(id) !== undefined) id = shortId();
+    return id;
+  }
+
+  // -------------------------------------------------------------------------
+  // Roles
+  // -------------------------------------------------------------------------
+
+  assignRole(teamId: string, userId: string, username: string, role: string): RoleAssignment {
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO roles (team_id, user_id, role, username, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(team_id, user_id, role) DO UPDATE SET username = excluded.username`,
+      )
+      .run(teamId, userId, role, username, createdAt);
+    return { teamId, userId, username, role, createdAt };
+  }
+
+  /** Returns true when an assignment was actually removed. */
+  removeRole(teamId: string, userId: string, role: string): boolean {
+    const result = this.db
+      .prepare(`DELETE FROM roles WHERE team_id = ? AND user_id = ? AND role = ?`)
+      .run(teamId, userId, role);
+    return result.changes > 0;
+  }
+
+  listRoles(teamId: string): RoleAssignment[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM roles WHERE team_id = ? ORDER BY role, username`)
+      .all(teamId) as Row[];
+    return rows.map(rowToRole);
+  }
+
+  holdersOf(teamId: string, role: string): RoleAssignment[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM roles WHERE team_id = ? AND role = ? ORDER BY username`)
+      .all(teamId, role) as Row[];
+    return rows.map(rowToRole);
+  }
+
+  userHasRole(teamId: string, userId: string, role: string): boolean {
+    return (
+      this.db
+        .prepare(`SELECT 1 FROM roles WHERE team_id = ? AND user_id = ? AND role = ?`)
+        .get(teamId, userId, role) !== undefined
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Tasks
+  // -------------------------------------------------------------------------
+
+  createTask(args: {
+    teamId: string;
+    title: string;
+    detail: string;
+    dependsOn: string[];
+    channelId: string;
+    rootId: string;
+    createdBy: string;
+    createdByUsername: string;
+  }): Task {
+    const id = this.freshId("tasks");
+    const now = Date.now();
+    const posRow = this.db
+      .prepare(`SELECT COALESCE(MAX(position), 0) + 1 AS next FROM tasks WHERE team_id = ?`)
+      .get(args.teamId) as Row;
+    const position = asNumber(posRow.next);
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, team_id, title, detail, status, position, depends_on, channel_id, root_id,
+                            created_by, created_by_username, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        args.teamId,
+        args.title,
+        args.detail,
+        position,
+        JSON.stringify(args.dependsOn),
+        args.channelId,
+        args.rootId,
+        args.createdBy,
+        args.createdByUsername,
+        now,
+        now,
+      );
+    const task = this.getTask(args.teamId, id);
+    if (task === undefined) throw new Error(`task ${id} vanished immediately after insert`);
+    return task;
+  }
+
+  getTask(teamId: string, id: string): Task | undefined {
+    const row = this.db.prepare(`SELECT * FROM tasks WHERE team_id = ? AND id = ?`).get(teamId, id) as
+      | Row
+      | undefined;
+    return row === undefined ? undefined : rowToTask(row);
+  }
+
+  /** Case-insensitive title match among in-flight tasks (duplicate-title rejection, routine_create precedent). */
+  findActiveTaskByTitle(teamId: string, title: string): Task | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE team_id = ? AND lower(title) = lower(?)
+         AND status IN ('${ACTIVE_STATUSES.join("','")}') LIMIT 1`,
+      )
+      .get(teamId, title.trim()) as Row | undefined;
+    return row === undefined ? undefined : rowToTask(row);
+  }
+
+  /** In-flight tasks (todo/in_progress/blocked) in explicit order — the relevance-layer prompt context. */
+  listActiveTasks(teamId: string): Task[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE team_id = ? AND status IN ('${ACTIVE_STATUSES.join("','")}')
+         ORDER BY position, created_at`,
+      )
+      .all(teamId) as Row[];
+    return rows.map(rowToTask);
+  }
+
+  countActiveTasks(teamId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM tasks WHERE team_id = ? AND status IN ('${ACTIVE_STATUSES.join("','")}')`,
+      )
+      .get(teamId) as Row;
+    return asNumber(row.n);
+  }
+
+  /** Every task including done/cancelled (operator CLI view). */
+  listAllTasks(teamId: string): Task[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks WHERE team_id = ? ORDER BY position, created_at`)
+      .all(teamId) as Row[];
+    return rows.map(rowToTask);
+  }
+
+  /**
+   * Patch a task. `position` means "target rank among the team's IN-FLIGHT tasks,
+   * 1 = first" — repositioning renumbers every active task 1..n in one transaction,
+   * so a rank collision can never silently leave the task where it was (values past
+   * the end mean "last"). Callers (ops.ts) reject repositioning a closed task.
+   */
+  updateTask(
+    teamId: string,
+    id: string,
+    patch: { status?: TaskStatus; detail?: string; position?: number },
+  ): Task | undefined {
+    const existing = this.getTask(teamId, id);
+    if (existing === undefined) return undefined;
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(`UPDATE tasks SET status = ?, detail = ?, updated_at = ? WHERE id = ?`)
+        .run(patch.status ?? existing.status, patch.detail ?? existing.detail, Date.now(), id);
+      if (patch.position !== undefined) {
+        const others = this.listActiveTasks(teamId).filter((t) => t.id !== id);
+        const index = Math.min(Math.max(patch.position - 1, 0), others.length);
+        const ordered = [...others.slice(0, index), existing, ...others.slice(index)];
+        const renumber = this.db.prepare(`UPDATE tasks SET position = ? WHERE id = ?`);
+        ordered.forEach((t, i) => renumber.run(i + 1, t.id));
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getTask(teamId, id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Questions (pending = the durable "waiting on stakeholders" state)
+  // -------------------------------------------------------------------------
+
+  createQuestion(args: {
+    teamId: string;
+    channelId: string;
+    rootId: string;
+    role: string;
+    question: string;
+    askedBy: string;
+    askedByUsername: string;
+  }): Question {
+    const id = this.freshId("questions");
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO questions (id, team_id, channel_id, root_id, role, question, asked_by, asked_by_username,
+                                status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(
+        id,
+        args.teamId,
+        args.channelId,
+        args.rootId,
+        args.role,
+        args.question,
+        args.askedBy,
+        args.askedByUsername,
+        createdAt,
+      );
+    return {
+      id,
+      teamId: args.teamId,
+      channelId: args.channelId,
+      rootId: args.rootId,
+      role: args.role,
+      question: args.question,
+      askedBy: args.askedBy,
+      askedByUsername: args.askedByUsername,
+      status: "pending",
+      createdAt,
+    };
+  }
+
+  getQuestion(id: string): Question | undefined {
+    const row = this.db.prepare(`SELECT * FROM questions WHERE id = ?`).get(id) as Row | undefined;
+    return row === undefined ? undefined : rowToQuestion(row);
+  }
+
+  pendingForThread(rootId: string): Question[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM questions WHERE root_id = ? AND status = 'pending' ORDER BY created_at`)
+      .all(rootId) as Row[];
+    return rows.map(rowToQuestion);
+  }
+
+  /** Cheap indexed check used by the respond-policy gate (quiet-mode bypass for answerable threads). */
+  hasPendingForThread(rootId: string): boolean {
+    return (
+      this.db.prepare(`SELECT 1 FROM questions WHERE root_id = ? AND status = 'pending' LIMIT 1`).get(rootId) !==
+      undefined
+    );
+  }
+
+  pendingCountForRoleInThread(rootId: string, role: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM questions WHERE root_id = ? AND role = ? AND status = 'pending'`)
+      .get(rootId, role) as Row;
+    return asNumber(row.n);
+  }
+
+  /** Every pending question in a team, oldest first (operator CLI view). */
+  pendingForTeam(teamId: string): Question[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM questions WHERE team_id = ? AND status = 'pending' ORDER BY created_at`)
+      .all(teamId) as Row[];
+    return rows.map(rowToQuestion);
+  }
+
+  /** Pending questions in the rest of the project (other threads), for the awareness line in prompts. */
+  pendingCountElsewhere(teamId: string, excludeRootId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM questions WHERE team_id = ? AND root_id != ? AND status = 'pending'`)
+      .get(teamId, excludeRootId) as Row;
+    return asNumber(row.n);
+  }
+
+  /** Record an answer; returns false when the question is missing or no longer pending. */
+  answerQuestion(id: string, args: { answeredBy: string; answeredByUsername: string; answer: string }): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE questions SET status = 'answered', answer = ?, answered_by = ?, answered_by_username = ?,
+         answered_at = ? WHERE id = ? AND status = 'pending'`,
+      )
+      .run(args.answer, args.answeredBy, args.answeredByUsername, Date.now(), id);
+    return result.changes > 0;
+  }
+
+  /** The requester chose to proceed without this answer; the assumption goes on record. */
+  overrideQuestion(id: string, assumption: string): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE questions SET status = 'overridden', assumption = ?, answered_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(assumption, Date.now(), id);
+    return result.changes > 0;
+  }
+
+  /** Answered/overridden questions, newest first — the project's decision log. */
+  recentDecisions(teamId: string, limit: number): Question[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM questions WHERE team_id = ? AND status != 'pending'
+         ORDER BY answered_at DESC LIMIT ?`,
+      )
+      .all(teamId, limit) as Row[];
+    return rows.map(rowToQuestion);
+  }
+
+  /** Pending questions old enough to nudge (created before `cutoff`) that were never nudged. */
+  needingNudge(cutoff: number): Question[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM questions WHERE status = 'pending' AND nudged_at IS NULL AND created_at <= ?
+         ORDER BY created_at`,
+      )
+      .all(cutoff) as Row[];
+    return rows.map(rowToQuestion);
+  }
+
+  markNudged(id: string): void {
+    this.db.prepare(`UPDATE questions SET nudged_at = ? WHERE id = ?`).run(Date.now(), id);
+  }
+}

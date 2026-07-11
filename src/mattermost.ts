@@ -44,8 +44,10 @@ export function isSystemAdmin(user: Pick<MmUser, "roles">): boolean {
  */
 export interface OpsMattermostClient {
   getUser(userId: string): Promise<MmUser>;
-  /** Cache-bypassing fetch — the workspace_set/workspace_clear admin checks MUST use this. */
+  /** Cache-bypassing fetch — the workspace_set/workspace_clear/role_set admin checks MUST use this. */
   getUserFresh(userId: string): Promise<MmUser>;
+  /** Always-fresh username resolution — role_set/role_remove target lookup (never trust model-claimed ids). */
+  getUserByUsername(username: string): Promise<MmUser | undefined>;
   getChannelByNameOrId(nameOrId: string): Promise<MmChannel | undefined>;
   isChannelMember(channelId: string, userId: string): Promise<boolean>;
 }
@@ -159,6 +161,23 @@ export class MattermostClient {
     this.userCache.set(userId, pending);
     pending.catch(() => this.userCache.delete(userId));
     return pending;
+  }
+
+  /**
+   * Resolve a username (leading "@" already stripped by the caller) to a user, always FRESH —
+   * role_set/role_remove grants hinge on this mapping, so it must reflect the live server, never
+   * a cache. 404 (no such user) returns undefined so the caller declines explicitly; other errors
+   * propagate. The result also refreshes the by-id cache.
+   */
+  async getUserByUsername(username: string): Promise<MmUser | undefined> {
+    try {
+      const user = await this.request<MmUser>("GET", `/users/username/${encodeURIComponent(username)}`);
+      this.userCache.set(user.id, Promise.resolve(user));
+      return user;
+    } catch (err) {
+      if (err instanceof MattermostError && err.status === 404) return undefined;
+      throw err;
+    }
   }
 
   /** Get a channel by id, with an in-memory cache. */

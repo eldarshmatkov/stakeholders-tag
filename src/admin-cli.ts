@@ -11,11 +11,12 @@ import type { Config } from "./config.ts";
 import { AdminStore, resolveChannelAllowed } from "./admin.ts";
 import type { AdminConfig, ChannelPolicy } from "./admin.ts";
 import { MattermostClient } from "./mattermost.ts";
-import type { MmChannel } from "./mattermost.ts";
+import type { MmChannel, MmTeam } from "./mattermost.ts";
 import { MemoryStore } from "./memory.ts";
 import { RoutineStore } from "./routines.ts";
 import { WorkspaceStore, loadMcpCatalog, validateWorkspaceRequest } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
+import { ProjectStore, normalizeRole } from "./project.ts";
 import { errMessage } from "./log.ts";
 
 const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: npm run admin -- <command> [args])
@@ -37,7 +38,11 @@ Commands:
   list-workspaces                                    list every channel with a workspace configured
   set-channel-workspace <channelId> <rootName> [tools] [mcpServers]
                                                      bind a channel to an operator-approved workspace root (tools/mcpServers are comma lists)
-  clear-channel-workspace <channelId>                unbind a channel's workspace`;
+  clear-channel-workspace <channelId>                unbind a channel's workspace
+  set-role <team> <username> <role>                  assign a stakeholder role on a team (team = id, name, or display name)
+  remove-role <team> <username> <role>               remove a stakeholder role assignment
+  list-roles <team>                                  list a team's stakeholder role assignments
+  list-tasks <team>                                  list a team's project tasks + pending stakeholder questions`;
 
 function fail(message: string): never {
   console.error(`❌ ${message}`);
@@ -62,6 +67,19 @@ export function mattermostId(value: string | undefined, label: string): string {
   const trimmed = nonEmpty(value, label);
   if (trimmed.length > 64 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
     fail(`${label} must look like a Mattermost id (alphanumeric, "_"/"-", max 64 chars), got "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Mattermost username args: usernames may contain "." (which mattermostId rejects),
+ * plus letters/digits/"_"/"-"; a leading "@" is accepted and stripped. Lowercased,
+ * matching Mattermost's own normalization.
+ */
+export function mmUsername(value: string | undefined, label: string): string {
+  const trimmed = nonEmpty(value, label).replace(/^@/, "").toLowerCase();
+  if (trimmed.length > 64 || !/^[a-z0-9._-]+$/.test(trimmed)) {
+    fail(`${label} must look like a Mattermost username (letters/digits/"."/"_"/"-", max 64 chars), got "${trimmed}"`);
   }
   return trimmed;
 }
@@ -182,6 +200,7 @@ async function liveDeps(): Promise<{
   admin: AdminStore;
   memory: MemoryStore;
   routines: RoutineStore;
+  project: ProjectStore;
 }> {
   const cfg = loadCfg();
   return {
@@ -189,7 +208,21 @@ async function liveDeps(): Promise<{
     admin: new AdminStore(cfg.dataDir, cfg.adminBootstrap),
     memory: new MemoryStore(cfg.dataDir),
     routines: new RoutineStore(cfg.dataDir),
+    project: new ProjectStore(cfg.dataDir),
   };
+}
+
+/** Resolve a human-typed team reference (id, name, or display name) against the bot's own teams. */
+async function resolveTeam(mm: MattermostClient, ref: string): Promise<MmTeam> {
+  const teams = await mm.getMyTeams();
+  const needle = ref.trim().toLowerCase();
+  const team = teams.find(
+    (t) => t.id === ref || t.name.toLowerCase() === needle || t.display_name.toLowerCase() === needle,
+  );
+  if (team === undefined) {
+    fail(`the bot is not on any team matching "${ref}" (its teams: ${teams.map((t) => t.name).join(", ") || "none"})`);
+  }
+  return team;
 }
 
 async function cmdListChannels(): Promise<void> {
@@ -394,6 +427,66 @@ async function main(): Promise<void> {
       const cfg = loadCfg({ requireBotToken: false });
       new WorkspaceStore(cfg.dataDir).clear(channelId);
       console.log(`channel ${channelId} workspace cleared`);
+      return;
+    }
+    case "set-role":
+    case "remove-role": {
+      const teamRef = nonEmpty(args[0], "team");
+      const username = mmUsername(args[1], "username");
+      const roleRaw = nonEmpty(args[2], "role");
+      const role = normalizeRole(roleRaw);
+      if (role === null) fail(`"${roleRaw}" is not a valid role name (1-32 chars: letters/digits/spaces/_/-)`);
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const user = await mm.getUserByUsername(username);
+      if (user === undefined) fail(`no Mattermost user named "@${username}"`);
+      if (command === "set-role") {
+        if (user.is_bot === true) fail("bots cannot hold stakeholder roles");
+        project.assignRole(team.id, user.id, user.username, role);
+        console.log(`@${user.username} now holds the "${role}" role on team "${team.display_name}"`);
+      } else {
+        if (!project.removeRole(team.id, user.id, role)) {
+          fail(`@${user.username} does not hold the "${role}" role on team "${team.display_name}"`);
+        }
+        console.log(`removed the "${role}" role from @${user.username} on team "${team.display_name}"`);
+      }
+      return;
+    }
+    case "list-roles": {
+      const teamRef = nonEmpty(args[0], "team");
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const roles = project.listRoles(team.id);
+      console.log(`stakeholder roles on team "${team.display_name}" (${team.id}):`);
+      if (roles.length === 0) {
+        console.log("  (none assigned)");
+        return;
+      }
+      for (const r of roles) console.log(`  ${r.role}: @${r.username} (${r.userId})`);
+      return;
+    }
+    case "list-tasks": {
+      const teamRef = nonEmpty(args[0], "team");
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const tasks = project.listAllTasks(team.id);
+      console.log(`project tasks on team "${team.display_name}" (${team.id}):`);
+      if (tasks.length === 0) console.log("  (none)");
+      // Task titles/details and question text originate from channel content (LLM-emitted,
+      // validated only as bounded strings) — sanitize before echoing to the operator's TTY.
+      for (const t of tasks) {
+        const deps = t.dependsOn.length > 0 ? ` deps=[${t.dependsOn.join(", ")}]` : "";
+        const detail = t.detail !== "" ? ` — ${sanitizeForTerminal(t.detail)}` : "";
+        console.log(`  ${t.position}. [${t.id}] ${sanitizeForTerminal(t.title)} — ${t.status}${deps}${detail}`);
+      }
+      const pending = project.pendingForTeam(team.id);
+      console.log(`pending stakeholder questions: ${pending.length === 0 ? "(none)" : ""}`);
+      for (const q of pending) {
+        console.log(
+          `  [${q.id}] ${sanitizeForTerminal(q.role)} in channel ${q.channelId}: ` +
+            `"${sanitizeForTerminal(q.question)}" (asked for @${sanitizeForTerminal(q.askedByUsername)})`,
+        );
+      }
       return;
     }
     default: {
