@@ -26,7 +26,17 @@ if [[ $# -lt 4 ]]; then
 fi
 
 REPO="$1"; WORKTREE="$2"; BRANCH="$3"; KEEP_CSV="$4"
-REPO="$(cd "$REPO" && pwd)"
+REPO="$(cd "$REPO" && pwd -P)"
+# Canonicalize WORKTREE to an absolute PHYSICAL path before comparing it to `git worktree list
+# --porcelain`, which prints absolute, symlink-resolved paths. Without this, a relative (or
+# trailing-slash, or symlinked) invocation misses the reuse check: on a rerun `git worktree add`
+# aborts under `set -e` ("already checked out"), and on the FIRST relative run git places the
+# worktree relative to $REPO while SKILLS_DIR resolves relative to the caller's cwd — so pruning is
+# silently skipped and ALL skills stay in what is meant to be a scoped root. The dir may not exist
+# yet, so resolve its parent and re-append the basename.
+WORKTREE="${WORKTREE%/}"
+mkdir -p "$(dirname "$WORKTREE")"
+WORKTREE="$(cd "$(dirname "$WORKTREE")" && pwd -P)/$(basename "$WORKTREE")"
 
 if [[ ! -d "$REPO/.git" ]] && ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
   echo "ERROR: $REPO is not a git repository" >&2; exit 1

@@ -99,7 +99,7 @@ Mattermost? Create a bot account, drop its token in `.env`, and skip step 2.
 - **Channel memory** — "remember for this channel: …"; list, correct, remove via chat
 - **Routines** — "every weekday at 9am post a standup reminder" → real cron-scheduled runs
 - **Model switching** — per-thread or channel default, validated against an operator allowlist
-- **Quiet mode** — "only respond when mentioned"; a mention always re-engages
+- **Quiet mode** — "only respond when mentioned"; a mention always re-engages (exception: a thread with pending stakeholder questions stays answerable so replies can resolve it)
 - **First-join intro** — on invite, reads recent history and suggests tasks it could take on
 - **Cross-channel reads** — "what did #eng-updates say about the deploy window?" pulls context
   from another channel, but only if **both** the bot **and the requester** are members of it

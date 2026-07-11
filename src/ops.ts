@@ -80,6 +80,25 @@ async function requesterUsername(ctx: OpContext): Promise<string> {
   return user.username;
 }
 
+/**
+ * Collapse ALL runs of whitespace in model-authored stakeholder text to a single space (and trim),
+ * so an injected newline cannot forge extra list lines that look daemon-verified when the text is
+ * later rendered in the ⏳ Waiting-on block / nudge posts / future prompts. The caller measures the
+ * length cap on THIS (pre-defang) form so daemon-inserted zero-width chars don't count against it.
+ */
+function collapseStakeholderText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Break up @channel/@all/@here with a zero-width space after the "@" so the bot's trusted post
+ * cannot be turned into a mass-ping. Applied AFTER the length check (see collapseStakeholderText).
+ */
+function defangGroupMentions(text: string): string {
+  const zeroWidth = String.fromCharCode(0x200b);
+  return text.replace(/@(channel|all|here)\b/gi, (_m, kw: string) => `@${zeroWidth}${kw}`);
+}
+
 export interface OpOutcome {
   op: string;
   ok: boolean;
@@ -198,8 +217,9 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       const mcpServers = Array.isArray(op.mcpServers)
         ? op.mcpServers.filter((m): m is string => typeof m === "string")
         : [];
-      // skills is an OPTIONAL allowlist: undefined (omitted) = no allowlist (all project skills on);
-      // an array (even empty) = an explicit allowlist. Preserve that distinction.
+      // skills is an OPTIONAL allowlist: undefined (omitted) = no per-channel allowlist, so
+      // resolveWorkspace defaults to the operator ceiling (all project skills only when that ceiling
+      // is "*"); an array (even empty) = an explicit allowlist. Preserve that distinction.
       const skills = Array.isArray(op.skills)
         ? op.skills.filter((s): s is string => typeof s === "string")
         : undefined;
@@ -281,14 +301,30 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       if (requester === null || !isSystemAdmin(requester)) {
         return { op: op.op, ok: false, detail: "only a Mattermost system admin can manage stakeholder roles" };
       }
-      const username = op.username.trim().replace(/^@/, "");
-      const target = await ctx.mm.getUserByUsername(username).catch(() => undefined);
+      // Lowercase to match Mattermost's own username normalization (the CLI does the same via
+      // mmUsername) — a mixed-case "@Alice" would otherwise miss the lowercase-stored "alice". No
+      // `.catch`: getUserByUsername returns undefined ONLY for a 404 and propagates every other
+      // error, so a transient outage surfaces as an explicit rejected-op warning (via enactOps'
+      // per-op catch) instead of the false claim that the user doesn't exist.
+      const username = op.username.trim().replace(/^@/, "").toLowerCase();
+      const target = await ctx.mm.getUserByUsername(username);
       if (target === undefined) {
         return { op: op.op, ok: false, detail: `no Mattermost user named "@${username}"` };
       }
       if (op.op === "role_set") {
         if (target.is_bot === true) {
           return { op: op.op, ok: false, detail: "bots cannot hold stakeholder roles" };
+        }
+        // Roles are team-scoped: a holder outside this team could never be asked (they're in none of
+        // its channels) and would be @mentioned in a team they can't see. role_remove stays
+        // unguarded so a stale grant from someone who LEFT the team can always be cleaned up.
+        const onTeam = await ctx.mm.isTeamMember(ctx.teamId, target.id).catch(() => false);
+        if (!onTeam) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `@${target.username} is not a member of this team — stakeholder roles are team-scoped`,
+          };
         }
         ctx.project.assignRole(ctx.teamId, target.id, target.username, role);
         return { op: op.op, ok: true, detail: `@${target.username} now holds the "${role}" role for this team` };
@@ -307,6 +343,13 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       }
       if (ctx.teamId === "") {
         return { op: op.op, ok: false, detail: "project tasks live on a team — not available in DMs/group messages" };
+      }
+      // Same requester guard as ask_stakeholders: routine/intro deliveries pass requesterId "" with a
+      // real teamId, and requesterUsername() returns "" (not a throw) — without this, a routine could
+      // persist a durable task with empty createdBy/createdByUsername, unattributable in a store whose
+      // whole design is attributed writes.
+      if (ctx.requesterId === "") {
+        return { op: op.op, ok: false, detail: "no live requester to attribute this task to" };
       }
       const title = op.title.trim();
       if (title.length > 200) {
@@ -370,14 +413,39 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       if (current === undefined) {
         return { op: op.op, ok: false, detail: `no task with id "${id}" in this project` };
       }
+      // Bind the validated status ONCE (op.status is already undefined-or-a-TaskStatus from above;
+      // the isTaskStatus call re-narrows it for the type checker). Reused below for both the
+      // reposition guard and the update patch — no repeated re-evaluation.
+      const nextStatus = op.status !== undefined && isTaskStatus(op.status) ? op.status : undefined;
       // Position = rank among IN-FLIGHT tasks; a task that is (or is becoming) done/cancelled
       // has no rank to move to — decline explicitly rather than pretending to reorder history.
-      const statusAfter = op.status !== undefined && isTaskStatus(op.status) ? op.status : current.status;
+      const statusAfter = nextStatus ?? current.status;
       if (op.position !== undefined && (statusAfter === "done" || statusAfter === "cancelled")) {
         return { op: op.op, ok: false, detail: `cannot re-position a ${statusAfter} task — only open tasks have an order` };
       }
+      // Reopening a done/cancelled task re-activates it, so it must clear the SAME anti-bloat gates
+      // task_create enforces — otherwise task_update is a backdoor around MAX_ACTIVE_TASKS and the
+      // unique-open-title rule (the injection defense project.ts documents on those caps).
+      const reactivating =
+        nextStatus !== undefined &&
+        (current.status === "done" || current.status === "cancelled") &&
+        nextStatus !== "done" &&
+        nextStatus !== "cancelled";
+      if (reactivating) {
+        if (ctx.project.countActiveTasks(ctx.teamId) >= MAX_ACTIVE_TASKS) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `this project already has ${MAX_ACTIVE_TASKS} open tasks — close or cancel some before reopening this one`,
+          };
+        }
+        const clash = ctx.project.findActiveTaskByTitle(ctx.teamId, current.title);
+        if (clash !== undefined && clash.id !== id) {
+          return { op: op.op, ok: false, detail: `an open task titled "${current.title}" already exists in this project` };
+        }
+      }
       const updated = ctx.project.updateTask(ctx.teamId, id, {
-        status: op.status !== undefined && isTaskStatus(op.status) ? op.status : undefined,
+        status: nextStatus,
         detail: op.detail?.trim().slice(0, 2000),
         position: op.position,
       });
@@ -415,6 +483,13 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // Validate the WHOLE batch against ground truth before recording anything — never a partial ask.
       const validated: Array<{ role: string; question: string; holders: string[] }> = [];
       const perRoleInBatch = new Map<string, number>();
+      // Resolve each role's channel-present holders at most once per op (a role may repeat up to the
+      // per-role cap) — avoids re-issuing the same isChannelMember calls for the same holders.
+      const presentByRole = new Map<string, string[]>();
+      // Reject a question whose exact (role, wording) is already pending here, or repeated within this
+      // batch. Closes the follow-up-hop duplicate: bot.ts's byte-identity op filter misses a reworded
+      // or key-reordered re-emission, so the durable store is the real dedup, like task_create's title.
+      const seenInBatch = new Set<string>();
       for (const item of op.questions) {
         if (typeof item !== "object" || item === null || typeof item.role !== "string" || typeof item.question !== "string") {
           return { op: op.op, ok: false, detail: "each question must be an object with string role and question" };
@@ -423,41 +498,64 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         if (role === null) {
           return { op: op.op, ok: false, detail: `"${item.role}" is not a valid role name` };
         }
-        const question = item.question.trim();
-        if (question === "" || question.length > 1000) {
+        // Neutralize model-authored text before it enters the daemon-authored ⏳ block, the nudge
+        // posts, and future prompts (all framed as verified ground truth). Measure the length cap on
+        // the collapsed (pre-defang) text so the zero-width chars the defang inserts for @channel/etc.
+        // never push a legitimately-sized question over the limit.
+        const collapsed = collapseStakeholderText(item.question);
+        if (collapsed === "" || collapsed.length > 1000) {
           return { op: op.op, ok: false, detail: "each question must be non-empty and at most 1000 characters" };
         }
-        const holders = ctx.project.holdersOf(ctx.teamId, role);
-        if (holders.length === 0) {
+        const question = defangGroupMentions(collapsed);
+        const dupKey = `${role}${String.fromCharCode(0)}${question}`;
+        if (seenInBatch.has(dupKey) || pendingNow.some((q) => q.role === role && q.question === question)) {
           return {
             op: op.op,
             ok: false,
-            detail: `no one holds the "${role}" role in this team — an admin can assign it with role_set`,
+            detail: `a "${role}" question with that exact wording is already pending in this thread`,
           };
         }
-        // Only holders who are live members of THIS channel can be asked here (ground truth,
-        // same isChannelMember check as read_channel's confused-deputy guard).
-        const memberships = await Promise.all(
-          holders.map((h) => ctx.mm.isChannelMember(ctx.channelId, h.userId).catch(() => false)),
-        );
-        const present = holders.filter((_, i) => memberships[i]);
-        if (present.length === 0) {
-          return {
-            op: op.op,
-            ok: false,
-            detail: `none of the "${role}" holders are members of this channel, so they can't be asked here`,
-          };
+        let present = presentByRole.get(role);
+        if (present === undefined) {
+          const holders = ctx.project.holdersOf(ctx.teamId, role);
+          if (holders.length === 0) {
+            return {
+              op: op.op,
+              ok: false,
+              detail: `no one holds the "${role}" role in this team — an admin can assign it with role_set`,
+            };
+          }
+          // Only holders who are live members of THIS channel can be asked here (ground truth, same
+          // isChannelMember check as read_channel's confused-deputy guard). No `.catch(() => false)`:
+          // isChannelMember already returns false only for a verified 404 non-membership and throws
+          // on a real API failure, which enactOps surfaces as an explicit rejected-op warning rather
+          // than the false "none of the holders are members" claim a swallowed error would produce.
+          const memberships = await Promise.all(holders.map((h) => ctx.mm.isChannelMember(ctx.channelId, h.userId)));
+          const presentHolders = holders.filter((_, i) => memberships[i]);
+          if (presentHolders.length === 0) {
+            return {
+              op: op.op,
+              ok: false,
+              detail: `none of the "${role}" holders are members of this channel, so they can't be asked here`,
+            };
+          }
+          present = presentHolders.map((h) => h.username);
+          presentByRole.set(role, present);
         }
         const inBatch = (perRoleInBatch.get(role) ?? 0) + 1;
         perRoleInBatch.set(role, inBatch);
-        if (ctx.project.pendingCountForRoleInThread(ctx.rootId, role) + inBatch > MAX_PENDING_PER_ROLE_IN_THREAD) {
+        // Per-role cap from the pending list already read above (pendingNow) — no extra query, and
+        // consistent with the total-cap check that uses the same snapshot.
+        const alreadyPendingForRole = pendingNow.filter((q) => q.role === role).length;
+        if (alreadyPendingForRole + inBatch > MAX_PENDING_PER_ROLE_IN_THREAD) {
           return {
             op: op.op,
             ok: false,
             detail: `at most ${MAX_PENDING_PER_ROLE_IN_THREAD} questions may be pending for "${role}" in one thread`,
           };
         }
-        validated.push({ role, question, holders: present.map((h) => h.username) });
+        seenInBatch.add(dupKey);
+        validated.push({ role, question, holders: present });
       }
       const askedByUsername = await requesterUsername(ctx);
       const recorded = validated.map((v) => {
@@ -469,6 +567,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
           question: v.question,
           askedBy: ctx.requesterId,
           askedByUsername,
+          holders: v.holders,
         });
         return { id: q.id, role: v.role, question: v.question, holders: v.holders };
       });

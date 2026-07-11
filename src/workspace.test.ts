@@ -246,6 +246,43 @@ test("listWorkspaceSkills: superset — follows symlinked skill dirs, recurses n
   }
 });
 
+test("listWorkspaceSkills: a skills symlink into .claude/commands does not suppress the commands catalog (superset)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-skills-bridge-"));
+  try {
+    const skills = join(dir, ".claude", "skills");
+    const commands = join(dir, ".claude", "commands");
+    mkdirSync(join(skills, "analytics"), { recursive: true });
+    writeFileSync(join(skills, "analytics", "SKILL.md"), "x");
+    mkdirSync(commands, { recursive: true });
+    writeFileSync(join(commands, "deploy.md"), "x");
+    // A skills-tree symlink whose real path is .claude/commands. The skills walk resolves it first;
+    // it must NOT mark the commands root visited in a way that skips the dedicated commands walk.
+    symlinkSync(join("..", "commands"), join(skills, "bridge"));
+
+    const got = listWorkspaceSkills(dir);
+    assert.ok(got.includes("analytics"), `analytics present: ${got.join(",")}`);
+    assert.ok(got.includes("deploy"), `deploy (command) must still be cataloged — superset invariant: ${got.join(",")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listWorkspaceSkills: a self-referential symlink cycle terminates (bounded walk, no hang)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-skills-cycle-"));
+  try {
+    const skills = join(dir, ".claude", "skills");
+    mkdirSync(join(skills, "real"), { recursive: true });
+    writeFileSync(join(skills, "real", "SKILL.md"), "x");
+    // A directory symlink pointing back at its own ancestor — an unbounded synchronous walk (a
+    // chat-triggerable daemon freeze) without the canonical-path visited guard.
+    symlinkSync(skills, join(skills, "loop"));
+    const got = listWorkspaceSkills(dir); // must return rather than recurse forever
+    assert.ok(got.includes("real"), `real skill still cataloged: ${got.join(",")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("resolveWorkspace: WORKSPACE_ALLOWED_SKILLS is an authoritative ceiling; '*' is allow-all", () => {
   const base = { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [] };
 
@@ -257,11 +294,16 @@ test("resolveWorkspace: WORKSPACE_ALLOWED_SKILLS is an authoritative ceiling; '*
   const emptyCeiling: WorkspaceCeiling = { ...CEILING, allowedSkills: [] };
   assert.deepEqual(resolveWorkspace({ ...base }, emptyCeiling)?.skills, []);
 
-  // "*" ceiling -> allow-all, no overrides (skills undefined).
+  // "*" ceiling + grant omits skills -> allow-all, no overrides (skills undefined).
   const starCeiling: WorkspaceCeiling = { ...CEILING, allowedSkills: ["*"] };
   assert.equal(resolveWorkspace({ ...base }, starCeiling)?.skills, undefined);
 
-  // Explicit subset still honored and re-intersected.
+  // "*" ceiling + an EXPLICIT per-channel allowlist -> the allowlist is HONORED (not widened to all
+  // skills). Regression guard: the "*" branch used to discard stored.skills, silently enabling every
+  // repo skill despite the admin's restriction.
+  assert.deepEqual(resolveWorkspace({ ...base, skills: ["analytics"] }, starCeiling)?.skills, ["analytics"]);
+
+  // Explicit subset still honored and re-intersected under a normal ceiling.
   assert.deepEqual(resolveWorkspace({ ...base, skills: ["analytics"] }, CEILING)?.skills, ["analytics"]);
 });
 

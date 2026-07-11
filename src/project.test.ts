@@ -187,6 +187,7 @@ test("questions: ask -> pending -> answer lifecycle with counts", () => {
       question: "Modal or inline?",
       askedBy: "u-req",
       askedByUsername: "eldar",
+      holders: ["marta"],
     });
     const q2 = store.createQuestion({
       teamId: "teamA",
@@ -196,6 +197,7 @@ test("questions: ask -> pending -> answer lifecycle with counts", () => {
       question: "New endpoint or extend existing?",
       askedBy: "u-req",
       askedByUsername: "eldar",
+      holders: ["dev"],
     });
     store.createQuestion({
       teamId: "teamA",
@@ -205,11 +207,14 @@ test("questions: ask -> pending -> answer lifecycle with counts", () => {
       question: "Elsewhere",
       askedBy: "u-req",
       askedByUsername: "eldar",
+      holders: ["marta"],
     });
 
     assert.equal(store.hasPendingForThread("rootX"), true);
     assert.equal(store.pendingForThread("rootX").length, 2);
-    assert.equal(store.pendingCountForRoleInThread("rootX", "design"), 1);
+    assert.equal(store.pendingForThread("rootX").filter((q) => q.role === "design").length, 1);
+    assert.deepEqual(q1.holders, ["marta"]);
+    assert.deepEqual(store.getQuestion(q1.id)?.holders, ["marta"]);
     assert.equal(store.pendingCountElsewhere("teamA", "rootX"), 1);
 
     assert.equal(store.answerQuestion(q1.id, { answeredBy: "u-marta", answeredByUsername: "marta", answer: "Modal." }), true);
@@ -244,10 +249,12 @@ test("questions: nudge selection honors cutoff and once-only marking", () => {
       question: "Ping?",
       askedBy: "u-req",
       askedByUsername: "eldar",
+      holders: ["marta"],
     });
     assert.equal(store.needingNudge(Date.now() - 60_000).length, 0, "too fresh to nudge");
     assert.equal(store.needingNudge(Date.now() + 60_000).length, 1);
-    store.markNudged(q.id);
+    assert.equal(store.claimNudge(q.id), true, "first claim wins");
+    assert.equal(store.claimNudge(q.id), false, "a second (overlapping) sweep's claim loses");
     assert.equal(store.needingNudge(Date.now() + 60_000).length, 0, "never nudged twice");
   });
 });

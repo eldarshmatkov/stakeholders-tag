@@ -14,7 +14,7 @@ import { MattermostClient } from "./mattermost.ts";
 import type { MmChannel, MmTeam } from "./mattermost.ts";
 import { MemoryStore } from "./memory.ts";
 import { RoutineStore } from "./routines.ts";
-import { WorkspaceStore, loadMcpCatalog, validateWorkspaceRequest } from "./workspace.ts";
+import { WorkspaceStore, ceilingFromConfig, validateWorkspaceRequest } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
 import { ProjectStore, normalizeRole } from "./project.ts";
 import { errMessage } from "./log.ts";
@@ -38,7 +38,8 @@ Commands:
   list-workspaces                                    list every channel with a workspace configured
   set-channel-workspace <channelId> <rootName> [tools] [mcpServers] [skills]
                                                      bind a channel to an operator-approved workspace root (tools/mcpServers/skills are comma lists;
-                                                     omit skills to allow all root skills, or pass a subset to restrict — needs "Skill" in tools)
+                                                     omit skills to default to the operator's WORKSPACE_ALLOWED_SKILLS ceiling — all root skills only
+                                                     when that ceiling is "*"; pass a subset to restrict further — needs "Skill" in tools)
   clear-channel-workspace <channelId>                unbind a channel's workspace
   set-role <team> <username> <role>                  assign a stakeholder role on a team (team = id, name, or display name)
   remove-role <team> <username> <role>               remove a stakeholder role assignment
@@ -106,14 +107,10 @@ function csvList(value: string | undefined): string[] {
     .filter((s) => s !== "");
 }
 
-/** The operator ceiling from config + the MCP catalog file, read fresh (a catalog edit applies live). */
+/** The operator ceiling — the shared ceilingFromConfig (workspace.ts), so the CLI validates workspace
+ * grants against exactly the same ceiling the daemon enforces (no drift when a field is added). */
 function workspaceCeiling(cfg: Config): WorkspaceCeiling {
-  return {
-    roots: cfg.workspaceRoots,
-    allowedTools: cfg.workspaceAllowedTools,
-    mcpCatalog: loadMcpCatalog(cfg.workspaceMcpCatalogFile),
-    allowedSkills: cfg.workspaceAllowedSkills,
-  };
+  return ceilingFromConfig(cfg);
 }
 
 function loadCfg(opts: { requireBotToken?: boolean } = {}): Config {
@@ -450,6 +447,11 @@ async function main(): Promise<void> {
       if (user === undefined) fail(`no Mattermost user named "@${username}"`);
       if (command === "set-role") {
         if (user.is_bot === true) fail("bots cannot hold stakeholder roles");
+        // Team-scoped roles must go to a team member (same invariant the chat role_set enforces),
+        // else the holder can never be asked and would be @mentioned in a team they can't see.
+        // remove-role stays unguarded so a stale grant from someone who left can be cleaned up.
+        const onTeam = await mm.isTeamMember(team.id, user.id).catch(() => false);
+        if (!onTeam) fail(`@${user.username} is not a member of team "${team.display_name}" — stakeholder roles are team-scoped`);
         project.assignRole(team.id, user.id, user.username, role);
         console.log(`@${user.username} now holds the "${role}" role on team "${team.display_name}"`);
       } else {

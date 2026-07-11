@@ -85,6 +85,10 @@ export interface Question {
   askedBy: string;
   /** Username snapshot for display; the id above is what authorization checks use. */
   askedByUsername: string;
+  /** Usernames of the role-holders who were verified members of this channel at ask time —
+   * the only people the "Waiting on"/nudge posts may @mention, so a non-member holder is never
+   * pinged in a (possibly private) channel they can't see. Ground-truth snapshot, display only. */
+  holders: string[];
   status: QuestionStatus;
   answer?: string;
   answeredBy?: string;
@@ -163,6 +167,18 @@ function rowToQuestion(r: Row): Question {
   if (status !== "pending" && status !== "answered" && status !== "overridden") {
     throw new Error(`question ${asString(r.id)} has an unknown status "${status}"`);
   }
+  const holdersRaw = asString(r.holders);
+  let holders: string[];
+  try {
+    const parsed: unknown = JSON.parse(holdersRaw);
+    if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string")) {
+      throw new Error("not a string array");
+    }
+    holders = parsed as string[];
+  } catch {
+    // Never a silent fallback: a corrupt row is an explicit error, not an empty list.
+    throw new Error(`question ${asString(r.id)} has a corrupt holders column: ${holdersRaw}`);
+  }
   return {
     id: asString(r.id),
     teamId: asString(r.team_id),
@@ -172,6 +188,7 @@ function rowToQuestion(r: Row): Question {
     question: asString(r.question),
     askedBy: asString(r.asked_by),
     askedByUsername: asString(r.asked_by_username),
+    holders,
     status,
     answer: optString(r.answer),
     answeredBy: optString(r.answered_by),
@@ -217,6 +234,7 @@ CREATE TABLE IF NOT EXISTS questions (
   question             TEXT NOT NULL,
   asked_by             TEXT NOT NULL,
   asked_by_username    TEXT NOT NULL DEFAULT '',
+  holders              TEXT NOT NULL DEFAULT '[]',
   status               TEXT NOT NULL DEFAULT 'pending',
   answer               TEXT,
   answered_by          TEXT,
@@ -228,7 +246,21 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE INDEX IF NOT EXISTS idx_questions_root ON questions(root_id, status);
 CREATE INDEX IF NOT EXISTS idx_questions_team ON questions(team_id, status);
+-- Serves recentDecisions() (runs per triggered team-channel message): the DESC index order
+-- satisfies ORDER BY answered_at DESC so LIMIT stops early — no temp b-tree, no growing full scan.
+CREATE INDEX IF NOT EXISTS idx_questions_decisions ON questions(team_id, answered_at DESC) WHERE status != 'pending';
+-- Serves needingNudge() (the every-60s sweep): a tiny partial index rows leave the moment they are
+-- answered/overridden/nudged, turning the sweep's full table scan into a bounded index probe.
+CREATE INDEX IF NOT EXISTS idx_questions_nudge ON questions(created_at) WHERE status = 'pending' AND nudged_at IS NULL;
 `;
+
+/** Add questions.holders to DBs created before it existed (CREATE TABLE IF NOT EXISTS won't). */
+function ensureHoldersColumn(db: DatabaseSync): void {
+  const cols = db.prepare(`PRAGMA table_info(questions)`).all() as Row[];
+  if (!cols.some((c) => asString(c.name) === "holders")) {
+    db.exec(`ALTER TABLE questions ADD COLUMN holders TEXT NOT NULL DEFAULT '[]'`);
+  }
+}
 
 export class ProjectStore {
   private db: DatabaseSync;
@@ -241,6 +273,7 @@ export class ProjectStore {
     // The CLI and the daemon may write concurrently; wait briefly instead of failing on a lock.
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
+    ensureHoldersColumn(this.db);
   }
 
   close(): void {
@@ -340,9 +373,23 @@ export class ProjectStore {
         now,
         now,
       );
-    const task = this.getTask(args.teamId, id);
-    if (task === undefined) throw new Error(`task ${id} vanished immediately after insert`);
-    return task;
+    // Construct the return value from what we just inserted — same as createQuestion; the insert
+    // is synchronous on this connection and no computed columns exist, so a re-read is redundant.
+    return {
+      id,
+      teamId: args.teamId,
+      title: args.title,
+      detail: args.detail,
+      status: "todo",
+      position,
+      dependsOn: args.dependsOn,
+      channelId: args.channelId,
+      rootId: args.rootId,
+      createdBy: args.createdBy,
+      createdByUsername: args.createdByUsername,
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   getTask(teamId: string, id: string): Task | undefined {
@@ -404,11 +451,14 @@ export class ProjectStore {
   ): Task | undefined {
     const existing = this.getTask(teamId, id);
     if (existing === undefined) return undefined;
-    this.db.exec("BEGIN");
+    this.db.exec("BEGIN IMMEDIATE");
     try {
+      // COALESCE(?, col) writes ONLY the patched columns, reading the rest from the live row inside
+      // the transaction — so a concurrent write (operator CLI) to an unpatched column is never
+      // clobbered by this call's pre-transaction snapshot (the lost-update WAL was chosen to avoid).
       this.db
-        .prepare(`UPDATE tasks SET status = ?, detail = ?, updated_at = ? WHERE id = ?`)
-        .run(patch.status ?? existing.status, patch.detail ?? existing.detail, Date.now(), id);
+        .prepare(`UPDATE tasks SET status = COALESCE(?, status), detail = COALESCE(?, detail), updated_at = ? WHERE id = ?`)
+        .run(patch.status ?? null, patch.detail ?? null, Date.now(), id);
       if (patch.position !== undefined) {
         const others = this.listActiveTasks(teamId).filter((t) => t.id !== id);
         const index = Math.min(Math.max(patch.position - 1, 0), others.length);
@@ -436,14 +486,16 @@ export class ProjectStore {
     question: string;
     askedBy: string;
     askedByUsername: string;
+    /** Usernames of the channel-present role-holders at ask time — the only ones the daemon may @mention. */
+    holders: string[];
   }): Question {
     const id = this.freshId("questions");
     const createdAt = Date.now();
     this.db
       .prepare(
         `INSERT INTO questions (id, team_id, channel_id, root_id, role, question, asked_by, asked_by_username,
-                                status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+                                holders, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
       )
       .run(
         id,
@@ -454,6 +506,7 @@ export class ProjectStore {
         args.question,
         args.askedBy,
         args.askedByUsername,
+        JSON.stringify(args.holders),
         createdAt,
       );
     return {
@@ -465,6 +518,7 @@ export class ProjectStore {
       question: args.question,
       askedBy: args.askedBy,
       askedByUsername: args.askedByUsername,
+      holders: args.holders,
       status: "pending",
       createdAt,
     };
@@ -488,13 +542,6 @@ export class ProjectStore {
       this.db.prepare(`SELECT 1 FROM questions WHERE root_id = ? AND status = 'pending' LIMIT 1`).get(rootId) !==
       undefined
     );
-  }
-
-  pendingCountForRoleInThread(rootId: string, role: string): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS n FROM questions WHERE root_id = ? AND role = ? AND status = 'pending'`)
-      .get(rootId, role) as Row;
-    return asNumber(row.n);
   }
 
   /** Every pending question in a team, oldest first (operator CLI view). */
@@ -557,7 +604,16 @@ export class ProjectStore {
     return rows.map(rowToQuestion);
   }
 
-  markNudged(id: string): void {
-    this.db.prepare(`UPDATE questions SET nudged_at = ? WHERE id = ?`).run(Date.now(), id);
+  /**
+   * Atomically CLAIM a question for nudging: sets nudged_at only if still unset, returning true to
+   * exactly one caller. Two overlapping sweeps (the 60s tick is fire-and-forget) can both read the
+   * same question from needingNudge(); the `AND nudged_at IS NULL` guard means only the first claim
+   * wins, so the loser skips the post — at most one reminder per question, even across processes.
+   */
+  claimNudge(id: string): boolean {
+    const result = this.db
+      .prepare(`UPDATE questions SET nudged_at = ? WHERE id = ? AND nudged_at IS NULL`)
+      .run(Date.now(), id);
+    return result.changes > 0;
   }
 }

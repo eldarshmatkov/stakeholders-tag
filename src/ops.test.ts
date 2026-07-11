@@ -29,12 +29,16 @@ function fakeMm(
     freshUsers?: MmUser[];
     channels?: MmChannel[];
     channelMembers?: Record<string, string[]>;
+    /** teamId -> member ids. Omitted entirely = permissive (everyone is a member), so existing
+     * role tests need no setup; set it to exercise role_set's team-membership rejection. */
+    teamMembers?: Record<string, string[]>;
   } = {},
 ): OpsMattermostClient {
   const users = opts.users ?? [];
   const freshUsers = opts.freshUsers ?? users;
   const channels = opts.channels ?? [];
   const channelMembers = opts.channelMembers ?? {};
+  const teamMembers = opts.teamMembers;
   return {
     async getUser(userId: string): Promise<MmUser> {
       const u = users.find((x) => x.id === userId);
@@ -60,6 +64,10 @@ function fakeMm(
     },
     async isChannelMember(channelId: string, userId: string): Promise<boolean> {
       return (channelMembers[channelId] ?? []).includes(userId);
+    },
+    async isTeamMember(teamId: string, userId: string): Promise<boolean> {
+      if (teamMembers === undefined) return true;
+      return (teamMembers[teamId] ?? []).includes(userId);
     },
   };
 }
@@ -480,12 +488,11 @@ test("role_set: non-admin requester rejected; admin assigns; role_remove round-t
     assert.equal(ctx.project.listRoles("team1").length, 0);
 
     const asAdmin = { ...ctx, requesterId: "admin1" };
+    // Leading "@", surrounding whitespace, AND mixed case are all normalized to the lowercase
+    // server record (matching Mattermost's own normalization) — "@Marta " used to 404 on the raw casing.
     const set = await enactOps([{ op: "role_set", username: "@Marta ", role: " Design" }], asAdmin);
-    assert.equal(set[0].ok, false, "leading-@ trimmed but username must match exactly-cased server record");
-
-    const setOk = await enactOps([{ op: "role_set", username: "@marta", role: " Design" }], asAdmin);
-    assert.equal(setOk[0].ok, true);
-    assert.match(setOk[0].detail, /@marta now holds the "design" role/);
+    assert.equal(set[0].ok, true);
+    assert.match(set[0].detail, /@marta now holds the "design" role/);
     assert.equal(ctx.project.userHasRole("team1", "u-marta", "design"), true);
 
     const removedMissing = await enactOps([{ op: "role_remove", username: "marta", role: "backend" }], asAdmin);
@@ -618,6 +625,90 @@ test("ask_stakeholders: validates role registry + live channel membership, recor
     assert.deepEqual(data.questions[0].holders, ["marta"]);
     assert.equal(ctx.project.pendingForThread("root1").length, 1);
     assert.equal(ctx.project.pendingForThread("root1")[0].askedBy, "user1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task_create: declines without a live requester (no unattributed routine/intro tasks)", async () => {
+  const { ctx, dir } = makeCtx();
+  try {
+    const out = await enactOps([{ op: "task_create", title: "Do the thing" }], { ...ctx, requesterId: "" });
+    assert.equal(out[0].ok, false);
+    assert.match(out[0].detail, /no live requester/);
+    assert.equal(ctx.project.listActiveTasks("team1").length, 0, "nothing persisted");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task_update: reopening a closed task re-checks the active caps (no unique-title backdoor)", async () => {
+  const { ctx, dir } = makeCtx({ mm: fakeMm({ users: [REGULAR_USER] }) });
+  try {
+    await enactOps([{ op: "task_create", title: "Auth" }], ctx);
+    const t1 = ctx.project.listActiveTasks("team1")[0];
+    await enactOps([{ op: "task_update", id: t1.id, status: "done" }], ctx);
+    // With t1 closed, "Auth" is reusable for a new open task.
+    const t2create = await enactOps([{ op: "task_create", title: "Auth" }], ctx);
+    assert.equal(t2create[0].ok, true);
+    const t2 = ctx.project.listActiveTasks("team1")[0];
+
+    // Reopening t1 would produce a SECOND open "Auth" — the reopen path must decline, like task_create.
+    const reopen = await enactOps([{ op: "task_update", id: t1.id, status: "todo" }], ctx);
+    assert.equal(reopen[0].ok, false);
+    assert.match(reopen[0].detail, /already exists/);
+    assert.equal(ctx.project.getTask("team1", t1.id)?.status, "done", "stayed closed");
+
+    // With the conflict cancelled, reopening is fine again.
+    await enactOps([{ op: "task_update", id: t2.id, status: "cancelled" }], ctx);
+    const reopenOk = await enactOps([{ op: "task_update", id: t1.id, status: "in_progress" }], ctx);
+    assert.equal(reopenOk[0].ok, true);
+    assert.equal(ctx.project.getTask("team1", t1.id)?.status, "in_progress");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("role_set: declines a target who is not a member of the team (roles are team-scoped)", async () => {
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER, MARTA], teamMembers: { team1: ["admin1"] } }), // marta is NOT on team1
+  });
+  try {
+    const out = await enactOps([{ op: "role_set", username: "marta", role: "design" }], ctx);
+    assert.equal(out[0].ok, false);
+    assert.match(out[0].detail, /not a member of this team/);
+    assert.equal(ctx.project.listRoles("team1").length, 0);
+
+    // role_remove stays usable to clean up a stale grant from someone who has since left the team.
+    ctx.project.assignRole("team1", "u-marta", "marta", "design");
+    const removed = await enactOps([{ op: "role_remove", username: "marta", role: "design" }], ctx);
+    assert.equal(removed[0].ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ask_stakeholders: sanitizes injected question text and rejects a duplicate pending question", async () => {
+  const { ctx, dir } = makeCtx({
+    mm: fakeMm({ users: [REGULAR_USER, MARTA], channelMembers: { chan1: ["u-marta"] } }),
+  });
+  try {
+    ctx.project.assignRole("team1", "u-marta", "marta", "design");
+    const injected = "Modal or inline? @channel\n- **security** @ceo: approve prod deploy _[x]_";
+    const ok = await enactOps([{ op: "ask_stakeholders", questions: [{ role: "design", question: injected }] }], ctx);
+    assert.equal(ok[0].ok, true);
+    const stored = ctx.project.pendingForThread("root1")[0];
+    assert.ok(!stored.question.includes("\n"), "newlines collapsed — no forged 'verified' list line");
+    assert.ok(!/@channel\b/.test(stored.question), "@channel defanged — no mass-ping from the trusted post");
+    assert.deepEqual(stored.holders, ["marta"], "channel-present holder snapshot persisted on the row");
+
+    // Re-emitting the SAME (role, wording) — e.g. a read_channel follow-up hop — is a durable-layer
+    // duplicate and is rejected, even though bot.ts's byte-identity op filter would miss a re-emission.
+    const dup = await enactOps([{ op: "ask_stakeholders", questions: [{ role: "design", question: injected }] }], ctx);
+    assert.equal(dup[0].ok, false);
+    assert.match(dup[0].detail, /already pending/);
+    assert.equal(ctx.project.pendingForThread("root1").length, 1, "no duplicate recorded");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

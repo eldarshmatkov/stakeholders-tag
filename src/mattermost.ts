@@ -50,6 +50,8 @@ export interface OpsMattermostClient {
   getUserByUsername(username: string): Promise<MmUser | undefined>;
   getChannelByNameOrId(nameOrId: string): Promise<MmChannel | undefined>;
   isChannelMember(channelId: string, userId: string): Promise<boolean>;
+  /** True when `userId` belongs to `teamId` — role_set uses it to keep team-scoped roles team-scoped. */
+  isTeamMember(teamId: string, userId: string): Promise<boolean>;
 }
 
 export interface MmFileInfo {
@@ -242,6 +244,23 @@ export class MattermostClient {
   async isChannelMember(channelId: string, userId: string): Promise<boolean> {
     try {
       await this.request<unknown>("GET", `/channels/${channelId}/members/${userId}`);
+      return true;
+    } catch (err) {
+      if (err instanceof MattermostError && err.status === 404) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * True when `userId` is a member of `teamId` — GET /teams/{teamId}/members/{userId} 404s for a
+   * non-member. Used by role_set (ops.ts): stakeholder roles are team-scoped, so a role must not be
+   * assigned to someone outside the team (they could never be asked, and would be @mentioned in a
+   * team they can't see). 404 → false; other errors propagate so a transient failure fails closed
+   * via the caller's `.catch(() => false)`, same posture as isChannelMember.
+   */
+  async isTeamMember(teamId: string, userId: string): Promise<boolean> {
+    try {
+      await this.request<unknown>("GET", `/teams/${teamId}/members/${userId}`);
       return true;
     } catch (err) {
       if (err instanceof MattermostError && err.status === 404) return false;

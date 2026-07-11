@@ -21,8 +21,8 @@ import { buildSystemPrompt, buildUserPrompt, formatTranscript, appendExternalCha
 import { enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
-import { resolveWorkspace, loadMcpCatalog, listWorkspaceSkills } from "./workspace.ts";
-import type { ProjectStore } from "./project.ts";
+import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills } from "./workspace.ts";
+import type { ProjectStore, Question } from "./project.ts";
 import { KeyedQueue } from "./queue.ts";
 
 const PLACEHOLDER = "🤔 _Thinking…_";
@@ -168,22 +168,51 @@ export class Bot {
     // The "proceed anyway" right is PER QUESTION (its own original requester —
     // ops.ts verifies exactly that), so attribute it per line, never via one header.
     const lines = pending.map((q) => {
-      const holders = this.project.holdersOf(teamId, q.role);
-      const mentions = holders.length > 0 ? holders.map((h) => `@${h.username}`).join(" ") : "(role no longer assigned)";
+      const reachable = this.reachableHolders(q);
+      const mentions =
+        reachable.length > 0 ? reachable.map((u) => `@${u}`).join(" ") : "(no channel-member holder — an admin can reassign)";
       return `- **${q.role}** ${mentions}: ${q.question} _[${q.id}]_ (asked for @${q.askedByUsername}, who can say "proceed anyway")`;
     });
     return `\n\n⏳ **Waiting on stakeholders** (reply in this thread to answer):\n${lines.join("\n")}`;
   }
 
-  /** Operator ceiling for chat-driven workspace config (config.ts + the MCP catalog file, read
-   * fresh every call like admin.get() — a catalog edit applies live, no restart needed). */
+  /**
+   * The role-holders a "Waiting on"/nudge post may @mention for a question: the channel-present
+   * snapshot captured at ask time (q.holders — never a non-member of this possibly-private channel,
+   * which is what ask_stakeholders verified), intersected with who currently holds the role so a
+   * since-revoked holder drops out. Empty when the role was reassigned away from everyone present.
+   */
+  private reachableHolders(q: Question): string[] {
+    const current = this.project.holdersOf(q.teamId, q.role).map((h) => h.username);
+    // Empty snapshot only ever means a question recorded before the holders column existed (the
+    // migration backfills '[]', and ask_stakeholders guarantees ≥1 present holder for new questions).
+    // For those transitional rows fall back to the current holders — the pre-fix behavior — rather
+    // than silently dropping the @mention and posting a false "no holder" nudge.
+    if (q.holders.length === 0) return current;
+    const currentSet = new Set(current);
+    return q.holders.filter((u) => currentSet.has(u));
+  }
+
+  /**
+   * Respond-policy predicate, shared by live posts (handlePosted) and reconnect catch-up so the two
+   * can never diverge. Quiet mode suppresses joined-thread replies EXCEPT in a thread that holds
+   * pending stakeholder questions — the bot asked for input there, so a reply must be able to wake
+   * it (see docs/DESIGN.md stakeholder layer; the exception is disclosed in the quiet_mode prompt).
+   */
+  private wouldTrigger(args: {
+    isDm: boolean;
+    mentioned: boolean;
+    joined: boolean;
+    quiet: boolean;
+    hasPending: boolean;
+  }): boolean {
+    return args.isDm || args.mentioned || (args.joined && (!args.quiet || args.hasPending));
+  }
+
+  /** Operator ceiling for chat-driven workspace config — the shared ceilingFromConfig (config.ts +
+   * the MCP catalog file, read fresh every call like admin.get() so a catalog edit applies live). */
   private ceiling(): WorkspaceCeiling {
-    return {
-      roots: this.cfg.workspaceRoots,
-      allowedTools: this.cfg.workspaceAllowedTools,
-      mcpCatalog: loadMcpCatalog(this.cfg.workspaceMcpCatalogFile),
-      allowedSkills: this.cfg.workspaceAllowedSkills,
-    };
+    return ceilingFromConfig(this.cfg);
   }
 
   /** System-prompt context describing what's available/currently bound (see prompt.ts's Workspace section). */
@@ -359,14 +388,14 @@ export class Bot {
       const threadState = this.state.getThread(rootId);
       const channelState = this.state.getChannel(post.channel_id);
 
-      // Respond policy. Quiet mode suppresses everything except explicit
-      // mentions and DMs (including joined-thread replies) — with one carve-out:
-      // a thread holding pending stakeholder questions stays answerable, because
-      // the bot itself asked for input there (see docs/DESIGN.md stakeholder layer).
-      const triggered =
-        isDm ||
-        mentioned ||
-        (threadState.joined && (!channelState.quiet || this.project.hasPendingForThread(rootId)));
+      // Respond policy (shared with reconnect catch-up via wouldTrigger so the two never diverge).
+      const triggered = this.wouldTrigger({
+        isDm,
+        mentioned,
+        joined: threadState.joined,
+        quiet: channelState.quiet,
+        hasPending: this.project.hasPendingForThread(rootId),
+      });
       if (!triggered) return;
 
       // Admin channel policy (F-admin): DMs are always exempt. A disallowed
@@ -715,7 +744,10 @@ export class Bot {
   private async runNudgeSweep(now: number): Promise<void> {
     const due = this.project.needingNudge(now - this.cfg.nudgeAfterMinutes * 60_000);
     for (const q of due) {
-      this.project.markNudged(q.id);
+      // CLAIM before posting: the 60s tick is fire-and-forget, so a slow post could let the next
+      // tick's sweep pick up the same still-unclaimed question — the atomic claim (only the first
+      // wins) keeps the guarantee of at most one reminder per question, even across two sweeps.
+      if (!this.project.claimNudge(q.id)) continue;
       try {
         const channel = await this.mm.getChannel(q.channelId);
         // Same defense-in-depth as runRoutine: policy may have been tightened since the ask.
@@ -723,12 +755,12 @@ export class Bot {
           this.log.info(`nudge for question ${q.id}: channel ${q.channelId} no longer allowed, skipping`);
           continue;
         }
-        const holders = this.project.holdersOf(q.teamId, q.role);
+        const reachable = this.reachableHolders(q);
         const message =
-          holders.length === 0
-            ? `⏳ Still waiting on a **${q.role}** answer for: "${q.question}" — but no one holds that role anymore. ` +
+          reachable.length === 0
+            ? `⏳ Still waiting on a **${q.role}** answer for: "${q.question}" — but no channel-member holds that role anymore. ` +
               `An admin can re-assign it, or @${q.askedByUsername} can say "proceed anyway".`
-            : `⏳ ${holders.map((h) => `@${h.username}`).join(" ")} — still waiting on your **${q.role}** answer for: ` +
+            : `⏳ ${reachable.map((u) => `@${u}`).join(" ")} — still waiting on your **${q.role}** answer for: ` +
               `"${q.question}" (asked for @${q.askedByUsername}). Reply in this thread, or @${q.askedByUsername} can say "proceed anyway".`;
         await this.mm.createPost({ channel_id: q.channelId, root_id: q.rootId, message });
       } catch (err) {
@@ -766,14 +798,22 @@ export class Bot {
           // already posted, or will be, on the next live trigger).
           if (!isDm && !this.isChannelAllowed(channel)) return;
           const quiet = this.state.getChannel(channelId).quiet;
+          // Loop-invariant across the per-post scan (one thread) — hoist the query out, like quiet.
+          const hasPending = this.project.hasPendingForThread(rootId);
 
           let trigger: MmPost | undefined;
           for (const p of newest) {
             if (p.create_at <= since || p.user_id === me.id) continue;
             if (await this.isIgnorablePost(p)) continue;
-            const wouldTrigger =
-              isDm || hasMention(p.message ?? "", me.username) || !quiet || this.project.hasPendingForThread(rootId);
-            if (wouldTrigger) trigger = p; // posts are oldest-first; keep the newest
+            // recentJoinedThreads only yields joined threads, so joined = true here.
+            const triggers = this.wouldTrigger({
+              isDm,
+              mentioned: hasMention(p.message ?? "", me.username),
+              joined: true,
+              quiet,
+              hasPending,
+            });
+            if (triggers) trigger = p; // posts are oldest-first; keep the newest
           }
           if (trigger === undefined) return;
 

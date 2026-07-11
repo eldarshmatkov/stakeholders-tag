@@ -114,6 +114,12 @@ class FakeMattermost {
   async isChannelMember(channelId: string, userId: string): Promise<boolean> {
     return this.channelMembers.get(channelId)?.has(userId) ?? false;
   }
+  /** teamId -> member ids; permissive default (no entry = member) since these tests pre-assign roles directly. */
+  teamMembers = new Map<string, Set<string>>();
+  async isTeamMember(teamId: string, userId: string): Promise<boolean> {
+    const set = this.teamMembers.get(teamId);
+    return set === undefined ? true : set.has(userId);
+  }
   async createPost(args: { channel_id: string; message: string; root_id?: string }): Promise<MmPost> {
     const post: MmPost = {
       id: `fake-post-${this.nextId++}`,
@@ -544,6 +550,7 @@ test("stakeholder flow: a non-holder's answer is rejected as a visible warning a
       question: "Modal or inline?",
       askedBy: "u-eldar",
       askedByUsername: "eldar",
+      holders: ["marta"],
     });
     await bot.init();
 
@@ -586,6 +593,7 @@ test("nudge sweep: posts one in-thread reminder per stale question, never twice,
       question: "Modal or inline?",
       askedBy: "u-eldar",
       askedByUsername: "eldar",
+      holders: ["marta"],
     });
     await bot.init();
 
@@ -606,6 +614,34 @@ test("nudge sweep: posts one in-thread reminder per stale question, never twice,
 
     await bot.sweepQuestionNudges(later + 60_000);
     assert.equal(mm.posts.length, 1, "one nudge per question, ever");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("nudge sweep: a pre-migration question (empty holders snapshot) still @mentions the current holder", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, project } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    project.assignRole("team1", "u-marta", "marta", "design");
+    // holders: [] simulates a question recorded before the holders column existed (migration default).
+    project.createQuestion({
+      teamId: "team1",
+      channelId: "chanO",
+      rootId: "ask-post",
+      role: "design",
+      question: "Legacy question?",
+      askedBy: "u-eldar",
+      askedByUsername: "eldar",
+      holders: [],
+    });
+    await bot.init();
+
+    await bot.sweepQuestionNudges(Date.now() + 241 * 60_000);
+    assert.equal(mm.posts.length, 1);
+    assert.match(mm.posts[0].message, /@marta/, "falls back to the current holder, not a false 'no holder' message");
+    assert.doesNotMatch(mm.posts[0].message, /no channel-member holds/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

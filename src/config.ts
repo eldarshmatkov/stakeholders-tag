@@ -105,17 +105,11 @@ export function loadDotEnv(path = ".env", env: NodeJS.ProcessEnv = process.env):
 
 const DEFAULT_ALLOWED_MODELS = "claude-opus-4-8,claude-sonnet-5,claude-haiku-4-5-20251001";
 
-function intOr(value: string | undefined, fallback: number): number {
+/** Parse an env int, falling back when below `min` (default 1). Pass min 0 where 0 means "feature off". */
+function intOr(value: string | undefined, fallback: number, min = 1): number {
   if (value === undefined || value.trim() === "") return fallback;
   const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-/** Like intOr, but 0 is a valid value (used where 0 means "feature off"). */
-function intOrAllowZero(value: string | undefined, fallback: number): number {
-  if (value === undefined || value.trim() === "") return fallback;
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
+  return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
 /** Comma list -> trimmed, non-empty entries. */
@@ -227,6 +221,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     workspaceAllowedSkills: splitCsv(env.WORKSPACE_ALLOWED_SKILLS),
     workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
     workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
-    nudgeAfterMinutes: intOrAllowZero(env.NUDGE_AFTER_MINUTES, 240),
+    nudgeAfterMinutes: intOr(env.NUDGE_AFTER_MINUTES, 240, 0),
   };
 }

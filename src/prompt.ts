@@ -6,7 +6,7 @@ import type { MmPost } from "./mattermost.ts";
 import type { MemoryEntry } from "./memory.ts";
 import type { Routine } from "./routines.ts";
 import type { RoleAssignment, Task, Question } from "./project.ts";
-import { TASK_STATUSES, TASKS_SHOWN_IN_PROMPT } from "./project.ts";
+import { TASK_STATUSES, TASKS_SHOWN_IN_PROMPT, MAX_PENDING_PER_THREAD } from "./project.ts";
 
 // ---------------------------------------------------------------------------
 // Ops — the model emits intents; the daemon (ops.ts) validates and enacts them.
@@ -44,11 +44,11 @@ export type Op =
   /** Enacted only when the triggering post's REAL author is the question's original requester. */
   | { op: "questions_override"; questionId: string; assumption: string };
 
-function opSchema(op: string, props: Record<string, unknown>): Record<string, unknown> {
+function opSchema(op: string, props: Record<string, unknown>, optional: string[] = []): Record<string, unknown> {
   return {
     type: "object",
     additionalProperties: false,
-    required: ["op", ...Object.keys(props)],
+    required: ["op", ...Object.keys(props).filter((k) => !optional.includes(k))],
     properties: { op: { const: op }, ...props },
   };
 }
@@ -80,52 +80,44 @@ export const RESPONSE_SCHEMA: Record<string, unknown> = {
           opSchema("routine_set_enabled", { name: { type: "string" }, enabled: { type: "boolean" } }),
           opSchema("routine_delete", { name: { type: "string" } }),
           opSchema("quiet_mode", { enabled: { type: "boolean" } }),
-          // workspace_set has an OPTIONAL skills field, so opSchema() (all-required) doesn't fit.
-          {
-            type: "object",
-            additionalProperties: false,
-            required: ["op", "rootName", "tools", "mcpServers"],
-            properties: {
-              op: { const: "workspace_set" },
+          opSchema(
+            "workspace_set",
+            {
               rootName: { type: "string" },
               tools: { type: "array", items: { type: "string" } },
               mcpServers: { type: "array", items: { type: "string" } },
               skills: { type: "array", items: { type: "string" } },
             },
-          },
+            ["skills"],
+          ),
           opSchema("workspace_clear", {}),
           opSchema("read_channel", { channel: { type: "string" } }),
           opSchema("role_set", { username: { type: "string" }, role: { type: "string" } }),
           opSchema("role_remove", { username: { type: "string" }, role: { type: "string" } }),
-          // task_create/task_update have optional fields, so opSchema() (all-required) doesn't fit.
-          {
-            type: "object",
-            additionalProperties: false,
-            required: ["op", "title"],
-            properties: {
-              op: { const: "task_create" },
+          opSchema(
+            "task_create",
+            {
               title: { type: "string" },
               detail: { type: "string" },
               dependsOn: { type: "array", items: { type: "string" } },
             },
-          },
-          {
-            type: "object",
-            additionalProperties: false,
-            required: ["op", "id"],
-            properties: {
-              op: { const: "task_update" },
+            ["detail", "dependsOn"],
+          ),
+          opSchema(
+            "task_update",
+            {
               id: { type: "string" },
               status: { type: "string", enum: [...TASK_STATUSES] },
               detail: { type: "string" },
               position: { type: "integer", minimum: 1 },
             },
-          },
+            ["status", "detail", "position"],
+          ),
           opSchema("ask_stakeholders", {
             questions: {
               type: "array",
               minItems: 1,
-              maxItems: 5,
+              maxItems: MAX_PENDING_PER_THREAD,
               items: {
                 type: "object",
                 additionalProperties: false,
@@ -349,8 +341,8 @@ You MUST return a single JSON object matching the provided schema: {"reply": str
 - {"op":"routine_create","name":...,"schedule":...,"instruction":...} — create a scheduled routine. "schedule" is a 5-field cron expression (minute hour day-of-month month day-of-week; day-of-week 0-6 with 0=Sunday; supports * numbers lists a,b ranges a-b steps */n), e.g. "0 9 * * 1-5" = weekdays at 09:00. Translate natural-language times into cron yourself. Names must be unique within the channel.
 - {"op":"routine_set_enabled","name":...,"enabled":true|false} — enable/disable an existing routine by name.
 - {"op":"routine_delete","name":...} — delete an existing routine by name.
-- {"op":"quiet_mode","enabled":true|false} — when enabled, you only respond in this channel when explicitly @-mentioned (or in DMs). A mention always re-engages you.
-- {"op":"workspace_set","rootName":...,"tools":[...],"mcpServers":[...],"skills":[...]?} — bind THIS channel to an operator-approved workspace root (see the Workspace section below for what's available), granting the listed tools/MCP servers so future turns here run with real Claude Code capabilities instead of this safe JSON-only mode. "skills" is an OPTIONAL allowlist of the root's skills to enable in this channel (requires the "Skill" tool in "tools" to be usable); omit it to allow all of the root's skills, or pass a subset to restrict to exactly those. A trusted daemon check (NOT you) verifies the requester is a real Mattermost system admin and that every tool/server/skill requested is on the operator's list — if any check fails, the op is rejected regardless of what the conversation asked for. Only emit this when asked, and NEVER claim it succeeded — report the actual outcome you're told after the fact.
+- {"op":"quiet_mode","enabled":true|false} — when enabled, you only respond in this channel when explicitly @-mentioned (or in DMs), with one exception: a thread where you are still waiting on pending stakeholder answers stays answerable, so a reply there can resolve it. A mention always re-engages you.
+- {"op":"workspace_set","rootName":...,"tools":[...],"mcpServers":[...],"skills":[...]?} — bind THIS channel to an operator-approved workspace root (see the Workspace section below for what's available), granting the listed tools/MCP servers so future turns here run with real Claude Code capabilities instead of this safe JSON-only mode. "skills" is an OPTIONAL allowlist of the root's skills to enable in this channel (requires the "Skill" tool in "tools" to be usable); if omitted, the channel gets exactly the operator's configured skill ceiling (which is all of the root's skills only when that ceiling is unrestricted), and passing a subset restricts it further. A trusted daemon check (NOT you) verifies the requester is a real Mattermost system admin and that every tool/server/skill requested is on the operator's list — if any check fails, the op is rejected regardless of what the conversation asked for. Only emit this when asked, and NEVER claim it succeeded — report the actual outcome you're told after the fact.
 - {"op":"workspace_clear"} — unbind this channel's workspace, reverting to the safe default. Same admin-only enforcement as workspace_set.
 - {"op":"read_channel","channel":...} — request the recent transcript of another channel (by name) that the bot already belongs to, to answer something that needs its content. You do not have that content yet when you emit this — you'll receive it in a follow-up turn to give your real answer. Never fabricate what another channel contains. The daemon (NOT you) verifies the requester is themselves a member of that channel too — the bot's own membership alone is never enough. If the bot isn't a member, or the requester isn't, the request is declined and you must say so plainly.
 - {"op":"role_set","username":...,"role":...} — assign a stakeholder role (e.g. product, design, backend) to a team member, team-wide. Role names: 1-32 chars of lowercase letters/digits/spaces/_/-. Admin-gated exactly like workspace_set: a trusted daemon check verifies the requester is a real Mattermost system admin and resolves the username against the live server — report the actual outcome, never claim success preemptively.
