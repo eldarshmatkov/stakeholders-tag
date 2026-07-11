@@ -19,6 +19,7 @@ import { RESPONSE_SCHEMA } from "../prompt.ts";
 import { BackendError, sanitizeOps } from "./types.ts";
 import type { Backend, BackendReply, BackendResult, WorkspaceInvocation } from "./types.ts";
 import { runCli } from "./subprocess.ts";
+import { listWorkspaceSkills, computeSkillOverrides } from "../workspace.ts";
 import type { Logger } from "../log.ts";
 
 /** Extract {reply, ops} from the claude CLI JSON envelope (tolerates both shapes). */
@@ -71,7 +72,36 @@ export function workspaceAllowedTools(workspace: WorkspaceInvocation | undefined
  * When `workspace` is undefined the argv is byte-identical to the plain tool-less Q&A path (the
  * overwhelming majority of channels): `--tools ""`, no `--allowedTools`, no `--permission-mode`.
  */
-export function buildClaudeArgv(args: { model: string; system: string; workspace?: WorkspaceInvocation }): string[] {
+/**
+ * The `--settings` JSON for a workspace call, or undefined for the tool-less path.
+ *
+ * SKILLS (verified live against claude 2.1.207 — the CLI has NO per-skill allow/deny FLAG:
+ * `--allowedTools "Skill(x)"` ignores the name, `--disallowedTools "Skill(x)"` HANGS. The official
+ * per-skill gate is instead `skillOverrides` in settings, passed here via `--settings`):
+ *   - `disableBundledSkills: true` — always for a workspace call, so the daemon host's bundled
+ *     skills (/code-review, /debug, /loop, …) never apply to a channel-configured workspace
+ *     (closes a real leak: they were invocable before, despite --setting-sources project).
+ *   - `skillOverrides: { <name>: "off" }` for every project skill NOT in the grant's allowlist —
+ *     "off" hides the skill AND rejects it cleanly on invocation (no hang). Absent skills default
+ *     "on", so with no allowlist only bundled skills are removed and all project skills stay on.
+ * `catalog` is the root's project skill/command names (read from cwd); pure otherwise.
+ */
+export function buildWorkspaceSettingsJson(workspace: WorkspaceInvocation, catalog: string[]): string {
+  const settings: { disableBundledSkills: true; skillOverrides?: Record<string, "off"> } = {
+    disableBundledSkills: true,
+  };
+  const overrides = computeSkillOverrides(catalog, workspace.skills);
+  if (Object.keys(overrides).length > 0) settings.skillOverrides = overrides;
+  return JSON.stringify(settings);
+}
+
+export function buildClaudeArgv(args: {
+  model: string;
+  system: string;
+  workspace?: WorkspaceInvocation;
+  /** Precomputed `--settings` JSON for a workspace call (see buildWorkspaceSettingsJson). */
+  settingsJson?: string;
+}): string[] {
   const tools = args.workspace?.tools ?? [];
   // --tools only understands bare built-in tool names, NOT scoped patterns like "Bash(git *)"
   // (that's --allowedTools's job) — verified live: passing a scoped pattern to --tools hangs
@@ -96,10 +126,12 @@ export function buildClaudeArgv(args: { model: string; system: string; workspace
   if (args.workspace !== undefined) {
     // Exclude the bot HOST's own personal ~/.claude/settings.json (hooks, mcpServers, model
     // defaults) from ever applying to a channel-configured workspace — only the target repo's
-    // own checked-in project config loads. This is also the de facto skill gate: the CLI has no
-    // per-skill flag, so only whatever `.claude/skills/` already ships in the operator-approved
-    // repo is reachable.
+    // own checked-in project config loads.
     argv.push("--setting-sources", "project");
+    // Per-channel skill control (see buildWorkspaceSettingsJson): disables host bundled skills and
+    // turns off any project skill outside the grant's allowlist. Two gates stack: the `Skill` tool
+    // must be granted to invoke ANY skill (tool ceiling), and skillOverrides restricts WHICH.
+    if (args.settingsJson !== undefined) argv.push("--settings", args.settingsJson);
   }
   argv.push("--model", args.model, "--system-prompt", args.system);
   return argv;
@@ -126,7 +158,13 @@ export class ClaudeBackend implements Backend {
     timeoutSec: number;
     workspace?: WorkspaceInvocation;
   }): Promise<BackendResult> {
-    const argv = buildClaudeArgv({ model: args.model, system: args.system, workspace: args.workspace });
+    // Workspace calls get a --settings JSON that (a) removes host bundled skills and (b) enforces
+    // the grant's skill allowlist by turning catalog-minus-grant skills off (see claude.ts notes).
+    const settingsJson =
+      args.workspace !== undefined
+        ? buildWorkspaceSettingsJson(args.workspace, listWorkspaceSkills(args.workspace.cwd))
+        : undefined;
+    const argv = buildClaudeArgv({ model: args.model, system: args.system, workspace: args.workspace, settingsJson });
 
     const cwd = args.workspace?.cwd ?? this.cwd;
     const allowedToolsArg = workspaceAllowedTools(args.workspace).join(",");

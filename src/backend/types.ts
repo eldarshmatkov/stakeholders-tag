@@ -31,6 +31,10 @@ export interface WorkspaceInvocation {
   mcpServerNames: string[];
   /** Ready to pass to `--mcp-config`; undefined when no MCP servers are granted. */
   mcpConfigJson?: string;
+  /** Per-channel skill ALLOWLIST (ceiling-intersected project skill names); undefined = no
+   * allowlist (all project skills stay on). The claude backend enforces it via a computed
+   * `skillOverrides` in `--settings`; requires the `Skill` tool in `tools` to invoke any. */
+  skills?: string[];
 }
 
 export interface Backend {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildClaudeArgv, workspaceAllowedTools, parseClaudeEnvelope } from "./claude.ts";
+import { buildClaudeArgv, workspaceAllowedTools, parseClaudeEnvelope, buildWorkspaceSettingsJson } from "./claude.ts";
 import type { WorkspaceInvocation } from "./types.ts";
 
 /** Read the value that follows `flag` in an argv, or undefined if the flag is absent. */
@@ -62,6 +62,43 @@ test("workspaceAllowedTools: undefined workspace -> empty; combines tools and mc
     workspaceAllowedTools({ cwd: "/x", tools: ["Read"], mcpServerNames: ["a", "b"] }),
     ["Read", "mcp__a", "mcp__b"],
   );
+});
+
+test("buildWorkspaceSettingsJson: always disables bundled skills; allowlist turns off catalog-minus-grant", () => {
+  const catalog = ["analytics", "ship-feature", "deploy"];
+
+  // No allowlist (skills undefined) -> only bundled skills removed, no skillOverrides key.
+  const noList = buildWorkspaceSettingsJson({ cwd: "/x", tools: ["Skill"], mcpServerNames: [] }, catalog);
+  assert.deepEqual(JSON.parse(noList), { disableBundledSkills: true });
+
+  // Allowlist [analytics] -> everything else in the catalog off.
+  const allow = buildWorkspaceSettingsJson({ cwd: "/x", tools: ["Skill"], mcpServerNames: [], skills: ["analytics"] }, catalog);
+  assert.deepEqual(JSON.parse(allow), {
+    disableBundledSkills: true,
+    skillOverrides: { "ship-feature": "off", deploy: "off" },
+  });
+
+  // Empty allowlist -> ALL catalog skills off.
+  const none = buildWorkspaceSettingsJson({ cwd: "/x", tools: ["Skill"], mcpServerNames: [], skills: [] }, catalog);
+  assert.deepEqual(JSON.parse(none), {
+    disableBundledSkills: true,
+    skillOverrides: { analytics: "off", "ship-feature": "off", deploy: "off" },
+  });
+});
+
+test("buildClaudeArgv: workspace call with settingsJson passes --settings after --setting-sources project", () => {
+  const ws: WorkspaceInvocation = { cwd: "/x", tools: ["Read", "Skill"], mcpServerNames: [], skills: ["analytics"] };
+  const settingsJson = buildWorkspaceSettingsJson(ws, ["analytics", "ship-feature"]);
+  const argv = buildClaudeArgv({ model: "m", system: "s", workspace: ws, settingsJson });
+  const ss = argv.indexOf("--setting-sources");
+  const settings = argv.indexOf("--settings");
+  assert.ok(ss > -1 && settings > ss, "--settings present and after --setting-sources");
+  assert.equal(argv[settings + 1], settingsJson);
+  assert.match(argv[settings + 1], /ship-feature":"off"/);
+
+  // Tool-less path never gets --settings.
+  const plain = buildClaudeArgv({ model: "m", system: "s" });
+  assert.equal(plain.includes("--settings"), false);
 });
 
 test("parseClaudeEnvelope: prefers structured_output, then result-as-JSON, then plain text", () => {

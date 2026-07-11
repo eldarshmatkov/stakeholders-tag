@@ -36,8 +36,9 @@ Commands:
   audit                                             list-channels, plus full memory + routines dump
   list-workspace-roots                              show the operator ceiling (WORKSPACE_ROOTS/WORKSPACE_ALLOWED_TOOLS/mcp catalog)
   list-workspaces                                    list every channel with a workspace configured
-  set-channel-workspace <channelId> <rootName> [tools] [mcpServers]
-                                                     bind a channel to an operator-approved workspace root (tools/mcpServers are comma lists)
+  set-channel-workspace <channelId> <rootName> [tools] [mcpServers] [skills]
+                                                     bind a channel to an operator-approved workspace root (tools/mcpServers/skills are comma lists;
+                                                     omit skills to allow all root skills, or pass a subset to restrict — needs "Skill" in tools)
   clear-channel-workspace <channelId>                unbind a channel's workspace
   set-role <team> <username> <role>                  assign a stakeholder role on a team (team = id, name, or display name)
   remove-role <team> <username> <role>               remove a stakeholder role assignment
@@ -111,6 +112,7 @@ function workspaceCeiling(cfg: Config): WorkspaceCeiling {
     roots: cfg.workspaceRoots,
     allowedTools: cfg.workspaceAllowedTools,
     mcpCatalog: loadMcpCatalog(cfg.workspaceMcpCatalogFile),
+    allowedSkills: cfg.workspaceAllowedSkills,
   };
 }
 
@@ -387,6 +389,7 @@ async function main(): Promise<void> {
       );
       console.log(`allowed tools: ${ceiling.allowedTools.join(", ") || "(none)"}`);
       console.log(`mcp catalog: ${Object.keys(ceiling.mcpCatalog).join(", ") || "(none)"}`);
+      console.log(`allowed skills: ${ceiling.allowedSkills.join(", ") || "(none)"}`);
       return;
     }
     case "list-workspaces": {
@@ -402,8 +405,10 @@ async function main(): Promise<void> {
         const entry = all[channelId];
         const validated = validateWorkspaceRequest(entry, ceiling);
         const status = validated.ok ? "valid" : `INVALID under current ceiling (${validated.reason})`;
+        // undefined skills = no explicit allowlist (defaults to the operator ceiling); [] = none.
+        const skillsNote = entry.skills === undefined ? "(ceiling default)" : `[${entry.skills.join(", ") || "none"}]`;
         console.log(
-          `${channelId}: root="${entry.rootName}" tools=[${entry.tools.join(", ")}] mcp=[${entry.mcpServers.join(", ")}] — ${status}`,
+          `${channelId}: root="${entry.rootName}" tools=[${entry.tools.join(", ")}] mcp=[${entry.mcpServers.join(", ")}] skills=${skillsNote} — ${status}`,
         );
       }
       return;
@@ -413,12 +418,15 @@ async function main(): Promise<void> {
       const rootName = nonEmpty(args[1], "rootName");
       const tools = csvList(args[2]);
       const mcpServers = csvList(args[3]);
+      // 5th arg present (even empty) = explicit skill allowlist; absent = undefined (all root skills).
+      const skills = args[4] !== undefined ? csvList(args[4]) : undefined;
       const cfg = loadCfg({ requireBotToken: false });
-      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers }, workspaceCeiling(cfg));
+      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers, skills }, workspaceCeiling(cfg));
       if (!validated.ok) fail(validated.reason);
-      new WorkspaceStore(cfg.dataDir).set(channelId, { rootName, tools, mcpServers });
+      new WorkspaceStore(cfg.dataDir).set(channelId, { rootName, tools, mcpServers, skills });
+      const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
       console.log(
-        `channel ${channelId} workspace set to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"})`,
+        `channel ${channelId} workspace set to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"}${skillsNote})`,
       );
       return;
     }

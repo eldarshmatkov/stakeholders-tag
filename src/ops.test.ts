@@ -64,7 +64,7 @@ function fakeMm(
   };
 }
 
-const EMPTY_CEILING: WorkspaceCeiling = { roots: {}, allowedTools: [], mcpCatalog: {} };
+const EMPTY_CEILING: WorkspaceCeiling = { roots: {}, allowedTools: [], mcpCatalog: {}, allowedSkills: [] };
 
 function makeCtx(
   overrides: Partial<{
@@ -226,6 +226,7 @@ const FULL_CEILING: WorkspaceCeiling = {
   roots: { "app-a": "/srv/repos/app-a" },
   allowedTools: ["Read", "Bash"],
   mcpCatalog: { github: { type: "stdio", command: "gh-mcp" } },
+  allowedSkills: [],
 };
 
 test("workspace_set: non-admin requester is rejected, nothing persisted", async () => {
@@ -276,6 +277,45 @@ test("workspace_set: admin requester outside the ceiling (root/tool/mcp) is reje
     assert.match(badMcp[0].detail, /not in the operator catalog/);
 
     assert.equal(ctx.workspace.get("chan1"), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace_set: a skills allowlist is validated against the ceiling, requires the Skill tool, and persists", async () => {
+  const skillCeiling: WorkspaceCeiling = {
+    roots: { "app-a": "/srv/repos/app-a" },
+    allowedTools: ["Read", "Skill"],
+    mcpCatalog: {},
+    allowedSkills: ["analytics", "ship-feature"],
+  };
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm: fakeMm({ users: [ADMIN_USER] }), workspaceCeiling: skillCeiling });
+  try {
+    // Skill outside the ceiling -> rejected, nothing persisted.
+    const badSkill = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [], skills: ["analytics", "deploy"] }],
+      ctx,
+    );
+    assert.equal(badSkill[0].ok, false);
+    assert.match(badSkill[0].detail, /deploy/);
+    assert.equal(ctx.workspace.get("chan1"), undefined);
+
+    // Skills requested without the Skill tool -> rejected.
+    const noSkillTool = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [], skills: ["analytics"] }],
+      ctx,
+    );
+    assert.equal(noSkillTool[0].ok, false);
+    assert.match(noSkillTool[0].detail, /requires the "Skill" tool/);
+
+    // Valid subset -> persists the allowlist verbatim.
+    const ok = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [], skills: ["analytics"] }],
+      ctx,
+    );
+    assert.equal(ok[0].ok, true);
+    assert.match(ok[0].detail, /skills: analytics/);
+    assert.deepEqual(ctx.workspace.get("chan1"), { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [], skills: ["analytics"] });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

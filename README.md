@@ -164,12 +164,13 @@ pre-approved directory:
 ```bash
 # 1. The operator declares the ceiling (env-only, restart required):
 WORKSPACE_ROOTS=app-a:/srv/repos/app-a
-WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash
+WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash,Skill
+WORKSPACE_ALLOWED_SKILLS=analytics,ship-feature   # optional: which repo skills are grantable
 
 # 2. A Mattermost system admin binds a channel to it — in chat:
 "@claude set this channel's workspace to app-a with tools Read and Bash"
-#    …or via CLI:
-npm run admin -- set-channel-workspace <channelId> app-a Read,Bash
+#    …or via CLI (5th arg = per-channel skill allowlist; omit to allow all the root's skills):
+npm run admin -- set-channel-workspace <channelId> app-a Read,Bash,Skill "" analytics
 ```
 
 From then on the whole channel talks to a coding agent that lives in that repo — ask it to read
@@ -185,6 +186,11 @@ code, run tests, or investigate a bug, together, in-thread. The guardrails:
 - **The host's own Claude config never leaks in.** Workspace calls run with
   `--setting-sources project --permission-mode dontAsk`: only the target repo's checked-in
   `.claude/` applies, and any tool outside the grant is denied without prompting or hanging.
+- **Skills are gated per channel.** The `Skill` tool must be granted for a channel to use any skill
+  at all; an optional per-channel skill allowlist (capped by `WORKSPACE_ALLOWED_SKILLS`) restricts
+  *which* of the repo's skills that channel may invoke, and the host's bundled skills are disabled on
+  every workspace call. So one repo can power a read-only `analytics`-only channel and a full
+  `ship-feature` channel side by side. (Mechanism verified live — see `docs/DESIGN.md`.)
 
 ## Backends
 

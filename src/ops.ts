@@ -198,16 +198,22 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       const mcpServers = Array.isArray(op.mcpServers)
         ? op.mcpServers.filter((m): m is string => typeof m === "string")
         : [];
+      // skills is an OPTIONAL allowlist: undefined (omitted) = no allowlist (all project skills on);
+      // an array (even empty) = an explicit allowlist. Preserve that distinction.
+      const skills = Array.isArray(op.skills)
+        ? op.skills.filter((s): s is string => typeof s === "string")
+        : undefined;
       const rootName = op.rootName.trim();
-      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers }, ctx.workspaceCeiling);
+      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers, skills }, ctx.workspaceCeiling);
       if (!validated.ok) {
         return { op: op.op, ok: false, detail: validated.reason };
       }
-      ctx.workspace.set(ctx.channelId, { rootName, tools, mcpServers });
+      ctx.workspace.set(ctx.channelId, { rootName, tools, mcpServers, skills });
+      const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
       return {
         op: op.op,
         ok: true,
-        detail: `workspace bound to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"})`,
+        detail: `workspace bound to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"}${skillsNote})`,
       };
     }
     case "workspace_clear": {

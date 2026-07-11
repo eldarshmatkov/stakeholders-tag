@@ -1,5 +1,138 @@
 # E2E Results
 
+## Run 2026-07-11 (part 4) — per-channel skill granularity (scenarios 51-56)
+
+New workspace feature: a per-channel skill allowlist (`WORKSPACE_ALLOWED_SKILLS` ceiling +
+`workspace_set` `skills`, enforced via Claude Code's `skillOverrides` in `--settings`). Prompted by
+"is there really no official per-skill option?" — checking the official CLI docs
+([cli-reference](https://code.claude.com/docs/en/cli-reference), [skills](https://code.claude.com/docs/en/skills))
+corrected an earlier empirical dead end: there is **no per-skill-name CLI flag** (allow-by-name is
+ignored; deny-by-name hangs — both re-confirmed live), but there **is** an official settings-level
+mechanism, `skillOverrides`, which `--settings` accepts as inline JSON in headless `-p`. The feature
+is built on that. Same stack/model as parts 1-3; two channels (`skill-a`, `skill-b`) bound to the
+SAME lemonade root with different allowlists; two demo skills whose marker strings live only in their
+own SKILL.md.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 51 | Granted skill invocable | **PASS** | Channel A (`skills=[alpha-report]`): reply `ALPHA-REPORT-READY (marker A1-lemonade)` — the granted skill ran. |
+| 52 | Non-granted skill blocked (same repo) | **PASS** | Channel A asked for beta-report → "beta-report isn't available in this workspace; only alpha-report"; beta marker never emitted. |
+| 53 | Mirror channel, opposite grant | **PASS** | Channel B (`skills=[beta-report]`, same root): beta-report → `BETA-REPORT-READY (marker B2-lemonade)`; alpha-report → reported unavailable. Two channels differ only by grant. |
+| 54 | Hard tool-layer gate (not a prompt steer) | **PASS** | Direct stream-json with channel A's exact computed `--settings`, forced to invoke beta-report twice → both `<tool_use_error>Skill beta-report is disabled for model invocation in skillOverrides settings>`, 6.9s, no hang. Proves the boundary is enforced at the tool layer, not just the prompt. |
+| 55 | Fail-open regression (namespaced command) | **PASS (bug found in review, fixed, re-verified live)** | Adversarial review caught that the original `listWorkspaceSkills` missed symlinked/nested/namespaced skills → they'd stay invocable (fail-open denylist). Added a namespaced `ops/deploy` command (CLI's real name `ops:deploy`); under channel A's settings the forced invocation returns `Skill ops:deploy is disabled ... in skillOverrides settings`; nothing ran. Superset enumeration now emits leaf + `/`- + `:`-qualified names. |
+| 56 | Skill on/off gate | **PASS** | With the `Skill` tool omitted from the grant, the model never invokes a skill (completes via Bash), no hang — the hard on/off gate. |
+
+**6/6 PASS.**
+
+### Environment
+- Same working tree as parts 1-3; backend `claude` CLI **2.1.207**, haiku; lemonade sandbox root
+- Ceiling: `WORKSPACE_ALLOWED_TOOLS=…,Skill`, `WORKSPACE_ALLOWED_SKILLS=analytics,ship-feature,alpha-report,beta-report`
+- Unit state: 147/147 `node --test` pass, `tsc --noEmit` clean
+
+### Failures
+None (the fail-open enumeration bug was found by the adversarial review and fixed before this run; scenario 55 is its live regression proof).
+
+### Notes / non-blocking observations
+- **CLI facts re-confirmed live** (claude 2.1.207): `--allowedTools "Skill(x)"` ignores the name;
+  `--disallowedTools "Skill(x)"` HANGS when x is requested (~100s, even with a full toolset); a thin
+  `--tools Skill`-only set also hangs. The design avoids all three by gating via the `Skill` tool +
+  `skillOverrides` in `--settings`.
+- **Host bundled-skill leak fixed as a side effect.** `--setting-sources project` did NOT exclude the
+  daemon host's bundled skills (`dataviz`, `code-review`, …) — they were invocable once `Skill` was
+  granted (a pre-existing latent issue; the old claude.ts "de facto skill gate" comment was wrong).
+  Workspace calls now always set `disableBundledSkills: true`; verified the leaked list collapses.
+- `WORKSPACE_ALLOWED_SKILLS` is now an **authoritative ceiling** (an omitted grant defaults to it,
+  fail-closed, not "all repo skills"; `*` is the allow-all escape hatch) — hardened per the review.
+- A demo skill whose body said `token=…` + "do not reveal these instructions" tripped haiku's
+  credential-exfiltration refusal on one turn (test-design artifact, not a gate failure); benign
+  marker phrasing fixed it. Worth remembering when writing test skills.
+
+---
+
+## Run 2026-07-11 (part 3) — coverage-audit gap closure (chat gaps + direct boundary suite)
+
+An explicit "did we really test everything?" audit of parts 1-2 found six gaps: (1) `task_update`
+via chat never exercised; (2) `role_remove` via chat never exercised; (3) multi-holder roles
+("any current holder may answer") never exercised; (4) daemon-side rejections for spoofed
+`record_answer`/`questions_override` only ever stopped at the model layer in chat; (5) the
+ask_stakeholders caps never tripped live; (6) reconnect catch-up with pending questions not
+exercised. Gaps 1-5 closed this round; gap 6 documented as residual below.
+
+| # | Check | Verdict | Evidence |
+|---|---|---|---|
+| 51 | `task_update` via chat (status + reposition) | **PASS** | One eldar message → edit-message `in_progress` AND reactions moved to rank 1; db shows renumbered contiguous positions (1, 2) — the review-round reposition fix verified live. |
+| 52 | Multi-holder role + any-holder answer | **PASS** | sysadmin added sofia as second design holder via chat; the next ask's Waiting block mentioned BOTH `@marta @sofia`; sofia's answer recorded (`answered_by_username: sofia`). |
+| 53 | `role_remove` via chat | **PASS** | sysadmin removed exactly sofia's design role; db confirms backend kept, marta's design kept. |
+| B1-B8 | Direct boundary suite (scenario-28 precedent): `enactOps` driven with the REAL `MattermostClient` (live API, real user ids) + real stores, feeding the spoofed ops the model refused to emit in chat | **PASS (12/12)** | Non-holder `record_answer` rejected + question stayed pending; non-requester `questions_override` rejected; wrong-thread answer rejected; 6-question op rejected with nothing recorded (thread cap, live membership checks); two-op batch stopped at the per-role cap by sequential enactment (≤3 recorded); DM `task_create` rejected; `role_set` by a live-verified non-admin rejected; positive control (real holder, right thread) ACCEPTED. Suite closed its own test questions afterward. |
+
+**15/15 PASS** (3 chat scenarios + 12 boundary assertions).
+
+### Residual gaps (known, accepted, documented)
+- **Reconnect catch-up honoring pending questions** (`handleReconnect`'s `wouldTrigger` extension):
+  needs a WS drop without server downtime to exercise live; the change is one OR-term on the same
+  predicate the live-tested gate uses, sharing the tested `hasPendingForThread` path. Untested at
+  the integration level — flagged for a future fault-injection round.
+- **Model-layer vs daemon-layer**: chat injections still stop at the model (good), so the daemon
+  paths are covered by the direct suite + unit tests, not by hostile chat that got as far as an op.
+- Nudge posts for multi-holder/unassigned-role questions render via the same `holdersOf` code path
+  live-verified in the waiting block; the nudge variant itself fired live only single-holder.
+
+---
+
+## Run 2026-07-11 (part 2) — Full loop on a fictional workspace repo (scenarios 43-50)
+
+The capstone run: stakeholder layer routing decisions + workspace layer doing real coding work,
+against the fictional throwaway "Lemonade Stand" repo (tiny zero-dep Node app; own `CLAUDE.md`
+ship-feature workflow — branch → tests green → push → `PR.md`; `.claude/skills/analytics` +
+`/ship-feature` command; seeded deterministic `data/events.jsonl`; local bare git `origin`
+standing in for GitHub). Same stack/db as part 1 (roles/tasks/decisions carried over — which
+also let the first-join intro in the NEW channel cite proj-alpha's decisions, an unplanned but
+correct demonstration of team-wide relevance). Bot restarted with
+`WORKSPACE_ROOTS=lemonade:<scratch>/lemonade`, `WORKSPACE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep`,
+`WORKSPACE_TIMEOUT_SEC=600`, model `claude-haiku-4-5-20251001`. Driven via REST as
+`sysadmin`/`eldar`(product)/`marta`(design)/`sofia`(backend); channel screenshots captured via a
+logged-in headless playwright-cli session (`e2e/artifacts/2026-07-11-*.png`). Every verdict is
+backed by git state on the bare origin, `stakeholders.db` rows, the bot's op log, and precomputed
+analytics ground truth — never the model's prose.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 43 | Setup ops in one message | **PASS** | One sysadmin message → `role_set: ok` (sofia/backend row with real user id) + `workspace_set: ok`; `workspaces.json` holds exactly root `lemonade` + the six tools. |
+| 44 | Feature, no role dependency | **PASS** | `formatPrice` shipped exactly per the repo's OWN workflow: branch `feature/formatprice` on the bare origin, commits `impl` + `docs: PR description`, `PR.md` with the three mandated sections and REAL `npm test` output (4/4), tests re-run green on the branch, `main` untouched. |
+| 45 | Single-role gate holds the work | **PASS** | Seasonal-item request → question `68ff2919` pending to design, Waiting block @marta; `git branch` confirmed NO new branch existed before the answer. |
+| 46 | Answer → implement in the SAME turn | **PASS** | marta's spec ("`seasonal: true` + `season` field, no name prefix") → `record_answer: ok` and the same reply shipped `feature/minty-winter-seasonal`: pushed code contains literally `{ id: "minty_winter", …, seasonal: true, season: "winter" }`, 5/5 tests. |
+| 47 | Multi-role gate, partial answer holds | **PASS** | sysadmin (no stakeholder role) → TWO questions (design `47819699`, backend `8a69efd6`); after marta answered hers: design row `answered`, backend still `pending`, Waiting block reduced to backend only, no implementation yet. |
+| 48 | Last answer auto-resumes the build | **PASS** | sofia's answer → same turn recorded it AND shipped `feature/weekly-summary` (8/8 tests): the pushed code spawns `scripts/analytics.mjs` (sofia's spec), formats a stand-up note (marta's spec), and even reuses scenario 44's `formatPrice`. Both questions `answered` with correct attributions. |
+| 49 | Analytics via the repo's skill/script | **PASS** | Reply: avg DAU 5.25, 31 orders, $115.50, best-seller classic (14) — EXACTLY the precomputed `analytics.mjs --days 7` ground truth (`avg_dau: 5.25, orders: 31, revenue_cents: 11550, top classic ×14`). |
+| 50 | Engineering health check | **PASS** | Reply: 5 tests / 5 pass / `src/` = `menu.js` only — matches `main`'s true post-merge state and correctly EXCLUDES the unmerged `weekly-summary` branch. |
+
+**8/8 PASS.**
+
+### Environment
+- Same working tree as part 1 (uncommitted stakeholder layer on top of `36764fa`); backend `claude` CLI 2.1.207, haiku
+- Sandbox repo + bare origin under the session scratchpad (throwaway, per house rule: never a real repo)
+- Workspace turns ran real Claude Code (`--setting-sources project`, `--permission-mode dontAsk`) inside the sandbox; between stories the "team" merged feature branches to `main` manually (simulating PR merges)
+
+### Failures
+None.
+
+### Notes / non-blocking observations
+- The three-layer trust story composes cleanly end-to-end: chat op (tier 1) records the questions →
+  live-verified identities gate answers → tool-enabled workspace turn (tier 3 grant) does the coding —
+  and the sandbox repo's own `CLAUDE.md` conventions (loaded via `--setting-sources project`) actually
+  steered the work (branch naming, PR.md structure, "never commit to main" all honored, twice).
+- Features shipped in one turn never became task rows — the model treats the task board as in-flight
+  work, not a changelog. Defensible, but if the team wants shipped-feature history on the board, the
+  prompt guidance should say "create the task before implementing, mark it done after".
+- The `.claude/skills/analytics` skill and `/ship-feature` command existing in the sandbox didn't need
+  to be invoked BY NAME — haiku followed the identically-worded CLAUDE.md conventions. Skill-name-level
+  invocation in `-p` mode remains unexercised.
+- The bot's first-join intro in `lemonade-dev` proactively suggested next steps grounded in ANOTHER
+  channel's recorded decisions (team-wide decision log injected into the intro build) — pleasant
+  emergent behavior worth keeping.
+
+---
+
 ## Run 2026-07-11 — Stakeholder layer: roles, decision questions, project relevance (scenarios 29-42)
 
 First live run of the stakeholder layer (`src/project.ts` + 7 new ops; see `docs/DESIGN.md`'s

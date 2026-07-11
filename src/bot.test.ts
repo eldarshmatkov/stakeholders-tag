@@ -169,6 +169,7 @@ function buildTestConfig(dataDir: string): Config {
     // Feature off by default in tests, exactly like production until an operator opts in.
     workspaceRoots: {},
     workspaceAllowedTools: [],
+    workspaceAllowedSkills: [],
     workspaceMcpCatalogFile: undefined,
     workspaceTimeoutSec: 30,
     nudgeAfterMinutes: 240,

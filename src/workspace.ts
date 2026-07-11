@@ -15,7 +15,7 @@
 // `bypassPermissions` would let a request skip the tool ceiling's scoped patterns entirely, so
 // that knob is hardcoded, not exposed.
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteJson, readJsonOr } from "./state.ts";
 
@@ -23,6 +23,10 @@ export interface WorkspaceConfig {
   rootName: string;
   tools: string[];
   mcpServers: string[];
+  /** Per-channel skill ALLOWLIST (project skill/command names). Every catalog skill NOT listed is
+   * turned off via skillOverrides. undefined = no allowlist (all project skills stay on). Requires
+   * the `Skill` tool in `tools` to actually invoke any of them. */
+  skills?: string[];
 }
 
 /** name -> arbitrary MCP server definition (stdio/http/sse shape), operator-authored, passed through verbatim. */
@@ -33,6 +37,10 @@ export interface WorkspaceCeiling {
   roots: Record<string, string>;
   allowedTools: string[];
   mcpCatalog: McpCatalog;
+  /** Operator allowlist of skill names a grant's `skills` may include (WORKSPACE_ALLOWED_SKILLS).
+   * Empty = no skills grantable. Enforced like allowedTools: any out-of-ceiling skill rejects the
+   * whole request. */
+  allowedSkills: string[];
 }
 
 export interface ResolvedWorkspace {
@@ -43,6 +51,9 @@ export interface ResolvedWorkspace {
   mcpServerNames: string[];
   /** Ready to pass to `--mcp-config`; undefined when no MCP servers are granted. */
   mcpConfigJson?: string;
+  /** Ceiling-intersected skill allowlist; undefined = no allowlist (all project skills on). The
+   * backend turns catalog-minus-this "off" via skillOverrides (see claude.ts). */
+  skills?: string[];
 }
 
 /** Load + sanitize the operator's MCP catalog file. Missing/corrupt/wrong-shaped -> empty catalog
@@ -66,7 +77,7 @@ export function loadMcpCatalog(filePath: string | undefined): McpCatalog {
  * typo in one name can't quietly produce a smaller-than-intended grant that looks like success.
  */
 export function validateWorkspaceRequest(
-  request: { rootName: string; tools: string[]; mcpServers: string[] },
+  request: { rootName: string; tools: string[]; mcpServers: string[]; skills?: string[] },
   ceiling: WorkspaceCeiling,
 ): { ok: true; cwd: string } | { ok: false; reason: string } {
   const cwd = ceiling.roots[request.rootName];
@@ -90,6 +101,21 @@ export function validateWorkspaceRequest(
   const badServers = request.mcpServers.filter((m) => !(m in ceiling.mcpCatalog));
   if (badServers.length > 0) {
     return { ok: false, reason: `MCP server(s) not in the operator catalog: ${badServers.join(", ")}` };
+  }
+  // "*" in the operator allowlist means "all skills grantable" (escape hatch); otherwise every
+  // requested skill must be on the list.
+  const allowAllSkills = ceiling.allowedSkills.includes("*");
+  const badSkills = allowAllSkills ? [] : (request.skills ?? []).filter((s) => !ceiling.allowedSkills.includes(s));
+  if (badSkills.length > 0) {
+    return {
+      ok: false,
+      reason: `skill(s) not on the operator allowlist: ${badSkills.join(", ")} (allowed: ${ceiling.allowedSkills.join(", ") || "(none)"})`,
+    };
+  }
+  // A skills allowlist is meaningless without the Skill tool to invoke them — fail loud, not a
+  // grant that silently can't use its skills.
+  if ((request.skills ?? []).length > 0 && !request.tools.includes("Skill")) {
+    return { ok: false, reason: 'granting skills also requires the "Skill" tool in the tools list' };
   }
   return { ok: true, cwd };
 }
@@ -127,12 +153,100 @@ export function resolveWorkspace(
   const validated = validateWorkspaceRequest(stored, ceiling);
   if (!validated.ok) return undefined;
   const mcpServerNames = selectMcpServers(stored.mcpServers, ceiling.mcpCatalog);
+  // The operator's WORKSPACE_ALLOWED_SKILLS is an authoritative ceiling, applied even when the
+  // grant omits `skills` (fail-closed): an omitted allowlist defaults to exactly what the operator
+  // permits, never "all repo skills". "*" is the explicit allow-all escape hatch (no overrides).
+  // The result is re-intersected with the CURRENT ceiling each turn (an operator can shrink it),
+  // same live-revalidation posture as tools/MCP.
+  let skills: string[] | undefined;
+  if (ceiling.allowedSkills.includes("*")) {
+    skills = undefined;
+  } else {
+    const effective = stored.skills ?? ceiling.allowedSkills;
+    skills = effective.filter((s) => ceiling.allowedSkills.includes(s));
+  }
   return {
     cwd: validated.cwd,
     tools: stored.tools,
     mcpServerNames,
     mcpConfigJson: buildMcpConfigJson(mcpServerNames, ceiling.mcpCatalog),
+    skills,
   };
+}
+
+/**
+ * The invocable skill names a root ships under `<cwd>/.claude/` — the project catalog that
+ * `computeSkillOverrides` turns OFF for catalog-minus-grant to enforce a per-channel allowlist
+ * (see src/backend/claude.ts). Sources (commands were merged into skills in recent Claude Code):
+ *   - `.claude/skills/**​/<name>/SKILL.md`  → a skill
+ *   - `.claude/commands/**​/<name>.md`      → a command
+ *
+ * CRITICAL — this MUST be a SUPERSET of what the CLI actually loads, because enforcement is a
+ * denylist: any loadable skill NOT in this catalog gets no "off" and stays invocable (fails OPEN).
+ * So we deliberately OVER-include (an extra "off" is harmless): symlinked dirs/files are followed,
+ * nested skills are recursed, and every plausible invocation spelling is emitted — the leaf name
+ * plus `/`- and `:`-qualified variants (Claude Code's directory-qualified / namespaced forms). For
+ * HARD isolation on an untrusted or exotically-laid-out repo, bind the channel to a worktree that
+ * carries only the granted skills instead of relying on this enumeration (see docs/DESIGN.md).
+ * Never throws: an unreadable/missing dir contributes nothing, never a crash.
+ */
+export function listWorkspaceSkills(cwd: string): string[] {
+  const names = new Set<string>();
+  const addQualified = (segments: string[]): void => {
+    const leaf = segments[segments.length - 1];
+    names.add(leaf);
+    if (segments.length > 1) {
+      names.add(segments.join("/"));
+      names.add(segments.join(":"));
+    }
+  };
+  // isDirectory()/isFile() are false for symlinks; treat symlinks as candidates and let the
+  // existsSync check (which follows the link) confirm — the CLI follows them too.
+  const dirEntries = (dir: string): { name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }[] => {
+    if (!existsSync(dir)) return [];
+    try {
+      return readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+  };
+  const isDirLike = (dir: string, e: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean }): boolean =>
+    e.isDirectory() || (e.isSymbolicLink() && existsSync(join(dir, e.name)));
+
+  const walkSkills = (dir: string, prefix: string[]): void => {
+    const entries = dirEntries(dir);
+    if (existsSync(join(dir, "SKILL.md")) && prefix.length > 0) addQualified(prefix);
+    for (const e of entries) {
+      if (isDirLike(dir, e)) walkSkills(join(dir, e.name), [...prefix, e.name]);
+    }
+  };
+  walkSkills(join(cwd, ".claude", "skills"), []);
+
+  const walkCommands = (dir: string, prefix: string[]): void => {
+    for (const e of dirEntries(dir)) {
+      if ((e.isFile() || e.isSymbolicLink()) && e.name.endsWith(".md")) addQualified([...prefix, e.name.slice(0, -3)]);
+      else if (isDirLike(dir, e)) walkCommands(join(dir, e.name), [...prefix, e.name]);
+    }
+  };
+  walkCommands(join(cwd, ".claude", "commands"), []);
+
+  return [...names].sort();
+}
+
+/**
+ * Turn a granted skill allowlist into the `skillOverrides` map that hard-disables every OTHER
+ * project skill: each catalog skill NOT in `granted` maps to "off" (hidden AND rejected on
+ * invocation — verified live against claude 2.1.207 to block cleanly, no hang, unlike
+ * `--disallowedTools Skill(x)`). Granted skills are omitted (default "on"). Case-sensitive match on
+ * the skill/command name. When `granted` is undefined, returns {} — no allowlist, all project
+ * skills stay on (bundled skills are still removed separately via disableBundledSkills).
+ */
+export function computeSkillOverrides(catalog: string[], granted: string[] | undefined): Record<string, "off"> {
+  if (granted === undefined) return {};
+  const keep = new Set(granted);
+  const overrides: Record<string, "off"> = {};
+  for (const name of catalog) if (!keep.has(name)) overrides[name] = "off";
+  return overrides;
 }
 
 export class WorkspaceStore {

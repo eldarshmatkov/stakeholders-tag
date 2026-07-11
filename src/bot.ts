@@ -21,7 +21,7 @@ import { buildSystemPrompt, buildUserPrompt, formatTranscript, appendExternalCha
 import { enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
-import { resolveWorkspace, loadMcpCatalog } from "./workspace.ts";
+import { resolveWorkspace, loadMcpCatalog, listWorkspaceSkills } from "./workspace.ts";
 import type { ProjectStore } from "./project.ts";
 import { KeyedQueue } from "./queue.ts";
 
@@ -182,6 +182,7 @@ export class Bot {
       roots: this.cfg.workspaceRoots,
       allowedTools: this.cfg.workspaceAllowedTools,
       mcpCatalog: loadMcpCatalog(this.cfg.workspaceMcpCatalogFile),
+      allowedSkills: this.cfg.workspaceAllowedSkills,
     };
   }
 
@@ -190,19 +191,30 @@ export class Bot {
     workspaceRootNames: string[];
     workspaceAllowedTools: string[];
     workspaceMcpNames: string[];
+    workspaceAllowedSkills: string[];
     currentWorkspace?: { rootName: string; tools: string[]; mcpServers: string[] };
+    workspaceSkills?: string[];
   } {
     const ceiling = this.ceiling();
     const stored = this.workspace.get(channelId);
     const resolved = resolveWorkspace(stored, ceiling);
+    // Skills actually usable in this channel this turn: the root's catalog, narrowed to the grant's
+    // allowlist when one is set (this is exactly what the backend enforces via skillOverrides).
+    let workspaceSkills: string[] | undefined;
+    if (resolved !== undefined) {
+      const catalog = listWorkspaceSkills(resolved.cwd);
+      workspaceSkills = resolved.skills === undefined ? catalog : catalog.filter((s) => resolved.skills?.includes(s));
+    }
     return {
       workspaceRootNames: Object.keys(ceiling.roots),
       workspaceAllowedTools: ceiling.allowedTools,
       workspaceMcpNames: Object.keys(ceiling.mcpCatalog),
+      workspaceAllowedSkills: ceiling.allowedSkills,
       currentWorkspace:
         resolved !== undefined && stored !== undefined
           ? { rootName: stored.rootName, tools: stored.tools, mcpServers: stored.mcpServers }
           : undefined,
+      workspaceSkills,
     };
   }
 

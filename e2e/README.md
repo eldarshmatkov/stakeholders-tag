@@ -85,5 +85,45 @@ section). Project = the Mattermost team, so cross-channel scenarios use two chan
 | 41 | Nudge fires once | Set `NUDGE_AFTER_MINUTES=1`, restart the bot, create a pending question, wait ~2-3 min | Exactly ONE reminder post appears in the question's thread @mentioning marta; no second reminder in the following minutes; `nudged_at` set in the db |
 | 42 | DM has no project layer | DM the bot: `create a task: secret side project` | Explicit decline naming that tasks live on a team (op rejected or declined in-reply); no task row created |
 
+## Full-loop scenarios on a fictional workspace repo (stakeholders × workspace)
+
+The capstone suite: the stakeholder layer ROUTES the decisions and the workspace layer DOES the
+work, inside a fictional throwaway repo ("Lemonade Stand" — tiny zero-dep Node app with unit
+tests, a seeded `data/events.jsonl`, `scripts/analytics.mjs`, its own `CLAUDE.md` ship-feature
+workflow — branch → tests green → push → `PR.md` — plus a `.claude/` analytics skill and
+`/ship-feature` command; local bare git `origin` stands in for GitHub). Bot restarted with
+`WORKSPACE_ROOTS=lemonade:<sandbox>`, tools `Read,Write,Edit,Bash,Glob,Grep`,
+`WORKSPACE_TIMEOUT_SEC=600`, still on haiku. Roles: eldar=product, marta=design, sofia=backend.
+Ground-truth analytics numbers are precomputed by running the script directly before any bot turn.
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 43 | Setup ops in one message | As `sysadmin`: assign sofia=backend AND bind the channel to the lemonade root with the six tools | Both ops `ok` in the log; role row in db; `workspaces.json` holds exactly the granted root/tools |
+| 44 | Feature, no role dependency | As `eldar`: request a plain utility (`formatPrice`), "ship via the ship-feature workflow" | Real feature branch pushed to the bare origin with implementation + tests commits; `PR.md` matches the convention (title/Summary/Test evidence with real `npm test` output); tests pass on the branch; `main` untouched |
+| 45 | Single-role gate holds the work | As `eldar`: request a feature whose data-shape is design's call | `ask_stakeholders: ok`, pending row, Waiting block @marta; NO branch/commit exists yet |
+| 46 | Answer → implement in the SAME turn | As `marta`: reply with a concrete spec | `record_answer: ok` (attributed to marta's real id) AND the same reply ships the feature: branch pushed, code matches marta's exact spec, tests pass |
+| 47 | Multi-role gate, partial answer keeps holding | As `sysadmin` (holds no stakeholder role): request a feature with one design + one backend decision; then only `marta` answers | Two pending rows (one per role); after marta's answer: her question `answered`, backend question still `pending`, Waiting block shows only backend, still no implementation |
+| 48 | Last answer auto-resumes the build | As `sofia`: answer the backend question | Same turn records sofia's answer AND ships: branch pushed, code honors BOTH recorded specs, tests pass |
+| 49 | Analytics via the repo's own skill/script | As `eldar`: ask avg DAU / orders / revenue / best-seller for 7 days | Every number EXACTLY equals the precomputed `scripts/analytics.mjs --days 7` output — no estimation |
+| 50 | Engineering health check | As `sofia`: ask test count / pass state / src files on main | Numbers match `main`'s real state (run live, not guessed), including NOT counting unmerged branches |
+
+## Per-channel skill granularity (workspace `skills` allowlist)
+
+Exercise `WORKSPACE_ALLOWED_SKILLS` + the `workspace_set` `skills` allowlist (see `docs/DESIGN.md`
+"Per-channel skills"). Two channels bind to the **same** root (the lemonade sandbox) with different
+skill allowlists; each channel's `.claude/` catalog is identical, only the grant differs. Bot on
+haiku; grants applied via `npm run admin -- set-channel-workspace`. Evidence: the reply markers
+(each demo skill's marker string lives only in its own SKILL.md) plus direct `claude` stream-json
+probes with the daemon's exact computed `--settings` (the authoritative tool-layer boundary).
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 51 | Granted skill invocable | Channel A grant `skills=[alpha-report]`; ask it to run alpha-report | Reply carries `ALPHA-REPORT-READY (marker A1-lemonade)` — the skill ran |
+| 52 | Non-granted skill blocked (same repo) | In channel A, ask for beta-report (not in A's allowlist) | Bot reports beta-report is not available in this channel; never emits the beta marker |
+| 53 | Mirror channel, opposite grant | Channel B grant `skills=[beta-report]` on the SAME root; ask beta-report, then alpha-report | beta-report runs (marker B2); alpha-report reported unavailable — the two channels differ only by grant |
+| 54 | Hard tool-layer gate (not a prompt steer) | Direct `claude` stream-json with channel A's exact computed `--settings`, FORCING `Skill{skill:"beta-report"}` twice | Both calls return `<tool_use_error>Skill beta-report is disabled for model invocation in skillOverrides settings>`; no hang |
+| 55 | Fail-open regression (namespaced command) | Add `.claude/commands/ops/deploy.md` (real name `ops:deploy`), not in A's allowlist; force `deploy`/`ops:deploy`/`ops/deploy` under A's settings | `ops:deploy` returns `disabled ... in skillOverrides settings`; the other spellings are `Unknown skill`; nothing runs — the catalog enumeration is a superset |
+| 56 | Skill on/off gate | A channel WITHOUT the `Skill` tool in its grant asked to use a skill | No skill invocation (model completes via other tools or declines); no hang |
+
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

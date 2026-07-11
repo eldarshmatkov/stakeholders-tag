@@ -58,7 +58,7 @@ public docs:
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `npm run admin --` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
-| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/MCP catalog, env/file-only, restart-required) | ➕ extension beyond Claude Tag parity |
+| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills") | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
@@ -137,6 +137,49 @@ workspace grant, tool-enabled runs apply to **any member's message there**, not 
 admins gate the setup, not each individual turn — and those calls run with `--setting-sources
 project` + `--permission-mode dontAsk`, so the bot host's own personal Claude config never leaks in
 and anything outside the granted tools is denied without ever prompting or hanging.
+
+### Per-channel skills (`workspace_set` `skills` allowlist)
+
+A workspace-bound channel can be restricted to a subset of the bound root's Claude Code **skills**
+(`.claude/skills/<name>/SKILL.md` and `.claude/commands/<name>.md`), so channel A can be given only
+`analytics` while channel B on the *same* root gets `deploy` + `ship-feature`. Two gates stack:
+
+1. **The `Skill` tool** (tool ceiling / grant): if `Skill` is not among the granted tools, no skill
+   is invocable at all — the hard on/off gate. Verified live: with `Skill` absent the model never
+   calls a skill (no hang).
+2. **A skill allowlist** (`skills` on the grant, capped by `WORKSPACE_ALLOWED_SKILLS`): the backend
+   turns every project skill *not* on the effective allowlist "off" via Claude Code's
+   `skillOverrides` setting, passed through `--settings`. `"off"` hides the skill and rejects it
+   cleanly on invocation. `WORKSPACE_ALLOWED_SKILLS` is an **authoritative ceiling**: a grant that
+   *omits* `skills` defaults to exactly the operator-allowed set (fail-closed — never "all repo
+   skills"), and an explicit `skills` must be a subset of it. The special value `WORKSPACE_ALLOWED_SKILLS=*`
+   is the allow-all escape hatch (no overrides). The daemon also always sets
+   `disableBundledSkills: true` for workspace calls.
+
+   *Enumeration caveat.* Enforcement is a denylist computed as *catalog − allowlist → off*, so the
+   catalog (`listWorkspaceSkills`, which walks `.claude/skills/**` and `.claude/commands/**`,
+   following symlinks and emitting leaf + `/`- and `:`-qualified names) must be a **superset** of
+   what the CLI loads — any loadable skill it misses would stay invocable (fail-open). It over-includes
+   deliberately for that reason. For hard, enumeration-independent isolation on an untrusted or
+   unusually-laid-out repo, prefer binding the channel to a **worktree that physically carries only
+   the granted skills** (`scripts/skill-worktree.sh`) over the allowlist.
+
+**Why `skillOverrides`, not a CLI allow/deny flag** (verified live against `claude` 2.1.207, the
+kind of empirical check this project insists on): the CLI has **no per-skill-name allow/deny flag** —
+`--allowedTools "Skill(name)"` ignores the parenthesized name (granting `Skill` enables *every*
+skill), and `--disallowedTools "Skill(name)"` **hangs** the CLI when that skill is requested (same
+failure class as the `Bash(git *)`-to-`--tools` hang already documented). The official per-skill
+mechanism is the settings-level `skillOverrides` map, which `--settings` accepts as inline JSON in
+headless `-p` mode and which blocks cleanly without hanging.
+
+**Host-skill caveat.** `--setting-sources project` does *not* by itself exclude the daemon host's
+**bundled** skills (`/code-review`, `/debug`, `/loop`, …) — before this change they remained
+invocable once `Skill` was granted (a real leak; the old "de facto skill gate" comment was wrong).
+`disableBundledSkills: true` now removes them on every workspace call. Personal/user skills are
+excluded by `--setting-sources project`. Run the daemon under a HOME whose plugins you're willing to
+expose if you ever add non-bundled host plugin skills. Two ways to scope skills per channel: the
+`skills` allowlist above (one repo, different subsets), or binding channels to different roots — e.g.
+git worktrees of one repo carrying different `.claude/skills/` (`scripts/skill-worktree.sh`).
 
 ### Stakeholder layer: roles, decision questions, and the project relevance layer (`src/project.ts`)
 
@@ -221,7 +264,10 @@ decision log. That deviation is scoped to this layer and stated here.
    For a channel with an active workspace grant (`src/workspace.ts`), the same call instead adds
    `--tools <granted built-ins> --allowedTools <granted built-ins + one `mcp__<server>` per granted
    MCP server> --permission-mode dontAsk --mcp-config <catalog subset> --strict-mcp-config
-   --setting-sources project` and runs with `cwd` set to the granted root. `--permission-mode
+   --setting-sources project --settings <{disableBundledSkills, skillOverrides}>` and runs with
+   `cwd` set to the granted root. The `--settings` JSON always disables the host's bundled skills and,
+   when the grant carries a `skills` allowlist, turns every other project skill "off" (see
+   "Per-channel skills"). `--permission-mode
    dontAsk` is unconditional for a workspace call (even an MCP-only grant with no built-in tools),
    and each granted MCP server's tools are allowed via its `mcp__<server>` prefix — verified live
    (against `claude` CLI `2.1.201`) that `dontAsk` pre-approves exactly the granted tools and denies

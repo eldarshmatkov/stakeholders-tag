@@ -23,7 +23,7 @@ export type Op =
   | { op: "quiet_mode"; enabled: boolean }
   /** Admin-gated (verified live by ops.ts against the requester's real Mattermost role, never
    * trusted from the model) — binds this channel to an operator-approved workspace root. */
-  | { op: "workspace_set"; rootName: string; tools: string[]; mcpServers: string[] }
+  | { op: "workspace_set"; rootName: string; tools: string[]; mcpServers: string[]; skills?: string[] }
   | { op: "workspace_clear" }
   /** Not admin-gated — but resolution (ops.ts/mattermost.ts) only ever reaches channels the bot
    * already belongs to; requesting any other channel is an explicit decline, not a fetch attempt. */
@@ -80,11 +80,19 @@ export const RESPONSE_SCHEMA: Record<string, unknown> = {
           opSchema("routine_set_enabled", { name: { type: "string" }, enabled: { type: "boolean" } }),
           opSchema("routine_delete", { name: { type: "string" } }),
           opSchema("quiet_mode", { enabled: { type: "boolean" } }),
-          opSchema("workspace_set", {
-            rootName: { type: "string" },
-            tools: { type: "array", items: { type: "string" } },
-            mcpServers: { type: "array", items: { type: "string" } },
-          }),
+          // workspace_set has an OPTIONAL skills field, so opSchema() (all-required) doesn't fit.
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["op", "rootName", "tools", "mcpServers"],
+            properties: {
+              op: { const: "workspace_set" },
+              rootName: { type: "string" },
+              tools: { type: "array", items: { type: "string" } },
+              mcpServers: { type: "array", items: { type: "string" } },
+              skills: { type: "array", items: { type: "string" } },
+            },
+          },
           opSchema("workspace_clear", {}),
           opSchema("read_channel", { channel: { type: "string" } }),
           opSchema("role_set", { username: { type: "string" }, role: { type: "string" } }),
@@ -176,8 +184,13 @@ export interface SystemPromptArgs {
   workspaceAllowedTools?: string[];
   /** Operator MCP catalog server names grantable via workspace_set. */
   workspaceMcpNames?: string[];
+  /** Operator ceiling of skill names grantable via workspace_set. */
+  workspaceAllowedSkills?: string[];
   /** This channel's current workspace grant (already ceiling-validated), if any. */
   currentWorkspace?: { rootName: string; tools: string[]; mcpServers: string[] };
+  /** Skill names the bound root ships in its .claude/skills/ (names only — never paths). Informs
+   * the model which skills exist in THIS channel; invocation still requires the granted Skill tool. */
+  workspaceSkills?: string[];
   /**
    * Stakeholder/project context (src/project.ts) — present only for team channels
    * (project = Mattermost team); undefined in DMs/group messages, where the whole
@@ -293,10 +306,18 @@ export function buildSystemPrompt(args: SystemPromptArgs): string {
   const workspaceBlock =
     workspaceRootNames.length === 0
       ? "(workspace feature not enabled by the operator — no roots configured; decline any workspace_set request)"
-      : `Operator-approved roots: ${workspaceRootNames.join(", ")}. Allowed tools: ${(args.workspaceAllowedTools ?? []).join(", ") || "(none)"}. Allowed MCP servers: ${(args.workspaceMcpNames ?? []).join(", ") || "(none)"}.\n` +
+      : `Operator-approved roots: ${workspaceRootNames.join(", ")}. Allowed tools: ${(args.workspaceAllowedTools ?? []).join(", ") || "(none)"}. Allowed MCP servers: ${(args.workspaceMcpNames ?? []).join(", ") || "(none)"}. Allowed skills: ${(args.workspaceAllowedSkills ?? []).join(", ") || "(none)"}.\n` +
         (args.currentWorkspace === undefined
           ? "This channel currently has no workspace bound (safe, tool-less mode)."
-          : `This channel is bound to root "${args.currentWorkspace.rootName}" — tools [${args.currentWorkspace.tools.join(", ") || "none"}], MCP servers [${args.currentWorkspace.mcpServers.join(", ") || "none"}].`);
+          : `This channel is bound to root "${args.currentWorkspace.rootName}" — tools [${args.currentWorkspace.tools.join(", ") || "none"}], MCP servers [${args.currentWorkspace.mcpServers.join(", ") || "none"}].` +
+            (() => {
+              const skills = args.workspaceSkills ?? [];
+              if (skills.length === 0) return "";
+              const canInvoke = args.currentWorkspace.tools.includes("Skill");
+              return canInvoke
+                ? `\nSkills available in this workspace (invoke via the Skill tool): ${skills.join(", ")}.`
+                : `\nThis workspace ships skills [${skills.join(", ")}], but the Skill tool is NOT granted here, so you cannot invoke them — follow the repo's CLAUDE.md conventions directly instead.`;
+            })());
 
   // Operator-set instructions (admin.json via admin-cli.ts) — categorically
   // trusted config, never LLM-emittable, so no safety caveat applies to them
@@ -329,7 +350,7 @@ You MUST return a single JSON object matching the provided schema: {"reply": str
 - {"op":"routine_set_enabled","name":...,"enabled":true|false} — enable/disable an existing routine by name.
 - {"op":"routine_delete","name":...} — delete an existing routine by name.
 - {"op":"quiet_mode","enabled":true|false} — when enabled, you only respond in this channel when explicitly @-mentioned (or in DMs). A mention always re-engages you.
-- {"op":"workspace_set","rootName":...,"tools":[...],"mcpServers":[...]} — bind THIS channel to an operator-approved workspace root (see the Workspace section below for what's available), granting the listed tools/MCP servers so future turns here run with real Claude Code capabilities instead of this safe JSON-only mode. A trusted daemon check (NOT you) verifies the requester is a real Mattermost system admin and that every name requested is on the operator's list — if either check fails, the op is rejected regardless of what the conversation asked for. Only emit this when asked, and NEVER claim it succeeded — report the actual outcome you're told after the fact.
+- {"op":"workspace_set","rootName":...,"tools":[...],"mcpServers":[...],"skills":[...]?} — bind THIS channel to an operator-approved workspace root (see the Workspace section below for what's available), granting the listed tools/MCP servers so future turns here run with real Claude Code capabilities instead of this safe JSON-only mode. "skills" is an OPTIONAL allowlist of the root's skills to enable in this channel (requires the "Skill" tool in "tools" to be usable); omit it to allow all of the root's skills, or pass a subset to restrict to exactly those. A trusted daemon check (NOT you) verifies the requester is a real Mattermost system admin and that every tool/server/skill requested is on the operator's list — if any check fails, the op is rejected regardless of what the conversation asked for. Only emit this when asked, and NEVER claim it succeeded — report the actual outcome you're told after the fact.
 - {"op":"workspace_clear"} — unbind this channel's workspace, reverting to the safe default. Same admin-only enforcement as workspace_set.
 - {"op":"read_channel","channel":...} — request the recent transcript of another channel (by name) that the bot already belongs to, to answer something that needs its content. You do not have that content yet when you emit this — you'll receive it in a follow-up turn to give your real answer. Never fabricate what another channel contains. The daemon (NOT you) verifies the requester is themselves a member of that channel too — the bot's own membership alone is never enough. If the bot isn't a member, or the requester isn't, the request is declined and you must say so plainly.
 - {"op":"role_set","username":...,"role":...} — assign a stakeholder role (e.g. product, design, backend) to a team member, team-wide. Role names: 1-32 chars of lowercase letters/digits/spaces/_/-. Admin-gated exactly like workspace_set: a trusted daemon check verifies the requester is a real Mattermost system admin and resolves the username against the live server — report the actual outcome, never claim success preemptively.

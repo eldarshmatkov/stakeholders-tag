@@ -14,6 +14,27 @@ there is no chat op that can touch them, and no code path lets channel content r
 This is a deliberate security property of the design, not an oversight. See the "trust boundary"
 section of [docs/DESIGN.md](docs/DESIGN.md) for the full write-up.
 
+## Workspaces and skills
+
+A channel can be opted into **real Claude Code capabilities** (a workspace grant), gated by a live
+Mattermost `system_admin` check and a hard, env-only operator ceiling
+(`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog). Skills add two
+gates on top: the `Skill` tool must be granted for a channel to invoke any skill at all, and a
+per-channel skill allowlist (bounded by `WORKSPACE_ALLOWED_SKILLS`, enforced via Claude Code's
+`skillOverrides`) restricts *which* skills. Two boundary facts, verified live and worth knowing:
+
+- **Host bundled skills are disabled on every workspace call** (`disableBundledSkills: true`).
+  Before this, `--setting-sources project` did *not* exclude the daemon host's bundled skills
+  (`/code-review`, `/debug`, …) — once `Skill` was granted they were invocable. If your daemon host
+  carries additional non-bundled plugin skills you don't want exposed, run it under a HOME without
+  them.
+- **The skill allowlist is a denylist under the hood** (catalog − allowlist → "off"), so it is only
+  as complete as the on-disk skill enumeration. It over-includes deliberately (symlinks, nested
+  skills, namespaced commands). For hard, enumeration-independent isolation on an untrusted or
+  unusually-laid-out repo, bind the channel to a **worktree that physically carries only the granted
+  skills** (`scripts/skill-worktree.sh`) rather than relying on the allowlist. See the "Per-channel
+  skills" section of [docs/DESIGN.md](docs/DESIGN.md).
+
 ## Reporting a vulnerability
 
 This is a personal project with no dedicated security email. To report an issue:

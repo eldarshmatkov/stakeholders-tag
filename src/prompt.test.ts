@@ -241,6 +241,41 @@ test("buildSystemPrompt: workspace section reflects feature-off, unbound, and bo
   assert.match(bound, /tools \[Read\]/);
 });
 
+test("buildSystemPrompt: workspace skills are listed as invocable only when the Skill tool is granted", () => {
+  // Skill granted -> skills are invocable.
+  const withSkill = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [] },
+    workspaceSkills: ["analytics", "ship-feature"],
+  });
+  assert.match(withSkill, /Skills available in this workspace \(invoke via the Skill tool\): analytics, ship-feature/);
+
+  // Same skills present in the root, but Skill NOT granted -> explicitly not invocable.
+  const withoutSkill = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read"], mcpServers: [] },
+    workspaceSkills: ["analytics", "ship-feature"],
+  });
+  assert.match(withoutSkill, /Skill tool is NOT granted here, so you cannot invoke them/);
+
+  // No skills in the root -> no skills line at all.
+  const noSkills = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [] },
+    workspaceSkills: [],
+  });
+  assert.ok(!noSkills.includes("Skills available in this workspace"));
+});
+
 test("appendExternalChannelContext: appends the fetched transcript and forbids another read_channel", () => {
   const out = appendExternalChannelContext("original prompt", "other-chan", "[@alice]: hi there");
   assert.match(out, /^original prompt/);

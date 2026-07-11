@@ -42,6 +42,9 @@ export interface Config {
    */
   workspaceRoots: Record<string, string>;
   workspaceAllowedTools: string[];
+  /** Operator allowlist of project skill names a `workspace_set` grant may enable per channel
+   * (env-only, restart-required, same tier as workspaceAllowedTools). Empty = no skills grantable. */
+  workspaceAllowedSkills: string[];
   /** Path to an operator-authored MCP server catalog JSON file; chat can only select names from it. */
   workspaceMcpCatalogFile?: string;
   /** Timeout ceiling for workspace-enabled (tool-using) backend calls; falls back to botTimeoutSec. */
@@ -221,6 +224,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     // default — the whole feature is off unless an operator explicitly declares roots.
     workspaceRoots: parseWorkspaceRoots(env.WORKSPACE_ROOTS),
     workspaceAllowedTools: splitCsv(env.WORKSPACE_ALLOWED_TOOLS),
+    workspaceAllowedSkills: splitCsv(env.WORKSPACE_ALLOWED_SKILLS),
     workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
     workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
     nudgeAfterMinutes: intOrAllowZero(env.NUDGE_AFTER_MINUTES, 240),
