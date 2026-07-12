@@ -942,3 +942,42 @@ test("role_set: description text is collapsed, capped, and @channel-defanged bef
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("task_update: closing (done/cancelled) is owner-only; progress/reopen are not", async () => {
+  const { ctx, dir } = makeCtx({ mm: fakeMm({ users: [REGULAR_USER] }) });
+  try {
+    await enactOps([{ op: "task_create", title: "Owned by user1" }], ctx);
+    const t = ctx.project.listActiveTasks("team1")[0];
+    assert.equal(t.createdBy, "user1");
+
+    // A non-owner may not close OR cancel it.
+    const strangerDone = await enactOps([{ op: "task_update", id: t.id, status: "done" }], { ...ctx, requesterId: "user2" });
+    assert.equal(strangerDone[0].ok, false);
+    assert.match(strangerDone[0].detail, /only the task's owner/);
+    const strangerCancel = await enactOps(
+      [{ op: "task_update", id: t.id, status: "cancelled" }],
+      { ...ctx, requesterId: "user2" },
+    );
+    assert.equal(strangerCancel[0].ok, false, "cancelled is guarded too (not just done)");
+    assert.equal(ctx.project.getTask("team1", t.id)?.status, "todo", "unchanged by rejected closes");
+
+    // A routine/intro delivery (no live requester) can never close.
+    const routine = await enactOps([{ op: "task_update", id: t.id, status: "done" }], { ...ctx, requesterId: "" });
+    assert.equal(routine[0].ok, false);
+
+    // Progress (non-closing) by a non-owner is still allowed — only closing is gated.
+    const progress = await enactOps(
+      [{ op: "task_update", id: t.id, status: "in_progress" }],
+      { ...ctx, requesterId: "user2" },
+    );
+    assert.equal(progress[0].ok, true);
+
+    // The owner closes it, and the success outcome carries the structured task id (for auto-close).
+    const ownerDone = await enactOps([{ op: "task_update", id: t.id, status: "done" }], ctx);
+    assert.equal(ownerDone[0].ok, true);
+    assert.deepEqual(ownerDone[0].data, { taskId: t.id });
+    assert.equal(ctx.project.getTask("team1", t.id)?.status, "done");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

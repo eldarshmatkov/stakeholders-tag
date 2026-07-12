@@ -1355,3 +1355,213 @@ test("attachments: a workspace WITHOUT Read in its grant disables attachment dow
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Task auto-close (owner-confirmed): propose after a workspace turn's commits,
+// deterministic owner-token confirm/dismiss short-circuit, wake-in-quiet, sweep.
+// ---------------------------------------------------------------------------
+
+/** Give a channel a resolvable workspace grant (so proposeClosure gates on) + a fake git peek that
+ * reports a NEW branch on its 2nd call (pre=empty, post=commit) → diffTips true. */
+function armWorkspace(ctx: ReturnType<typeof makeBot>, channelId: string): void {
+  ctx.cfg.workspaceRoots = { demo: "/srv/repos/demo" };
+  ctx.cfg.workspaceAllowedTools = ["Read", "Write", "Edit", "Bash"];
+  ctx.workspace.set(channelId, { rootName: "demo", tools: ["Read", "Write", "Edit", "Bash"], mcpServers: [] });
+  let call = 0;
+  (ctx.bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string>> }).gitBranchTips = async () => {
+    call++;
+    return call % 2 === 1 ? new Map() : new Map([["refs/heads/feature/x", `sha${call}`]]);
+  };
+}
+
+test("auto-close: a completed workspace turn proposes closure to the owner, arms once (no duplicate)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+
+    // A task OWNED by marta, worked on in this thread; the model touches it (in_progress) this turn.
+    const task = project.createTask({
+      teamId: "team1", title: "Redesign menu", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "trigger1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    backend.complete = async (a) => {
+      backend.calls++;
+      backend.allArgs.push(a);
+      return { reply: "done — pushed a branch", ops: [{ op: "task_update", id: task.id, status: "in_progress" }], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "trigger1", user_id: "u-eldar", channel_id: "chanO", message: "@claude do the menu task" }),
+    );
+
+    assert.equal(project.getTask("team1", task.id)?.closePendingAt !== undefined, true, "task armed");
+    const proposal = mm.posts.find((p) => /looks done/.test(p.message));
+    assert.ok(proposal, "a close proposal was posted");
+    assert.match(proposal!.message, /@marta/, "mentions the owner");
+    assert.match(proposal!.message, /confirm-close/, "echoes the confirm token");
+    assert.match(proposal!.message, new RegExp(task.id), "names the task");
+
+    // A SECOND commit-producing turn while already armed must not post a duplicate proposal.
+    const before = mm.posts.length;
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "again1", user_id: "u-eldar", channel_id: "chanO", root_id: "trigger1", message: "@claude more work" }),
+    );
+    const proposals = mm.posts.filter((p) => /looks done/.test(p.message));
+    assert.equal(proposals.length, 1, "still exactly one proposal (arm is atomic-once)");
+    assert.ok(mm.posts.length >= before, "the reply still posted");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: no proposal without a candidate task, and none in a non-workspace channel", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO"); // commits happen, but there is NO task in this thread
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "t1", user_id: "u-eldar", channel_id: "chanO", message: "@claude poke around" }),
+    );
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false, "no candidate → no proposal");
+
+    // Non-workspace channel: proposeClosure never even runs.
+    mm.channels.set("chanP", { id: "chanP", type: "O", name: "plain", display_name: "Plain", team_id: "team1" });
+    project.createTask({
+      teamId: "team1", title: "unmanaged", detail: "", dependsOn: [],
+      channelId: "chanP", rootId: "p1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u-eldar", channel_id: "chanP", message: "@claude hi" }),
+    );
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false, "no workspace → no proposal");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: the owner replying the confirm token closes the task with NO backend call", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, project, state } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    const task = project.createTask({
+      teamId: "team1", title: "ship menu", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    project.setClosePending("team1", task.id);
+    state.setThreadJoined("root1"); // bot is in the thread (it proposed there)
+
+    // Non-owner replying the token: NOT a confirmation → normal backend turn, task stays armed.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "x1", user_id: "u-eldar", channel_id: "chanO", root_id: "root1", message: "confirm-close" }),
+    );
+    assert.equal(backend.calls, 1, "non-owner falls through to a normal turn");
+    assert.equal(project.getTask("team1", task.id)?.status, "todo", "still open");
+    assert.equal(project.getTask("team1", task.id)?.closePendingAt !== undefined, true, "still armed");
+
+    // Owner replies the exact token: deterministic close, NO backend call.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "x2", user_id: "u-marta", channel_id: "chanO", root_id: "root1", message: "Confirm-Close" }),
+    );
+    assert.equal(backend.calls, 1, "confirmation short-circuits the backend");
+    assert.equal(project.getTask("team1", task.id)?.status, "done", "closed by owner confirmation");
+    assert.ok(mm.posts.some((p) => /Closed \*\*ship menu\*\*/.test(p.message)), "posts a closed note");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: owner dismiss token disarms; wrong text falls through", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, project, state } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    const task = project.createTask({
+      teamId: "team1", title: "keep me", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    project.setClosePending("team1", task.id);
+    state.setThreadJoined("root1");
+
+    // Wrong text from the owner → normal turn, still armed.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "x1", user_id: "u-marta", channel_id: "chanO", root_id: "root1", message: "looks good thanks" }),
+    );
+    assert.equal(backend.calls, 1);
+    assert.equal(project.hasClosePendingForThread("root1"), true, "still armed on non-token text");
+
+    // Dismiss token from the owner → disarm, no backend, stays open.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "x2", user_id: "u-marta", channel_id: "chanO", root_id: "root1", message: "keep-open" }),
+    );
+    assert.equal(backend.calls, 1, "dismiss short-circuits the backend");
+    assert.equal(project.hasClosePendingForThread("root1"), false, "disarmed");
+    assert.equal(project.getTask("team1", task.id)?.status, "todo", "left open");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: an armed close-confirmation wakes the bot even in a quiet thread", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, project, state } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    state.setChannelQuiet("chanO", true); // quiet mode ON
+    state.setThreadJoined("root1");
+    const task = project.createTask({
+      teamId: "team1", title: "quiet close", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    project.setClosePending("team1", task.id);
+
+    // Owner confirms in a QUIET thread — the close-pending term overrides quiet, so it still fires.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "x1", user_id: "u-marta", channel_id: "chanO", root_id: "root1", message: "confirm-close" }),
+    );
+    assert.equal(project.getTask("team1", task.id)?.status, "done", "quiet mode did not suppress the confirmation");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("close sweep: one reminder after the window, then disarm after the TTL", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, project } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    const task = project.createTask({
+      teamId: "team1", title: "remind me", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    project.setClosePending("team1", task.id);
+
+    // 5h later (> nudgeAfterMinutes=240, < 48h disarm) → exactly one reminder.
+    await bot.sweepQuestionNudges(Date.now() + 5 * 60 * 60_000);
+    const reminders = mm.posts.filter((p) => /still looks done/.test(p.message));
+    assert.equal(reminders.length, 1, "one reminder posted");
+    assert.match(reminders[0].message, /@marta/);
+    await bot.sweepQuestionNudges(Date.now() + 6 * 60 * 60_000);
+    assert.equal(mm.posts.filter((p) => /still looks done/.test(p.message)).length, 1, "never a second reminder");
+    assert.equal(project.hasClosePendingForThread("root1"), true, "still armed before the TTL");
+
+    // 49h later (> 48h disarm TTL) → cleared, never auto-closed.
+    await bot.sweepQuestionNudges(Date.now() + 49 * 60 * 60_000);
+    assert.equal(project.hasClosePendingForThread("root1"), false, "disarmed after the TTL");
+    assert.equal(project.getTask("team1", task.id)?.status, "todo", "TTL disarm NEVER auto-closes");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

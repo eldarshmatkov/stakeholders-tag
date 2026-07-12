@@ -140,3 +140,17 @@ test("sanitizeForTerminal: escapes ESC and other control chars so they can't rea
 test("sanitizeForTerminal: escapes NUL and other C0 control chars", () => {
   assert.equal(sanitizeForTerminal("a\x00b\x07c"), "a\\x00b\\x07c");
 });
+
+test("set-task-status via the real CLI: an invalid status is rejected before any live lookup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-cli-"));
+  try {
+    const run = spawnSync(process.execPath, [ADMIN_CLI_PATH, "set-task-status", "main", "task123", "shipped"], {
+      env: { ...process.env, BOT_TOKEN: "", DATA_DIR: dir },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /status must be one of/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

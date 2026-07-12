@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ProjectStore, normalizeRole, isTaskStatus, collapseStakeholderText, defangGroupMentions } from "./project.ts";
 
 function withStore(fn: (store: ProjectStore, dir: string) => void): void {
@@ -349,4 +350,124 @@ test("collapseStakeholderText + defangGroupMentions: shared neutralization helpe
   assert.ok(defanged.includes("​"), "zero-width space inserted");
   // Plain user mentions survive untouched.
   assert.equal(defangGroupMentions("ask @marta"), "ask @marta");
+});
+
+// ---------------------------------------------------------------------------
+// Task auto-close (owner-confirmed) — arm/clear/lookup, atomic claim, migration.
+// ---------------------------------------------------------------------------
+
+const taskBase = {
+  teamId: "teamA",
+  detail: "",
+  dependsOn: [] as string[],
+  channelId: "chan1",
+  rootId: "root1",
+  createdBy: "u1",
+  createdByUsername: "eldar",
+};
+
+test("auto-close: arm/lookup/clear round-trip; hasClosePendingForThread gate", () => {
+  withStore((store) => {
+    const t = store.createTask({ ...taskBase, title: "ship it" });
+    store.updateTask("teamA", t.id, { status: "in_progress" });
+    assert.equal(store.hasClosePendingForThread("root1"), false, "not armed initially");
+    assert.equal(store.closePendingTaskForThread("root1"), undefined);
+
+    assert.equal(store.setClosePending("teamA", t.id), true, "arms an in-flight task");
+    assert.equal(store.hasClosePendingForThread("root1"), true);
+    const armed = store.closePendingTaskForThread("root1");
+    assert.equal(armed?.id, t.id);
+    assert.ok(typeof armed?.closePendingAt === "number", "closePendingAt is set");
+    assert.equal(armed?.closeNudgedAt, undefined);
+
+    store.clearClosePending("teamA", t.id);
+    assert.equal(store.hasClosePendingForThread("root1"), false, "disarmed");
+    assert.equal(store.getTask("teamA", t.id)?.closePendingAt, undefined);
+  });
+});
+
+test("auto-close: setClosePending is atomic-once and only for active tasks", () => {
+  withStore((store) => {
+    const t = store.createTask({ ...taskBase, title: "one" });
+    assert.equal(store.setClosePending("teamA", t.id), true, "arms a todo task");
+    assert.equal(store.setClosePending("teamA", t.id), false, "second arm while already armed is a no-op");
+
+    const done = store.createTask({ ...taskBase, title: "two" });
+    store.updateTask("teamA", done.id, { status: "done" });
+    assert.equal(store.setClosePending("teamA", done.id), false, "cannot arm a closed task");
+  });
+});
+
+test("auto-close: closing (done/cancelled) disarms any pending close-confirmation", () => {
+  withStore((store) => {
+    for (const status of ["done", "cancelled"] as const) {
+      const t = store.createTask({ ...taskBase, title: `close-${status}` });
+      store.setClosePending("teamA", t.id);
+      store.claimCloseNudge(t.id);
+      assert.equal(store.hasClosePendingForThread("root1"), true);
+      store.updateTask("teamA", t.id, { status });
+      assert.equal(store.hasClosePendingForThread("root1"), false, `${status} clears close_pending_at`);
+      assert.equal(store.getTask("teamA", t.id)?.closeNudgedAt, undefined, "and close_nudged_at");
+    }
+  });
+});
+
+test("auto-close: claimCloseNudge fires once; closePendingTasks lists armed", () => {
+  withStore((store) => {
+    const t = store.createTask({ ...taskBase, title: "nudge me" });
+    store.setClosePending("teamA", t.id);
+    assert.deepEqual(store.closePendingTasks().map((x) => x.id), [t.id]);
+    assert.equal(store.claimCloseNudge(t.id), true, "first claim wins");
+    assert.equal(store.claimCloseNudge(t.id), false, "second claim loses (one reminder only)");
+    // An un-armed task is never claimable.
+    const other = store.createTask({ ...taskBase, title: "not armed" });
+    assert.equal(store.claimCloseNudge(other.id), false);
+  });
+});
+
+test("auto-close: openTasksByRoot returns only active tasks for the thread", () => {
+  withStore((store) => {
+    const a = store.createTask({ ...taskBase, title: "a", rootId: "rootX" });
+    const b = store.createTask({ ...taskBase, title: "b", rootId: "rootX" });
+    store.createTask({ ...taskBase, title: "c", rootId: "rootY" });
+    store.updateTask("teamA", b.id, { status: "done" });
+    assert.deepEqual(store.openTasksByRoot("teamA", "rootX").map((t) => t.id), [a.id], "done task excluded");
+    assert.deepEqual(store.openTasksByRoot("teamA", "rootY").map((t) => t.title), ["c"]);
+    assert.deepEqual(store.openTasksByRoot("teamA", ""), [], "empty rootId never matches");
+    assert.deepEqual(store.openTasksByRoot("teamB", "rootX"), [], "team isolation");
+  });
+});
+
+test("auto-close migration: ensureCloseConfirmColumns adds columns to a pre-existing tasks table", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-proj-mig-"));
+  try {
+    // Simulate a DB created BEFORE the auto-close columns existed: the old tasks DDL (no
+    // close_pending_at / close_nudged_at) + one row.
+    const raw = new DatabaseSync(join(dir, "stakeholders.db"));
+    raw.exec(`CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, team_id TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'todo', position INTEGER NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
+      channel_id TEXT NOT NULL, root_id TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL,
+      created_by_username TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);`);
+    raw.prepare(
+      `INSERT INTO tasks (id, team_id, title, position, channel_id, created_by, created_at, updated_at)
+       VALUES ('old1', 'teamA', 'legacy', 1, 'c', 'u1', 1, 1)`,
+    ).run();
+    raw.close();
+
+    // Opening the store runs ensureCloseConfirmColumns (the SCHEMA's CREATE TABLE IF NOT EXISTS is a
+    // no-op on the existing table, so the ALTER is what adds the columns).
+    const store = new ProjectStore(dir);
+    try {
+      const t = store.getTask("teamA", "old1");
+      assert.equal(t?.title, "legacy");
+      assert.equal(t?.closePendingAt, undefined, "pre-existing row reads back as not-armed");
+      assert.equal(store.setClosePending("teamA", "old1"), true, "the new column is usable after migration");
+      assert.equal(store.getTask("teamA", "old1")?.closePendingAt !== undefined, true, "arm persisted via the migrated column");
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

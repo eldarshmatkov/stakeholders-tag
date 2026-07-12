@@ -414,7 +414,14 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         createdBy: ctx.requesterId,
         createdByUsername,
       });
-      return { op: op.op, ok: true, detail: `created task [${task.id}] "${task.title}" at position ${task.position}` };
+      // data.taskId lets the daemon's auto-close step identify which task this turn touched without
+      // parsing the detail string (see bot.ts maybeProposeClosure).
+      return {
+        op: op.op,
+        ok: true,
+        detail: `created task [${task.id}] "${task.title}" at position ${task.position}`,
+        data: { taskId: task.id },
+      };
     }
     case "task_update": {
       if (typeof op.id !== "string" || op.id.trim() === "") {
@@ -444,6 +451,21 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // the isTaskStatus call re-narrows it for the type checker). Reused below for both the
       // reposition guard and the update patch — no repeated re-evaluation.
       const nextStatus = op.status !== undefined && isTaskStatus(op.status) ? op.status : undefined;
+      // Closing a task (done/cancelled) is owner-confirmed: the model may never declare work complete
+      // or silently drop a task on anyone's behalf. Only the task's creator — the ground-truth author
+      // of the triggering post, never model-claimed — may close/cancel it via chat; the daemon's own
+      // token-confirmed close and the operator CLI are the only other paths. Mirrors questions_override's
+      // captured-id guard (requesterId === "" also rejects routine/intro deliveries, which have no human).
+      if (
+        (nextStatus === "done" || nextStatus === "cancelled") &&
+        (ctx.requesterId === "" || ctx.requesterId !== current.createdBy)
+      ) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `only the task's owner (@${current.createdByUsername || current.createdBy}) can close or cancel [${id}] — ask them to confirm`,
+        };
+      }
       // Position = rank among IN-FLIGHT tasks; a task that is (or is becoming) done/cancelled
       // has no rank to move to — decline explicitly rather than pretending to reorder history.
       const statusAfter = nextStatus ?? current.status;
@@ -484,6 +506,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         op: op.op,
         ok: true,
         detail: `task [${updated.id}] "${updated.title}" updated (status: ${updated.status}${positionNote})`,
+        data: { taskId: updated.id },
       };
     }
     case "ask_stakeholders": {

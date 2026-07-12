@@ -27,18 +27,29 @@ import {
   appendExternalChannelContext,
 } from "./prompt.ts";
 import { enactOps, opWarnings } from "./ops.ts";
-import type { OpContext } from "./ops.ts";
+import type { OpContext, OpOutcome } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling, WorkspaceConfig } from "./workspace.ts";
 import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
-import type { ProjectStore, Question } from "./project.ts";
+import type { ProjectStore, Question, Task } from "./project.ts";
+import { defangGroupMentions } from "./project.ts";
 import type { SessionRecord, SessionStore, SessionWatermark } from "./sessions.ts";
 import { mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
 import { fetchAttachments, existingAttachmentsDir } from "./attachments.ts";
 import type { AttachmentsResult } from "./attachments.ts";
+import { readBranchTips, diffTips } from "./git.ts";
 import { KeyedQueue } from "./queue.ts";
 
 const PLACEHOLDER = "🤔 _Thinking…_";
 const CATCHUP_THREADS = 20;
+
+/** Fixed tokens a task owner replies to confirm/dismiss an auto-close proposal (whole-message match,
+ * trimmed + lowercased). Distinctive on purpose so a conversational word never false-fires a close;
+ * the daemon echoes the exact phrase in the proposal post so the owner never has to guess it. */
+const CLOSE_CONFIRM_TOKEN = "confirm-close";
+const CLOSE_DISMISS_TOKEN = "keep-open";
+/** An armed close-confirmation the owner never answers is disarmed after this long (the sweep clears
+ * close_pending_at — it never auto-closes) so a stale proposal can't keep a quiet thread wake-y forever. */
+const CLOSE_CONFIRM_DISARM_MS = 48 * 60 * 60 * 1000;
 
 /**
  * Channel types exempt from channelPolicy: DMs ("D") and group messages ("G")
@@ -124,6 +135,9 @@ export class Bot {
   private inflight: Map<Promise<void>, string>;
   /** ms epoch of the newest posted event seen; reconnect catch-up baseline (F7). */
   private lastEventAt: number;
+  /** Injectable read-only git branch-tip reader (auto-close commit detection). Defaults to the real
+   * peek; overridable in tests so the propose path can be driven without a live repo. */
+  private gitBranchTips: (cwd: string, timeoutMs?: number) => Promise<Map<string, string>> = readBranchTips;
 
   constructor(deps: BotDeps) {
     this.cfg = deps.cfg;
@@ -239,8 +253,9 @@ export class Bot {
   /**
    * Respond-policy predicate, shared by live posts (handlePosted) and reconnect catch-up so the two
    * can never diverge. Quiet mode suppresses joined-thread replies EXCEPT in a thread that holds
-   * pending stakeholder questions — the bot asked for input there, so a reply must be able to wake
-   * it (see docs/DESIGN.md stakeholder layer; the exception is disclosed in the quiet_mode prompt).
+   * pending stakeholder questions OR an armed close-confirmation — the bot is waiting on a human
+   * there, so their reply must be able to wake it (see docs/DESIGN.md stakeholder layer; the
+   * exception is disclosed in the quiet_mode prompt).
    */
   private wouldTrigger(args: {
     isDm: boolean;
@@ -248,8 +263,9 @@ export class Bot {
     joined: boolean;
     quiet: boolean;
     hasPending: boolean;
+    hasClosePending: boolean;
   }): boolean {
-    return args.isDm || args.mentioned || (args.joined && (!args.quiet || args.hasPending));
+    return args.isDm || args.mentioned || (args.joined && (!args.quiet || args.hasPending || args.hasClosePending));
   }
 
   /** Operator ceiling for chat-driven workspace config — the shared ceilingFromConfig (config.ts +
@@ -441,6 +457,7 @@ export class Bot {
         joined: threadState.joined,
         quiet: channelState.quiet,
         hasPending: this.project.hasPendingForThread(rootId),
+        hasClosePending: this.project.hasClosePendingForThread(rootId),
       });
       if (!triggered) return;
 
@@ -545,6 +562,13 @@ export class Bot {
         this.sessions.delete(args.rootId);
         record = undefined;
       }
+
+      // Auto-close: snapshot branch tips BEFORE the model runs (build() never touches callCwd), so a
+      // post-turn diff can tell whether this workspace turn produced commits. Only for workspace turns
+      // in a team channel; a failed peek returns an empty map (fail-safe → no proposal). Captured once
+      // even across the SessionResumeError rebuild (which re-runs the backend under the same cwd).
+      const proposeClosure = resolvedWorkspace !== undefined && callCwd !== undefined && args.teamId !== "" && args.rootId !== "";
+      const preTips = proposeClosure ? await this.gitBranchTips(callCwd) : undefined;
 
       let built = await args.build(record !== undefined ? "delta" : "full", record, workspaceSnapshot);
       let session: SessionSpec | undefined = sessionsOn
@@ -681,6 +705,25 @@ export class Bot {
           }
         }
       }
+
+      // Auto-close proposal — END OF TURN, in its OWN swallowing guard. A throw here must NEVER reach
+      // the catch below: the reply is already delivered, and the catch would re-patch it with ❌ and
+      // drop a healthy session (same discipline as the replay bookkeeping above). Arms close_pending
+      // and posts the owner @mention only when this workspace turn actually produced commits.
+      if (proposeClosure && preTips !== undefined && callCwd !== undefined) {
+        try {
+          await this.maybeProposeClosure({
+            channelId: args.channelId,
+            rootId: args.rootId,
+            teamId: args.teamId,
+            cwd: callCwd,
+            preTips,
+            outcomes: finalOutcomes,
+          });
+        } catch (err) {
+          this.log.error(`thread ${args.rootId}: close-proposal step failed (ignored)`, err);
+        }
+      }
       return true;
     } catch (err) {
       // Errors are explicit, never silent.
@@ -703,6 +746,101 @@ export class Bot {
     }
   }
 
+  /**
+   * Deterministic close-confirmation handler (auto-close feature). If `post` is the OWNER of a
+   * close-pending task in this thread (ground-truth `post.user_id === task.createdBy`, never model-
+   * claimed) replying the exact confirm/dismiss token, enact it directly against the store and return
+   * true so the caller skips the whole placeholder+backend turn. Any other post — non-owner, wrong
+   * text, or no armed task — returns false and falls through to a normal turn. Team-scoped (a DM/GM
+   * has no tasks). This is the ONLY chat path that closes a task without going through ops.ts's
+   * owner-guard, and it re-checks the same owner identity, so the invariant holds.
+   */
+  private async handleCloseConfirmation(post: MmPost, rootId: string, channel: MmChannel): Promise<boolean> {
+    const teamId = channel.team_id;
+    if (teamId === "") return false;
+    const armed = this.project.closePendingTaskForThread(rootId);
+    if (armed === undefined || post.user_id !== armed.createdBy) return false;
+    const text = (post.message ?? "").trim().toLowerCase();
+    const title = defangGroupMentions(armed.title);
+    if (text === CLOSE_CONFIRM_TOKEN) {
+      const updated = this.project.updateTask(teamId, armed.id, { status: "done" });
+      if (updated === undefined) {
+        this.log.warn(`task ${armed.id}: owner confirmed close but the task was gone`);
+        return true; // nothing to close; still don't run a backend turn for a bare token
+      }
+      await this.mm
+        .createPost({ channel_id: channel.id, root_id: rootId, message: `✅ Closed **${title}** — marked done. _[${armed.id}]_` })
+        .catch((err) => this.log.error(`task ${armed.id}: failed to post close confirmation`, err));
+      this.log.info(`task ${armed.id}: closed by owner confirmation`);
+      return true;
+    }
+    if (text === CLOSE_DISMISS_TOKEN) {
+      this.project.clearClosePending(teamId, armed.id);
+      await this.mm
+        .createPost({ channel_id: channel.id, root_id: rootId, message: `👍 Keeping **${title}** open _[${armed.id}]_.` })
+        .catch((err) => this.log.error(`task ${armed.id}: failed to post dismiss confirmation`, err));
+      this.log.info(`task ${armed.id}: close proposal dismissed by owner`);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * End-of-turn auto-close proposal. If this workspace turn produced commits (branch-tip diff) and a
+   * single closure candidate can be identified, ARM it (atomic `setClosePending`) and post a daemon-
+   * authored proposal @-mentioning the task OWNER with the exact confirm/dismiss tokens. The close
+   * itself never happens here — only the owner's fixed-token reply (handleCloseConfirmation) closes it.
+   */
+  private async maybeProposeClosure(args: {
+    channelId: string;
+    rootId: string;
+    teamId: string;
+    cwd: string;
+    preTips: Map<string, string>;
+    outcomes: OpOutcome[];
+  }): Promise<void> {
+    const postTips = await this.gitBranchTips(args.cwd);
+    if (!diffTips(args.preTips, postTips)) return; // no new commits this turn → nothing to propose
+    const candidate = this.selectClosureCandidate(args.teamId, args.rootId, args.outcomes);
+    if (candidate === undefined) return; // 0 or >1 candidates → fail closed
+    // Atomic: arms only an active, not-already-armed task, so a second commit-producing turn while a
+    // proposal is outstanding is a silent no-op (no duplicate post).
+    if (!this.project.setClosePending(args.teamId, candidate.id)) return;
+    const title = defangGroupMentions(candidate.title);
+    const owner = candidate.createdByUsername || candidate.createdBy;
+    const message =
+      `✅ **${title}** looks done — I pushed a branch with new commits. ` +
+      `@${owner} reply \`${CLOSE_CONFIRM_TOKEN}\` to close it, or \`${CLOSE_DISMISS_TOKEN}\` to keep it open. _[${candidate.id}]_`;
+    await this.mm.createPost({ channel_id: args.channelId, root_id: args.rootId, message });
+    this.log.info(`task ${candidate.id}: proposed close to owner @${owner}`);
+  }
+
+  /**
+   * Pick the single task a completed workspace turn should propose to close, or undefined (skip).
+   * Primary signal: a task the model created/updated THIS turn (structured `data.taskId` on the
+   * outcome) — race-safe when two threads share one repo, since only the thread whose model actually
+   * touched a task proposes. Fallback: exactly one open task whose ORIGIN thread is this thread
+   * (root_id) — documented as race-prone under a shared repo, hence secondary. Ambiguity (0 or >1)
+   * → undefined, fail closed.
+   */
+  private selectClosureCandidate(teamId: string, rootId: string, outcomes: OpOutcome[]): Task | undefined {
+    const seen = new Set<string>();
+    const touched: Task[] = [];
+    for (const o of outcomes) {
+      if ((o.op !== "task_update" && o.op !== "task_create") || !o.ok) continue;
+      if (o.data === null || typeof o.data !== "object") continue;
+      const id = (o.data as { taskId?: unknown }).taskId;
+      if (typeof id !== "string" || seen.has(id)) continue;
+      seen.add(id);
+      const t = this.project.getTask(teamId, id);
+      if (t !== undefined && t.status !== "done" && t.status !== "cancelled") touched.push(t);
+    }
+    if (touched.length === 1) return touched[0];
+    if (touched.length > 1) return undefined; // model touched several — too ambiguous to auto-propose
+    const byRoot = this.project.openTasksByRoot(teamId, rootId);
+    return byRoot.length === 1 ? byRoot[0] : undefined;
+  }
+
   private async respond(
     post: MmPost,
     rootId: string,
@@ -713,6 +851,10 @@ export class Bot {
     const me = this.me;
     if (me === null) return;
     const isDm = channel.type === "D";
+
+    // Fast path: a task owner replying the exact close-confirmation token closes (or dismisses) the
+    // proposal deterministically — no placeholder, no backend call, model never in the close decision.
+    if (await this.handleCloseConfirmation(post, rootId, channel)) return;
 
     this.mm.typing(me.id, channel.id, rootId).catch((err) => this.log.debug("typing failed", err));
 
@@ -1004,13 +1146,17 @@ export class Bot {
    * still marked nudged — one attempt, never reminder spam.
    */
   async sweepQuestionNudges(now = Date.now()): Promise<void> {
-    if (this.cfg.nudgeAfterMinutes <= 0) return;
-    // track() so drain() waits for an in-flight sweep on shutdown — otherwise a restart between
-    // markNudged and the post would silently consume a question's single lifetime reminder.
+    // Kept name for the index.ts minute tick — now sweeps BOTH stale stakeholder questions and stale
+    // task close-confirmations. Each is track()'d so drain() waits for an in-flight sweep on shutdown
+    // (otherwise a restart between the atomic claim and the post would silently consume the single
+    // lifetime reminder). The close sweep also runs when nudges are OFF — it still disarms expired
+    // proposals — so it is never gated on nudgeAfterMinutes here.
     await this.track(this.runNudgeSweep(now), "question nudge sweep");
+    await this.track(this.runCloseSweep(now), "close-confirmation sweep");
   }
 
   private async runNudgeSweep(now: number): Promise<void> {
+    if (this.cfg.nudgeAfterMinutes <= 0) return;
     const due = this.project.needingNudge(now - this.cfg.nudgeAfterMinutes * 60_000);
     for (const q of due) {
       // CLAIM before posting: the 60s tick is fire-and-forget, so a slow post could let the next
@@ -1034,6 +1180,46 @@ export class Bot {
         await this.mm.createPost({ channel_id: q.channelId, root_id: q.rootId, message });
       } catch (err) {
         this.log.error(`nudge failed for question ${q.id}`, err);
+      }
+    }
+  }
+
+  /**
+   * Sweep armed task close-confirmations: DISARM any proposal the owner never answered after the
+   * disarm TTL (clears close_pending_at — NEVER auto-closes, so an ignored proposal can't keep a
+   * quiet thread wake-y forever), and post ONE reminder to the owner after the nudge window (atomic
+   * claim, same discipline as question nudges). Disarm runs regardless of nudgeAfterMinutes; the
+   * reminder only when nudges are on. No backend call — everything here is daemon-authored.
+   */
+  private async runCloseSweep(now: number): Promise<void> {
+    const armed = this.project.closePendingTasks();
+    if (armed.length === 0) return;
+    const nudgesOn = this.cfg.nudgeAfterMinutes > 0;
+    const nudgeCutoff = now - this.cfg.nudgeAfterMinutes * 60_000;
+    for (const t of armed) {
+      const armedAt = t.closePendingAt ?? now;
+      if (now - armedAt >= CLOSE_CONFIRM_DISARM_MS) {
+        this.project.clearClosePending(t.teamId, t.id);
+        this.log.info(`task ${t.id}: close proposal expired unanswered — disarmed`);
+        continue;
+      }
+      if (!nudgesOn || t.closeNudgedAt !== undefined || armedAt > nudgeCutoff) continue;
+      // CLAIM before posting (atomic; only the first of two overlapping sweeps wins) — one reminder.
+      if (!this.project.claimCloseNudge(t.id)) continue;
+      try {
+        const channel = await this.mm.getChannel(t.channelId);
+        if (!isPolicyExemptChannel(channel) && !this.isChannelAllowed(channel)) {
+          this.log.info(`close nudge for task ${t.id}: channel ${t.channelId} no longer allowed, skipping`);
+          continue;
+        }
+        const title = defangGroupMentions(t.title);
+        const owner = t.createdByUsername || t.createdBy;
+        const message =
+          `⏳ @${owner} — **${title}** still looks done. Reply \`${CLOSE_CONFIRM_TOKEN}\` to close it, or ` +
+          `\`${CLOSE_DISMISS_TOKEN}\` to keep it open. _[${t.id}]_`;
+        await this.mm.createPost({ channel_id: t.channelId, root_id: t.rootId, message });
+      } catch (err) {
+        this.log.error(`close-confirmation nudge failed for task ${t.id}`, err);
       }
     }
   }
@@ -1067,8 +1253,9 @@ export class Bot {
           // already posted, or will be, on the next live trigger).
           if (!isDm && !this.isChannelAllowed(channel)) return;
           const quiet = this.state.getChannel(channelId).quiet;
-          // Loop-invariant across the per-post scan (one thread) — hoist the query out, like quiet.
+          // Loop-invariant across the per-post scan (one thread) — hoist the queries out, like quiet.
           const hasPending = this.project.hasPendingForThread(rootId);
+          const hasClosePending = this.project.hasClosePendingForThread(rootId);
 
           let trigger: MmPost | undefined;
           for (const p of newest) {
@@ -1081,6 +1268,7 @@ export class Bot {
               joined: true,
               quiet,
               hasPending,
+              hasClosePending,
             });
             if (triggers) trigger = p; // posts are oldest-first; keep the newest
           }

@@ -94,6 +94,11 @@ export interface Task {
   createdByUsername: string;
   createdAt: number;
   updatedAt: number;
+  /** When set, the daemon has proposed closing this task and is awaiting the owner's fixed-token
+   * confirmation (auto-close feature). Cleared on close/cancel and on dismiss. undefined = not armed. */
+  closePendingAt?: number;
+  /** When the once-ever "still waiting to close?" reminder was posted for an armed task. */
+  closeNudgedAt?: number;
 }
 
 export type QuestionStatus = "pending" | "answered" | "overridden";
@@ -184,6 +189,8 @@ function rowToTask(r: Row): Task {
     createdByUsername: asString(r.created_by_username),
     createdAt: asNumber(r.created_at),
     updatedAt: asNumber(r.updated_at),
+    closePendingAt: optNumber(r.close_pending_at),
+    closeNudgedAt: optNumber(r.close_nudged_at),
   };
 }
 
@@ -258,7 +265,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by          TEXT NOT NULL,
   created_by_username TEXT NOT NULL DEFAULT '',
   created_at          INTEGER NOT NULL,
-  updated_at          INTEGER NOT NULL
+  updated_at          INTEGER NOT NULL,
+  close_pending_at    INTEGER,
+  close_nudged_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_team ON tasks(team_id, status);
 CREATE TABLE IF NOT EXISTS questions (
@@ -298,6 +307,24 @@ function ensureHoldersColumn(db: DatabaseSync): void {
   }
 }
 
+/** Add tasks.close_pending_at / close_nudged_at to DBs created before the auto-close feature (same
+ * reason ensureHoldersColumn exists — CREATE TABLE IF NOT EXISTS never adds a column to an old table).
+ * Both are nullable, so no DEFAULT/backfill is needed: pre-existing rows read back as "not armed". */
+function ensureCloseConfirmColumns(db: DatabaseSync): void {
+  const cols = db.prepare(`PRAGMA table_info(tasks)`).all() as Row[];
+  if (!cols.some((c) => asString(c.name) === "close_pending_at")) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN close_pending_at INTEGER`);
+  }
+  if (!cols.some((c) => asString(c.name) === "close_nudged_at")) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN close_nudged_at INTEGER`);
+  }
+  // Created HERE, not in SCHEMA: a partial index on close_pending_at can only be built once the
+  // column exists, and on a pre-existing DB the column is added by the ALTERs just above (the
+  // SCHEMA's CREATE TABLE IF NOT EXISTS is a no-op there). Serves the auto-close thread lookups and
+  // the disarm/nudge sweep — rows enter only while armed and leave the moment a task closes.
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_close ON tasks(root_id) WHERE close_pending_at IS NOT NULL`);
+}
+
 export class ProjectStore {
   private db: DatabaseSync;
 
@@ -310,6 +337,7 @@ export class ProjectStore {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
     ensureHoldersColumn(this.db);
+    ensureCloseConfirmColumns(this.db);
   }
 
   close(): void {
@@ -518,13 +546,20 @@ export class ProjectStore {
   ): Task | undefined {
     const existing = this.getTask(teamId, id);
     if (existing === undefined) return undefined;
+    // Closing (done/cancelled) also disarms any pending close-confirmation — a closed task must never
+    // stay armed (the wake-gate, sweep, and short-circuit all key off close_pending_at IS NOT NULL).
+    const closing = patch.status === "done" || patch.status === "cancelled";
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // COALESCE(?, col) writes ONLY the patched columns, reading the rest from the live row inside
       // the transaction — so a concurrent write (operator CLI) to an unpatched column is never
       // clobbered by this call's pre-transaction snapshot (the lost-update WAL was chosen to avoid).
       this.db
-        .prepare(`UPDATE tasks SET status = COALESCE(?, status), detail = COALESCE(?, detail), updated_at = ? WHERE id = ?`)
+        .prepare(
+          `UPDATE tasks SET status = COALESCE(?, status), detail = COALESCE(?, detail), updated_at = ?` +
+            (closing ? `, close_pending_at = NULL, close_nudged_at = NULL` : ``) +
+            ` WHERE id = ?`,
+        )
         .run(patch.status ?? null, patch.detail ?? null, Date.now(), id);
       if (patch.position !== undefined) {
         const others = this.listActiveTasks(teamId).filter((t) => t.id !== id);
@@ -539,6 +574,85 @@ export class ProjectStore {
       throw err;
     }
     return this.getTask(teamId, id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Task auto-close (owner-confirmed): the daemon arms close_pending_at after a workspace turn
+  // produced commits, then closes the task only when the task's OWNER replies the fixed token.
+  // -------------------------------------------------------------------------
+
+  /** In-flight tasks whose origin thread is `rootId` — the fallback candidate lookup for auto-close
+   * (the primary signal is the task the model touched this turn). Empty rootId never matches usefully. */
+  openTasksByRoot(teamId: string, rootId: string): Task[] {
+    if (rootId === "") return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE team_id = ? AND root_id = ? AND status IN ('${ACTIVE_STATUSES.join("','")}')
+         ORDER BY position, created_at`,
+      )
+      .all(teamId, rootId) as Row[];
+    return rows.map(rowToTask);
+  }
+
+  /**
+   * Atomically ARM a task for close-confirmation. Sets close_pending_at (and resets any prior nudge)
+   * only if the task is in-flight and not already armed, returning true to exactly one caller — so a
+   * second workspace turn that lands more commits while a proposal is already outstanding is a natural
+   * no-op (no duplicate proposal post), same claim discipline as claimNudge.
+   */
+  setClosePending(teamId: string, id: string): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE tasks SET close_pending_at = ?, close_nudged_at = NULL
+         WHERE team_id = ? AND id = ? AND close_pending_at IS NULL
+         AND status IN ('${ACTIVE_STATUSES.join("','")}')`,
+      )
+      .run(Date.now(), teamId, id);
+    return result.changes > 0;
+  }
+
+  /** Disarm a close-confirmation (owner dismissed, or the disarm-TTL sweep gave up). Idempotent. */
+  clearClosePending(teamId: string, id: string): void {
+    this.db
+      .prepare(`UPDATE tasks SET close_pending_at = NULL, close_nudged_at = NULL WHERE team_id = ? AND id = ?`)
+      .run(teamId, id);
+  }
+
+  /** The armed task awaiting confirmation in a thread (oldest first), or undefined. At most one is
+   * ever armed per thread in practice — the daemon only arms a single candidate. */
+  closePendingTaskForThread(rootId: string): Task | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE root_id = ? AND close_pending_at IS NOT NULL
+         ORDER BY close_pending_at LIMIT 1`,
+      )
+      .get(rootId) as Row | undefined;
+    return row === undefined ? undefined : rowToTask(row);
+  }
+
+  /** Cheap indexed check for the respond-policy gate (wake even in quiet mode to catch a confirmation). */
+  hasClosePendingForThread(rootId: string): boolean {
+    return (
+      this.db.prepare(`SELECT 1 FROM tasks WHERE root_id = ? AND close_pending_at IS NOT NULL LIMIT 1`).get(rootId) !==
+      undefined
+    );
+  }
+
+  /** All armed tasks (bounded by the partial index) — the reminder/disarm sweep iterates these. */
+  closePendingTasks(): Task[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks WHERE close_pending_at IS NOT NULL ORDER BY close_pending_at`)
+      .all() as Row[];
+    return rows.map(rowToTask);
+  }
+
+  /** Atomically CLAIM an armed task for its one reminder (mirrors claimNudge): sets close_nudged_at
+   * only if still unset, so exactly one of two overlapping sweeps posts the reminder. */
+  claimCloseNudge(id: string): boolean {
+    const result = this.db
+      .prepare(`UPDATE tasks SET close_nudged_at = ? WHERE id = ? AND close_nudged_at IS NULL AND close_pending_at IS NOT NULL`)
+      .run(Date.now(), id);
+    return result.changes > 0;
   }
 
   // -------------------------------------------------------------------------

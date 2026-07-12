@@ -21,6 +21,8 @@ import {
   normalizeRole,
   collapseStakeholderText,
   defangGroupMentions,
+  isTaskStatus,
+  TASK_STATUSES,
   MAX_ROLE_DESCRIPTION_CHARS,
 } from "./project.ts";
 import { errMessage } from "./log.ts";
@@ -52,7 +54,9 @@ Commands:
                                                      that has none on file yet (shown in prompts, routes ask_stakeholders)
   remove-role <team> <username> <role>               remove a stakeholder role assignment
   list-roles <team>                                  list a team's stakeholder role assignments (with descriptions)
-  list-tasks <team>                                  list a team's project tasks + pending stakeholder questions`;
+  list-tasks <team>                                  list a team's project tasks + pending stakeholder questions
+  set-task-status <team> <taskId> <status>           operator override: set a task's status (${TASK_STATUSES.join("/")}) —
+                                                     the ONLY close path that bypasses chat's owner-confirmation (e.g. the owner left)`;
 
 function fail(message: string): never {
   console.error(`❌ ${message}`);
@@ -544,6 +548,25 @@ async function main(): Promise<void> {
             `"${sanitizeForTerminal(q.question)}" (asked for @${sanitizeForTerminal(q.askedByUsername)})`,
         );
       }
+      return;
+    }
+    case "set-task-status": {
+      const teamRef = nonEmpty(args[0], "team");
+      const taskId = nonEmpty(args[1], "taskId");
+      const statusRaw = nonEmpty(args[2], "status").trim().toLowerCase();
+      if (!isTaskStatus(statusRaw)) {
+        fail(`status must be one of: ${TASK_STATUSES.join(", ")}`);
+      }
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      // Writes straight through the store — deliberately bypassing ops.ts's owner-confirmation guard,
+      // which is exactly why this is operator-only (CLI/hand-edit, never a chat op). This is the
+      // escape hatch when a task's owner can no longer confirm closure (left the team, etc.).
+      const updated = project.updateTask(team.id, taskId, { status: statusRaw });
+      if (updated === undefined) {
+        fail(`no task with id "${taskId}" on team "${team.display_name}" (${team.id})`);
+      }
+      console.log(`task [${updated.id}] "${sanitizeForTerminal(updated.title)}" is now ${updated.status}`);
       return;
     }
     default: {
