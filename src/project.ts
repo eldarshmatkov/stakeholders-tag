@@ -33,6 +33,9 @@ export const MAX_PENDING_PER_ROLE_IN_THREAD = 3;
 /** Ceiling on open tasks per team (ops.ts rejects task_create beyond it) — the task-list
  * counterpart of the question caps, so injected replies can't bloat every prompt in the team. */
 export const MAX_ACTIVE_TASKS = 50;
+/** Length cap for a role's zone-of-responsibility description (rendered into every team prompt;
+ * enforced by ops.ts and the admin CLI alike). */
+export const MAX_ROLE_DESCRIPTION_CHARS = 500;
 /** How many open tasks prompts render before summarizing the rest (prompt.ts). */
 export const TASKS_SHOWN_IN_PROMPT = 30;
 
@@ -209,6 +212,17 @@ CREATE TABLE IF NOT EXISTS roles (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (team_id, user_id, role)
 );
+-- A role's zone of responsibility, keyed by (team, role) — NOT per holder: the description
+-- belongs to the role itself and survives holder churn. Rendered into every team prompt so the
+-- model can route ask_stakeholders by actual ownership, not by guessing from the role's name.
+-- New table (not a column on roles), so pre-existing DBs migrate via CREATE IF NOT EXISTS alone.
+CREATE TABLE IF NOT EXISTS role_descriptions (
+  team_id     TEXT NOT NULL,
+  role        TEXT NOT NULL,
+  description TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (team_id, role)
+);
 CREATE TABLE IF NOT EXISTS tasks (
   id                  TEXT PRIMARY KEY,
   team_id             TEXT NOT NULL,
@@ -331,6 +345,34 @@ export class ProjectStore {
         .prepare(`SELECT 1 FROM roles WHERE team_id = ? AND user_id = ? AND role = ?`)
         .get(teamId, userId, role) !== undefined
     );
+  }
+
+  /** Set/replace a role's zone-of-responsibility description (per team+role, holder-independent). */
+  setRoleDescription(teamId: string, role: string, description: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO role_descriptions (team_id, role, description, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(team_id, role) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
+      )
+      .run(teamId, role, description, Date.now());
+  }
+
+  /** The role's stored description, or undefined when none was ever recorded. */
+  getRoleDescription(teamId: string, role: string): string | undefined {
+    const row = this.db
+      .prepare(`SELECT description FROM role_descriptions WHERE team_id = ? AND role = ?`)
+      .get(teamId, role) as Row | undefined;
+    return row === undefined ? undefined : asString(row.description);
+  }
+
+  /** role -> description for a whole team (prompt rendering / CLI listing). */
+  listRoleDescriptions(teamId: string): Record<string, string> {
+    const rows = this.db
+      .prepare(`SELECT role, description FROM role_descriptions WHERE team_id = ?`)
+      .all(teamId) as Row[];
+    const out: Record<string, string> = {};
+    for (const r of rows) out[asString(r.role)] = asString(r.description);
+    return out;
   }
 
   // -------------------------------------------------------------------------

@@ -16,7 +16,7 @@ import { MemoryStore } from "./memory.ts";
 import { RoutineStore } from "./routines.ts";
 import { WorkspaceStore, ceilingFromConfig, validateWorkspaceRequest } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
-import { ProjectStore, normalizeRole } from "./project.ts";
+import { ProjectStore, normalizeRole, MAX_ROLE_DESCRIPTION_CHARS } from "./project.ts";
 import { errMessage } from "./log.ts";
 
 const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: npm run admin -- <command> [args])
@@ -41,9 +41,11 @@ Commands:
                                                      omit skills to default to the operator's WORKSPACE_ALLOWED_SKILLS ceiling — all root skills only
                                                      when that ceiling is "*"; pass a subset to restrict further — needs "Skill" in tools)
   clear-channel-workspace <channelId>                unbind a channel's workspace
-  set-role <team> <username> <role>                  assign a stakeholder role on a team (team = id, name, or display name)
+  set-role <team> <username> <role> [description]    assign a stakeholder role on a team (team = id, name, or display name);
+                                                     description = the role's zone of responsibility, REQUIRED for a role
+                                                     that has none on file yet (shown in prompts, routes ask_stakeholders)
   remove-role <team> <username> <role>               remove a stakeholder role assignment
-  list-roles <team>                                  list a team's stakeholder role assignments
+  list-roles <team>                                  list a team's stakeholder role assignments (with descriptions)
   list-tasks <team>                                  list a team's project tasks + pending stakeholder questions`;
 
 function fail(message: string): never {
@@ -447,13 +449,28 @@ async function main(): Promise<void> {
       if (user === undefined) fail(`no Mattermost user named "@${username}"`);
       if (command === "set-role") {
         if (user.is_bot === true) fail("bots cannot hold stakeholder roles");
+        // Everything after <role> is the description (so it needs no shell quoting to span words).
+        const description = args.slice(3).join(" ").replace(/\s+/g, " ").trim();
+        if (description.length > MAX_ROLE_DESCRIPTION_CHARS) {
+          fail(`role description must be at most ${MAX_ROLE_DESCRIPTION_CHARS} characters`);
+        }
+        // Same rule the chat role_set enforces: a role nobody has described yet must come with its
+        // zone of responsibility — it renders into every team prompt and routes ask_stakeholders.
+        if (project.getRoleDescription(team.id, role) === undefined && description === "") {
+          fail(
+            `the "${role}" role has no description yet — describe its zone of responsibility:\n` +
+              `  npm run admin -- set-role ${teamRef} ${username} "${role}" <what decisions this role owns>`,
+          );
+        }
         // Team-scoped roles must go to a team member (same invariant the chat role_set enforces),
         // else the holder can never be asked and would be @mentioned in a team they can't see.
         // remove-role stays unguarded so a stale grant from someone who left can be cleaned up.
         const onTeam = await mm.isTeamMember(team.id, user.id).catch(() => false);
         if (!onTeam) fail(`@${user.username} is not a member of team "${team.display_name}" — stakeholder roles are team-scoped`);
         project.assignRole(team.id, user.id, user.username, role);
-        console.log(`@${user.username} now holds the "${role}" role on team "${team.display_name}"`);
+        if (description !== "") project.setRoleDescription(team.id, role, description);
+        const descNote = description !== "" ? ` — owns: ${description}` : "";
+        console.log(`@${user.username} now holds the "${role}" role on team "${team.display_name}"${descNote}`);
       } else {
         if (!project.removeRole(team.id, user.id, role)) {
           fail(`@${user.username} does not hold the "${role}" role on team "${team.display_name}"`);
@@ -472,7 +489,13 @@ async function main(): Promise<void> {
         console.log("  (none assigned)");
         return;
       }
-      for (const r of roles) console.log(`  ${r.role}: @${r.username} (${r.userId})`);
+      // Descriptions may be model-relayed text (chat role_set) — sanitize before the TTY, like tasks.
+      const descriptions = project.listRoleDescriptions(team.id);
+      for (const r of roles) {
+        const desc = descriptions[r.role];
+        const note = desc !== undefined && desc !== "" ? ` — owns: ${sanitizeForTerminal(desc)}` : " — (no description)";
+        console.log(`  ${r.role}: @${r.username} (${r.userId})${note}`);
+      }
       return;
     }
     case "list-tasks": {

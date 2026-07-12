@@ -287,3 +287,32 @@ test("persistence: a reopened store sees the same data (real file, WAL mode)", (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("role descriptions: per (team, role), survive holder churn, update in place, absent = undefined", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-proj-"));
+  const store = new ProjectStore(dir);
+  try {
+    assert.equal(store.getRoleDescription("team1", "design"), undefined);
+    store.setRoleDescription("team1", "design", "owns UI/UX");
+    assert.equal(store.getRoleDescription("team1", "design"), "owns UI/UX");
+
+    // Belongs to the role, not the holder: removing every holder keeps the description.
+    store.assignRole("team1", "u1", "marta", "design");
+    store.removeRole("team1", "u1", "design");
+    assert.equal(store.getRoleDescription("team1", "design"), "owns UI/UX");
+
+    store.setRoleDescription("team1", "design", "owns UI, UX, and tokens");
+    assert.equal(store.getRoleDescription("team1", "design"), "owns UI, UX, and tokens");
+
+    // Team-scoped: another team's identically-named role is independent.
+    assert.equal(store.getRoleDescription("team2", "design"), undefined);
+    store.setRoleDescription("team1", "backend", "owns API contracts");
+    assert.deepEqual(store.listRoleDescriptions("team1"), {
+      design: "owns UI, UX, and tokens",
+      backend: "owns API contracts",
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

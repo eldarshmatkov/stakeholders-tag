@@ -27,6 +27,7 @@ import {
   MAX_PENDING_PER_THREAD,
   MAX_PENDING_PER_ROLE_IN_THREAD,
   MAX_ACTIVE_TASKS,
+  MAX_ROLE_DESCRIPTION_CHARS,
 } from "./project.ts";
 
 /** Resolve a model name or alias to an allowed model id, or null if not allowed. */
@@ -315,6 +316,34 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         if (target.is_bot === true) {
           return { op: op.op, ok: false, detail: "bots cannot hold stakeholder roles" };
         }
+        if (op.description !== undefined && typeof op.description !== "string") {
+          return { op: op.op, ok: false, detail: "description must be a string when present" };
+        }
+        // Same neutralization as question text: the description is rendered into every team prompt
+        // and echoed in daemon-authored confirmations, so collapse whitespace (no forged lines),
+        // cap the length, and defang @channel/@all/@here.
+        const collapsedDesc = collapseStakeholderText(op.description ?? "");
+        if (collapsedDesc.length > MAX_ROLE_DESCRIPTION_CHARS) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `role description must be at most ${MAX_ROLE_DESCRIPTION_CHARS} characters`,
+          };
+        }
+        const description = defangGroupMentions(collapsedDesc);
+        // A role nobody has described yet MUST come with a description: the model is instructed to
+        // ask the assigning admin for the role's zone of responsibility first (prompt.ts). This is
+        // the daemon-side backstop so the flow can't be skipped, not just prompt guidance.
+        const existingDescription = ctx.project.getRoleDescription(ctx.teamId, role);
+        if (existingDescription === undefined && description === "") {
+          return {
+            op: op.op,
+            ok: false,
+            detail:
+              `the "${role}" role has no description yet — ask the assigning admin what decisions this ` +
+              `role owns (its zone of responsibility) and re-emit role_set with it as "description"`,
+          };
+        }
         // Roles are team-scoped: a holder outside this team could never be asked (they're in none of
         // its channels) and would be @mentioned in a team they can't see. role_remove stays
         // unguarded so a stale grant from someone who LEFT the team can always be cleaned up.
@@ -327,7 +356,18 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
           };
         }
         ctx.project.assignRole(ctx.teamId, target.id, target.username, role);
-        return { op: op.op, ok: true, detail: `@${target.username} now holds the "${role}" role for this team` };
+        if (description !== "") ctx.project.setRoleDescription(ctx.teamId, role, description);
+        const descNote =
+          description !== ""
+            ? existingDescription !== undefined
+              ? "; description updated"
+              : `; owns: ${description}`
+            : "";
+        return {
+          op: op.op,
+          ok: true,
+          detail: `@${target.username} now holds the "${role}" role for this team${descNote}`,
+        };
       }
       const removed = ctx.project.removeRole(ctx.teamId, target.id, role);
       return removed

@@ -62,6 +62,8 @@ public docs:
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
+| Claude "works in a session" per thread | Per-thread **CLI session resume** (`src/sessions.ts`): the first turn creates a persistent `claude` session (`--session-id <uuid>`), later turns `--resume` it and send only the posts the session hasn't seen; the Mattermost thread stays the source of truth (lost/GC'd sessions rebuild transparently from the full transcript). `SESSIONS_ENABLED=false` restores the stateless-per-turn mode | ✅ parity (claude backend only) |
+| Files shared in the thread are read | Post **attachments** (`src/attachments.ts`): files on prompt-visible posts are downloaded to a per-thread dir and the model gets a Read grant scoped to exactly that dir — text, images, and PDFs all work (verified live); per-file size + per-turn count caps, every skipped file named explicitly in the transcript. `ATTACHMENTS_ENABLED=false` restores filename-only labels | ✅ parity (claude backend only) |
 
 ## Architecture
 
@@ -82,6 +84,8 @@ bot daemon (Node ≥22, TypeScript, ZERO runtime deps)
    ├─ routines.ts    routine store + minimal 5-field cron scheduler
    ├─ workspace.ts   chat-settable, admin-gated per-channel tool/MCP grants + operator ceiling
    ├─ project.ts     stakeholder roles + tasks + pending questions/decisions (node:sqlite, DATA_DIR/stakeholders.db)
+   ├─ sessions.ts    per-thread CLI session registry (sessionId, cwd, delta watermark; DATA_DIR/sessions.json)
+   ├─ attachments.ts post attachments → per-thread local files for the scoped Read grant (DATA_DIR/attachments/)
    └─ config.ts      env config
 ```
 
@@ -209,6 +213,20 @@ it doesn't own* — precisely the thing prompt injection would want to reshape, 
 gate. `npm run admin -- set-role/remove-role/list-roles` covers the same operations
 operator-side.
 
+**Every role carries an admin-supplied zone-of-responsibility description.** A role name alone
+("design") forces the model to guess ownership; the description ("owns UI/UX, element placement,
+interface copy") is what actually routes `ask_stakeholders`. It is stored per **(team, role)** —
+not per holder, so it survives holder churn — in the `role_descriptions` table, and rendered into
+the Stakeholder-roles prompt section as `- design: @marta — owns: …`. The assigning admin is the
+source: when a role with no description on file is being assigned, the model is instructed to ask
+the admin what the role owns *before* emitting the op, and the daemon **rejects** a first-time
+`role_set` without a `description` (prompt guidance backed by enforcement, same pattern as every
+other gate). Re-adding a holder to a described role needs no description; providing one updates
+it. The text is admin-authored but model-relayed, so it gets the same neutralization as question
+text (whitespace collapse, 500-char cap, `@channel` defang). The CLI mirrors the rule:
+`set-role <team> <user> <role> <description…>` is required for a new role, and `list-roles`
+prints descriptions.
+
 **Decision questions are in-thread, durable, and ground-truth-attributed.** When a request
 involves decisions owned by other roles, the model emits
 `ask_stakeholders {questions:[{role,question}]}`. The daemon validates each item against ground
@@ -256,11 +274,46 @@ made once are not re-litigated per channel. Recorded answers are deliberately at
 individuals (unlike channel memory, which forbids attribution): "who decided" is the point of a
 decision log. That deviation is scoped to this layer and stated here.
 
+### Attachments and the scoped Read grant (`src/attachments.ts`)
+
+Attachments are the one deliberate, narrow relaxation of "the LLM gets no tools": when a
+prompt-visible post carries files, the **daemon** (never the model) downloads them via
+`GET /files/{id}` — reachable only for channels the bot already belongs to, i.e. exactly the posts
+it already reads — into `DATA_DIR/attachments/<threadKey>/`, and the claude backend adds
+`--tools Read --allowedTools "Read(//<that dir>/**)" --permission-mode dontAsk` so the model can
+open **only that thread's files** (text, images, PDFs — image reading verified live). Everything
+else stays denied; a turn without attachments keeps the byte-identical tool-less argv. On-disk
+names are daemon-derived (`<fileId><sanitized ext>`) so a hostile filename (`../../x`) can never
+influence the path; the original name appears only as a transcript label
+(`[attachment: name → /path]`). Per-file size (`ATTACHMENT_MAX_MB`, default 10) and per-turn fresh-
+download count (`ATTACHMENT_MAX_FILES`, default 8, newest posts first) caps bound cost, and every
+capped/failed file gets an explicit transcript note naming the reason — never a silent drop. File
+content is semi-trusted user data exactly like message text (the prompt says so); prompt injection
+via a file lands in the same bounded op-validation ceiling as any channel message. Thread dirs age
+out on the same 30-day idle TTL as sessions/thread state (each turn that grants the dir bumps its
+mtime, so an active thread's files never age out from under its session). The opencode backend has
+no attachment support: labels stay filename-only there (the pre-feature behavior), and the model
+says so if asked.
+
+**Workspace interaction (fail-closed).** A workspace-bound channel gets the attachments Read grant
+only when `Read` is already inside the channel's operator-granted tool set: adding `Read` to
+`--tools` on a call whose ceiling never approved it would be a ceiling bypass, and the bound repo's
+own project settings (loaded via `--setting-sources project`) could then widen Read's scope beyond
+the attachments dir. In a Read-less workspace channel attachments simply keep filename-only labels
+(`bot.ts`'s `attachmentsAllowed`; `buildClaudeArgv` enforces the same rule as defense-in-depth).
+
+**Verified-live permission-rule landmine**: in `--allowedTools` path rules, `Read(/abs/path/**)`
+with a SINGLE leading slash is treated as *project-relative* and silently matches nothing (every
+read denied); an absolute filesystem path needs the `//` prefix — `Read(//abs/path/**)`. Pinned by
+a unit test on `buildClaudeArgv`.
+
 ### Backends
 
 1. **`claude`** (primary): `claude -p --output-format json --json-schema <schema> --tools ""
-   --no-session-persistence --model $CLAUDE_MODEL --system-prompt <…>` — runs on the Claude Code
+   --model $CLAUDE_MODEL --system-prompt <…>` — runs on the Claude Code
    **subscription** (OAuth token / keychain), no API-key billing. Cheap models (Haiku) for E2E.
+   Plus exactly one of: `--session-id <uuid>` (new thread session) / `--resume <uuid>` (later
+   turns) / `--no-session-persistence` (sessions disabled, and all intro/routine calls).
    For a channel with an active workspace grant (`src/workspace.ts`), the same call instead adds
    `--tools <granted built-ins> --allowedTools <granted built-ins + one `mcp__<server>` per granted
    MCP server> --permission-mode dontAsk --mcp-config <catalog subset> --strict-mcp-config
@@ -288,18 +341,60 @@ environment (`src/config.ts`'s `dotenvKeys` tracks exactly which keys `.env` sup
 Bash-granted workspace can't exfiltrate operator secrets held in `.env`; variables the operator
 exported in their own shell are preserved, since the CLI needs `HOME`/`PATH`.
 
-### Session model
+### Session model: thread = resumable CLI session, thread transcript = source of truth
 
-Stateless per turn, like Claude Tag's rebuilt-fresh sandboxes: every turn re-reads the thread from
-Mattermost (source of truth) and the channel memory. Durable state on disk (`DATA_DIR`): joined
-threads (with a `lastActivity` timestamp; entries idle >30 days are pruned), model overrides,
-quiet flags, memory entries, routines (all JSON), plus the stakeholder layer's roles, tasks, and
-pending questions/decisions in `stakeholders.db` (SQLite — see the stakeholder-layer section).
-Nothing else persists.
+Each thread keeps one persistent `claude` CLI session (`src/sessions.ts`, claude backend only,
+`SESSIONS_ENABLED=true` by default). The registry `DATA_DIR/sessions.json` maps thread rootId →
+`{sessionId, cwd, watermark}`; the conversation itself lives in the CLI's own jsonl under
+`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl` on the daemon host (an operator privacy point:
+channel content persists there; wipe that dir or set `SESSIONS_ENABLED=false` to avoid it — the
+CLI's own `cleanupPeriodDays` GC also ages it out).
+
+- **First turn in a thread**: full transcript (same shape as the stateless mode) into a NEW
+  session via `--session-id <daemon-minted uuid>`.
+- **Later turns**: `--resume <uuid>` + only the posts past the stored watermark (`create_at`
+  high-water mark + the post ids tied at that exact ms, so a same-millisecond post is neither
+  dropped nor duplicated). The bot's own posts are excluded from deltas — its replies are already
+  the session's assistant turns. The system prompt is re-sent fresh every call (memory/instructions
+  may have changed; flags are per-invocation on resume — verified live, including a model switch
+  mid-session and granting Read on a session created tool-less).
+- **The thread stays the source of truth.** Any session-shaped failure — the CLI GC'd the jsonl,
+  `DATA_DIR` moved, an id collision ("No conversation found with session ID …" / "Session ID …
+  is already in use", both exit-1 stderr, classified as `SessionResumeError`) — triggers exactly
+  ONE rebuild: full transcript into a fresh uuid, same turn, invisible to the user. Losing session
+  state costs one rebuild, never a failed turn and never lost thread data.
+- **Sessions are cwd-scoped** (verified live: `--resume` only finds sessions created under the
+  same cwd slug), so the record stores the effective cwd (`DATA_DIR/claude-cwd`, or the workspace
+  root for a workspace-bound channel) and a cwd change — e.g. a workspace rebind — invalidates the
+  record up front rather than wasting a doomed spawn.
+- The watermark is persisted immediately after the backend call succeeds (before op enactment and
+  the placeholder patch), because at that point the delta already lives inside the session file —
+  a later same-turn failure must not cause those posts to be re-sent next turn.
+- The `read_channel` one-hop follow-up is deliberately a **stateless one-off call, never a resume**:
+  resuming would bake the fetched channel's transcript into this thread's durable session context,
+  where later turns could surface it to participants who were never membership-checked against
+  that channel (only the original requester is — see the trust-boundary section). Since a session
+  turn's prompt was only a delta, the follow-up rebuilds the full transcript for standalone
+  context. Intros and routines have no thread continuity and stay stateless
+  (`--no-session-persistence`), as does everything when `SESSIONS_ENABLED=false` or on the
+  opencode backend — that mode re-reads the full thread every turn, exactly the old behavior.
+- Delta caveat: a delta fetch is bounded to the newest `THREAD_WINDOW` posts (the server's
+  `fromPost` pagination is broken — see "Mattermost specifics"), so if a thread accumulates more
+  than that between two bot turns, the overflow never reaches the session. This mirrors the
+  full-transcript mode's existing window cap; both are the same documented trade-off.
+- Registry entries idle >30 days are pruned (same TTL as thread state; the CLI's own GC runs on
+  the same default).
+
+Every turn still re-reads the thread from Mattermost and the channel memory — the session is a
+context-continuity and cost optimization, not a second source of truth. Durable state on disk
+(`DATA_DIR`): joined threads (with a `lastActivity` timestamp; entries idle >30 days are pruned),
+model overrides, quiet flags, memory entries, routines, session registry (all JSON), per-thread
+attachment files, plus the stakeholder layer's roles, tasks, and pending questions/decisions in
+`stakeholders.db` (SQLite — see the stakeholder-layer section). Nothing else persists.
 
 Work is **serialized per thread** (keyed promise chains): two triggers in the same thread can never
 produce overlapping responses, duplicate placeholders, or a live placeholder leaking into the next
-transcript.
+transcript — and, with sessions, never two concurrent writers of one CLI session file.
 
 ### Reconnect catch-up
 
@@ -320,7 +415,12 @@ bot.
   Mattermost 11.8.2: `direction=down` is start-anchored (root + oldest posts, exactly N total,
   `has_next` flags truncation), so the fetch itself is bounded to `THREAD_WINDOW`; `fromPost`
   pagination returns an empty list on this version, so we cap instead of paginating. Replies:
-  `POST /api/v4/posts` with `root_id`; in-place edit: `PUT /api/v4/posts/{id}/patch`.
+  `POST /api/v4/posts` with `root_id`; in-place edit: `PUT /api/v4/posts/{id}/patch`. Session
+  delta turns fetch with `direction=up` (root + newest N) instead, since only posts past the
+  watermark matter there.
+- Attachments: post metadata carries `metadata.files[]` (`id`, `name`, `size`, `mime_type`,
+  `extension`); `GET /api/v4/files/{id}` returns the raw bytes with the bot token — only for
+  channels the bot is a member of, i.e. exactly the posts it already receives.
 - Mattermost server image is amd64-only → compose pins `platform: linux/amd64` (Rosetta under
   colima on Apple Silicon).
 
@@ -328,9 +428,17 @@ bot.
 
 - **Unit** (`node --test`): cron parser, mention detection, op validation, transcript formatting,
   memory store, project store (roles/tasks/questions in a temp SQLite db), stakeholder-op
-  validation against the fake Mattermost client (admin gate, role-holder attribution, caps).
+  validation against the fake Mattermost client (admin gate, role-holder attribution, caps),
+  session store + watermark helpers, attachment download/caps/sanitization, session/attachment
+  argv building (`buildClaudeArgv` incl. the byte-identical default path), and the full
+  create→delta-resume→lost-session-rebuild flow through `deliver()` with fakes.
 - **E2E** (`e2e/`): drive the real Mattermost web UI with **playwright-cli** against the Docker
   stack, bot on **claude-haiku-4-5** (cheap): mention→reply, thread follow-up without mention, DM,
   memory add/list, model switch + footer check, quiet mode, first-join intro, error path,
   stakeholder flows (role assignment by admin vs non-admin, ask→answer→auto-resume, override,
-  cross-channel task relevance, injection attempts on roles/answers).
+  cross-channel task relevance, injection attempts on roles/answers), session continuity
+  (follow-up remembers earlier turns without re-reading; delete the session jsonl mid-thread →
+  next turn still answers via the rebuild), attachments (upload text/image → bot reads content;
+  oversized file → explicit note). Additionally, the backend session+attachment path was verified
+  live against `claude` 2.1.207 outside Mattermost (create with a Read grant → resume recalls the
+  file's content → missing-session resume classifies as `SessionResumeError`).

@@ -18,6 +18,7 @@
 import { mkdirSync, readdirSync, existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
+import type { WorkspaceInvocation } from "./backend/types.ts";
 import { atomicWriteJson, readJsonOr } from "./state.ts";
 
 export interface WorkspaceConfig {
@@ -154,6 +155,18 @@ export function buildMcpConfigJson(selected: string[], catalog: McpCatalog): str
   }
   if (Object.keys(mcpServers).length === 0) return undefined;
   return JSON.stringify({ mcpServers });
+}
+
+/**
+ * True when a grant includes the bare built-in `tool` (a scoped variant like "Bash(git *)" counts
+ * as granting bare "Bash"). Used by the attachments feature: a workspace-bound channel only gets
+ * the scoped attachments Read grant when the operator ceiling already granted Read there —
+ * otherwise adding Read to `--tools` would introduce a tool the ceiling never approved (and the
+ * bound repo's own project settings, loaded via `--setting-sources project`, could then widen its
+ * scope beyond the attachments dir). Fail closed instead.
+ */
+export function workspaceGrantsTool(workspace: Pick<WorkspaceInvocation, "tools">, tool: string): boolean {
+  return workspace.tools.some((t) => (t.includes("(") ? t.slice(0, t.indexOf("(")).trim() : t) === tool);
 }
 
 /**

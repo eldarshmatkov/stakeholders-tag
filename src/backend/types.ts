@@ -37,15 +37,40 @@ export interface WorkspaceInvocation {
   skills?: string[];
 }
 
+/**
+ * Per-call CLI session directive (claude backend only — see src/sessions.ts). Exactly one of the
+ * two fields is set: `createId` starts a NEW persistent session under a daemon-minted UUID,
+ * `resumeId` continues an existing one. Omitting the whole object = the original stateless call
+ * (`--no-session-persistence`), byte-identical to pre-session behavior.
+ */
+export interface SessionSpec {
+  createId?: string;
+  resumeId?: string;
+}
+
 export interface Backend {
   /** Short name for footers/logs, e.g. "claude" or "opencode". */
   name: string;
+  /** True when the adapter can persist/resume CLI sessions; bot.ts never sends `session` otherwise. */
+  supportsSessions: boolean;
+  /** True when the adapter can Read local attachment files; bot.ts never downloads them otherwise. */
+  supportsAttachments: boolean;
+  /**
+   * The cwd non-workspace calls run under, when stable. Sessions are cwd-scoped (verified live:
+   * `--resume` only finds sessions created under the same cwd), so bot.ts stores it per session
+   * record and invalidates the record when the effective cwd changes (e.g. a workspace rebind).
+   */
+  defaultCwd?: string;
   complete(args: {
     system: string;
     prompt: string;
     model: string;
     timeoutSec: number;
     workspace?: WorkspaceInvocation;
+    session?: SessionSpec;
+    /** Absolute daemon-curated dir with this thread's downloaded attachments; the adapter grants
+     * the model Read access scoped to exactly this directory (see backend/claude.ts). */
+    attachmentsDir?: string;
   }): Promise<BackendResult>;
 }
 
@@ -53,6 +78,20 @@ export class BackendError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "BackendError";
+  }
+}
+
+/**
+ * A session-shaped failure the caller can recover from by rebuilding the full context in a fresh
+ * session: `--resume` of a session the CLI no longer has ("No conversation found with session ID",
+ * e.g. after its cleanupPeriodDays GC) or a `--session-id` collision ("already in use"). bot.ts
+ * catches exactly this class and retries ONCE with a full transcript + new UUID — any other
+ * BackendError stays a normal explicit failure.
+ */
+export class SessionResumeError extends BackendError {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionResumeError";
   }
 }
 

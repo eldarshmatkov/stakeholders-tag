@@ -51,6 +51,18 @@ export interface Config {
   workspaceTimeoutSec: number;
   /** Minutes before a pending stakeholder question gets its one reminder post; 0 disables nudges. */
   nudgeAfterMinutes: number;
+  /**
+   * Per-thread CLI session resume (claude backend only — see sessions.ts). True (default): each
+   * thread keeps one persistent `claude` session and later turns send only the NEW posts; false:
+   * the original stateless-per-turn behavior (full transcript, --no-session-persistence).
+   */
+  sessionsEnabled: boolean;
+  /** Download Mattermost post attachments and grant the model scoped Read access to them. */
+  attachmentsEnabled: boolean;
+  /** Per-file size cap for downloaded attachments, in bytes (ATTACHMENT_MAX_MB). */
+  attachmentMaxBytes: number;
+  /** Max attachments fetched per turn, newest posts first (ATTACHMENT_MAX_FILES). */
+  attachmentMaxFiles: number;
 }
 
 export class ConfigError extends Error {
@@ -110,6 +122,15 @@ function intOr(value: string | undefined, fallback: number, min = 1): number {
   if (value === undefined || value.trim() === "") return fallback;
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
+/** Parse an env boolean: true/1/yes/on and false/0/no/off (case-insensitive); anything else falls back. */
+export function boolOr(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  const v = value.trim().toLowerCase();
+  if (v === "true" || v === "1" || v === "yes" || v === "on") return true;
+  if (v === "false" || v === "0" || v === "no" || v === "off") return false;
+  return fallback;
 }
 
 /** Comma list -> trimmed, non-empty entries. */
@@ -222,5 +243,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
     workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
     nudgeAfterMinutes: intOr(env.NUDGE_AFTER_MINUTES, 240, 0),
+    sessionsEnabled: boolOr(env.SESSIONS_ENABLED, true),
+    attachmentsEnabled: boolOr(env.ATTACHMENTS_ENABLED, true),
+    attachmentMaxBytes: intOr(env.ATTACHMENT_MAX_MB, 10) * 1024 * 1024,
+    attachmentMaxFiles: intOr(env.ATTACHMENT_MAX_FILES, 8),
   };
 }

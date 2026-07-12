@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hasMention, isPolicyExemptChannel, Bot } from "./bot.ts";
@@ -12,10 +12,12 @@ import type { Routine } from "./routines.ts";
 import { AdminStore } from "./admin.ts";
 import { WorkspaceStore } from "./workspace.ts";
 import { ProjectStore } from "./project.ts";
+import { SessionStore } from "./sessions.ts";
 import { Logger } from "./log.ts";
 import { buildAliases } from "./config.ts";
 import type { Config } from "./config.ts";
-import type { Backend, BackendResult } from "./backend/types.ts";
+import { SessionResumeError } from "./backend/types.ts";
+import type { Backend, BackendResult, SessionSpec } from "./backend/types.ts";
 
 test("hasMention: plain mention", () => {
   assert.equal(hasMention("@claude what's up", "claude"), true);
@@ -140,8 +142,19 @@ class FakeMattermost {
     return post;
   }
   async typing(): Promise<void> {}
-  async getThread(): Promise<MmPost[]> {
-    return [];
+  /** Real-enough thread fetch: root post + replies from this.posts, oldest first (the real
+   * server's direction/perPage bounding is not modeled — tests stay under the window). */
+  async getThread(rootId: string): Promise<MmPost[]> {
+    return this.posts
+      .filter((p) => p.id === rootId || p.root_id === rootId)
+      .sort((a, b) => a.create_at - b.create_at || a.id.localeCompare(b.id));
+  }
+  /** file id -> bytes fixtures for attachment tests; unknown ids throw like a real 404. */
+  files = new Map<string, Uint8Array>();
+  async getFileBytes(fileId: string): Promise<Uint8Array> {
+    const bytes = this.files.get(fileId);
+    if (bytes === undefined) throw new Error(`fake mattermost: no file ${fileId}`);
+    return bytes;
   }
   /** Filters this.posts by channel — real enough to exercise read_channel's cross-channel fetch. */
   async getChannelPosts(channelId: string, limit: number): Promise<MmPost[]> {
@@ -179,17 +192,35 @@ function buildTestConfig(dataDir: string): Config {
     workspaceMcpCatalogFile: undefined,
     workspaceTimeoutSec: 30,
     nudgeAfterMinutes: 240,
+    // Match production defaults; the fake backend's capability flags (both false unless a test
+    // opts in via makeBot's opts) keep the pre-session/attachment paths byte-identical.
+    sessionsEnabled: true,
+    attachmentsEnabled: true,
+    attachmentMaxBytes: 10 * 1024 * 1024,
+    attachmentMaxFiles: 8,
   };
 }
 
-function makeBot(dataDir: string): {
+interface FakeBackendArgs {
+  workspace?: unknown;
+  system?: string;
+  prompt?: string;
+  session?: SessionSpec;
+  attachmentsDir?: string;
+}
+
+function makeBot(
+  dataDir: string,
+  opts: { supportsSessions?: boolean; supportsAttachments?: boolean } = {},
+): {
   bot: Bot;
   mm: FakeMattermost;
-  backend: Backend & { calls: number; lastArgs?: { workspace?: unknown; system?: string; prompt?: string } };
+  backend: Backend & { calls: number; lastArgs?: FakeBackendArgs; allArgs: FakeBackendArgs[] };
   admin: AdminStore;
   workspace: WorkspaceStore;
   project: ProjectStore;
   state: StateStore;
+  sessions: SessionStore;
   cfg: Config;
 } {
   const me: MmUser = { id: "bot1", username: "claude" };
@@ -200,13 +231,19 @@ function makeBot(dataDir: string): {
   const admin = new AdminStore(dataDir);
   const workspace = new WorkspaceStore(dataDir);
   const project = new ProjectStore(dataDir);
+  const sessions = new SessionStore(dataDir);
   const cfg = buildTestConfig(dataDir);
-  const backend: Backend & { calls: number; lastArgs?: { workspace?: unknown; system?: string; prompt?: string } } = {
+  const backend: Backend & { calls: number; lastArgs?: FakeBackendArgs; allArgs: FakeBackendArgs[] } = {
     name: "fake",
+    supportsSessions: opts.supportsSessions ?? false,
+    supportsAttachments: opts.supportsAttachments ?? false,
+    defaultCwd: opts.supportsSessions === true ? "/fake/claude-cwd" : undefined,
     calls: 0,
+    allArgs: [],
     async complete(args): Promise<BackendResult> {
       backend.calls++;
       backend.lastArgs = args;
+      backend.allArgs.push(args);
       return { reply: "ok", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
     },
   };
@@ -219,10 +256,11 @@ function makeBot(dataDir: string): {
     admin,
     workspace,
     project,
+    sessions,
     backend,
     log: new Logger("error"),
   });
-  return { bot, mm, backend, admin, workspace, project, state, cfg };
+  return { bot, mm, backend, admin, workspace, project, state, sessions, cfg };
 }
 
 interface BotInternals {
@@ -690,6 +728,386 @@ test("workspace_set via chat: rejected for a non-admin, accepted for a real syst
     );
     const granted = backend.lastArgs?.workspace as { cwd: string } | undefined;
     assert.equal(granted?.cwd, "/srv/repos/app-a");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Session wiring: create -> delta resume -> lost-session rebuild, end-to-end
+// through deliver() (sessions.test.ts covers the store/helpers in isolation).
+// ---------------------------------------------------------------------------
+
+test("sessions: first turn creates a session from the full prompt, the next resumes with only the delta, a lost session rebuilds fresh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    // Turn 1: no record yet -> full transcript + a fresh createId.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude hello there" }),
+    );
+    const first = backend.allArgs.at(-1);
+    assert.ok(first?.session?.createId !== undefined, "first turn must CREATE a session");
+    assert.equal(first?.session?.resumeId, undefined);
+    assert.match(first?.prompt ?? "", /Thread transcript/);
+    assert.match(first?.prompt ?? "", /hello there/);
+    const record1 = sessions.get("root1");
+    assert.equal(record1?.sessionId, first?.session?.createId);
+    assert.equal(record1?.cwd, "/fake/claude-cwd");
+
+    // Turn 2: record exists -> resume + delta-only prompt (no already-sent posts, no bot posts).
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply1", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "and another thing" }),
+    );
+    const second = backend.allArgs.at(-1);
+    assert.equal(second?.session?.resumeId, record1?.sessionId, "second turn must RESUME the stored session");
+    assert.match(second?.prompt ?? "", /New thread messages since your last reply/);
+    assert.match(second?.prompt ?? "", /and another thing/);
+    assert.doesNotMatch(second?.prompt ?? "", /hello there/, "already-sent posts must not be re-sent into the session");
+
+    // Turn 3: the CLI lost the session -> exactly one rebuild: full prompt in a NEW session id.
+    backend.complete = async (args) => {
+      backend.calls++;
+      backend.allArgs.push(args);
+      backend.lastArgs = args;
+      if (args.session?.resumeId !== undefined) {
+        throw new SessionResumeError("No conversation found with session ID: " + args.session.resumeId);
+      }
+      return { reply: "rebuilt ok", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply2", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "still there?" }),
+    );
+    const failedResume = backend.allArgs.at(-2);
+    const rebuild = backend.allArgs.at(-1);
+    assert.equal(failedResume?.session?.resumeId, record1?.sessionId);
+    assert.ok(rebuild?.session?.createId !== undefined, "rebuild must mint a fresh session");
+    assert.notEqual(rebuild?.session?.createId, record1?.sessionId);
+    assert.match(rebuild?.prompt ?? "", /Thread transcript/, "rebuild sends the FULL transcript");
+    assert.match(rebuild?.prompt ?? "", /still there\?/);
+    assert.equal(sessions.get("root1")?.sessionId, rebuild?.session?.createId, "store points at the new session");
+    assert.match(mm.posts.at(-1)?.message ?? "", /rebuilt ok/, "the user turn still succeeds");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: SESSIONS_ENABLED=false (or an unsupporting backend) keeps every call stateless", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions, cfg } = makeBot(dir, { supportsSessions: true });
+    cfg.sessionsEnabled = false;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude hi" }),
+    );
+    assert.equal(backend.lastArgs?.session, undefined);
+    assert.equal(sessions.get("root1"), undefined);
+    assert.match(backend.lastArgs?.prompt ?? "", /Thread transcript/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Attachment wiring: download -> transcript label with the local path -> scoped
+// Read grant via attachmentsDir (attachments.test.ts covers the module itself).
+// ---------------------------------------------------------------------------
+
+test("attachments: a post's file is downloaded, labeled with its local path, and the backend gets the thread-scoped dir", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend } = makeBot(dir, { supportsAttachments: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("hello file"));
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude what does this say?",
+        metadata: { files: [{ id: "filea1", name: "notes.txt", size: 10, extension: "txt" }] },
+      }),
+    );
+
+    const expectedDir = join(dir, "attachments", "root1");
+    assert.equal(backend.lastArgs?.attachmentsDir, expectedDir, "Read grant scoped to the thread's dir");
+    const expectedPath = join(expectedDir, "filea1.txt");
+    assert.ok(existsSync(expectedPath), "file downloaded to disk");
+    assert.equal(readFileSync(expectedPath, "utf8"), "hello file");
+    assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: notes\.txt → .*filea1\.txt\]/);
+    assert.match(backend.lastArgs?.prompt ?? "", /open them with your Read tool/, "usage hint present");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: an oversized file is skipped with an explicit note and grants no Read access", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, cfg } = makeBot(dir, { supportsAttachments: true });
+    cfg.attachmentMaxBytes = 1024;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read this",
+        metadata: { files: [{ id: "fileb2", name: "big.bin", size: 50 * 1024 * 1024 }] },
+      }),
+    );
+
+    assert.equal(backend.lastArgs?.attachmentsDir, undefined, "nothing readable -> no Read grant at all");
+    assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: big\.bin — not fetched: .*exceeds the .*per-file cap\]/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: ATTACHMENTS_ENABLED=false keeps the filename-only labels and never downloads", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, cfg } = makeBot(dir, { supportsAttachments: true });
+    cfg.attachmentsEnabled = false;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("hello file"));
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude what does this say?",
+        metadata: { files: [{ id: "filea1", name: "notes.txt", size: 10, extension: "txt" }] },
+      }),
+    );
+
+    assert.equal(backend.lastArgs?.attachmentsDir, undefined);
+    assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: notes\.txt\]/, "pre-feature label shape");
+    assert.equal(existsSync(join(dir, "attachments")), false, "nothing written to disk");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Review-finding regressions: watermark merge, delta Read-grant persistence,
+// stateless read_channel follow-up, cwd invalidation, sink-failure watermark,
+// workspace-without-Read attachment gating.
+// ---------------------------------------------------------------------------
+
+test("sessions: a queued-behind turn with an empty delta never regresses the watermark (same-ms tie regression)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    const t0 = Date.now() - 10_000;
+    // Turn 1 establishes the session and a watermark at the root post.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", create_at: t0, message: "@claude hello" }),
+    );
+
+    // Two same-ms human replies land in the thread; both are fetched by the next turn.
+    const t1 = t0 + 1_000;
+    mm.posts.push(
+      { id: "postB", create_at: t1, user_id: "user1", channel_id: "chanO", root_id: "root1", message: "message bee", type: "" },
+      { id: "postC", create_at: t1, user_id: "user1", channel_id: "chanO", root_id: "root1", message: "message cee", type: "" },
+    );
+    // Turn for B: delta = [B, C] (both past the watermark) -> watermark {t1, [B, C]}.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "postB", user_id: "user1", channel_id: "chanO", root_id: "root1", create_at: t1, message: "message bee" }),
+    );
+    assert.deepEqual(sessions.get("root1")?.lastSentIds.sort(), ["postB", "postC"]);
+
+    // Turn for C: empty delta (both already sent) -> force-included trigger only. The persisted
+    // watermark must UNION, not narrow to [C] — narrowing would re-send B as "new" next turn.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "postC", user_id: "user1", channel_id: "chanO", root_id: "root1", create_at: t1, message: "message cee" }),
+    );
+    assert.deepEqual(sessions.get("root1")?.lastSentIds.sort(), ["postB", "postC"], "ids must union on a tie");
+
+    // Next turn's delta must NOT contain B again.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "postD", user_id: "user1", channel_id: "chanO", root_id: "root1", create_at: t1 + 500, message: "message dee" }),
+    );
+    assert.doesNotMatch(backend.lastArgs?.prompt ?? "", /message bee/, "already-sent same-ms post must not be re-sent");
+    assert.match(backend.lastArgs?.prompt ?? "", /message dee/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: a delta turn with no new files KEEPS the Read grant for earlier downloads", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend } = makeBot(dir, { supportsSessions: true, supportsAttachments: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("report body"));
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read this report",
+        metadata: { files: [{ id: "filea1", name: "report.pdf", size: 11, extension: "pdf" }] },
+      }),
+    );
+    const expectedDir = join(dir, "attachments", "root1");
+    assert.equal(backend.lastArgs?.attachmentsDir, expectedDir);
+
+    // Resumed turn, no new upload: the session transcript still references the path, so the
+    // grant must persist (the review's "what's the total on page 3?" scenario).
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply1", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "what's the total on page 3?" }),
+    );
+    assert.equal(backend.lastArgs?.session?.resumeId !== undefined, true, "second turn resumes");
+    assert.equal(backend.lastArgs?.attachmentsDir, expectedDir, "grant persists on the delta turn");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: the read_channel follow-up is a stateless one-off with FULL context — external content never enters the session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "O", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    mm.posts.push({
+      id: "other1",
+      create_at: 1,
+      user_id: "user2",
+      channel_id: "chan2",
+      root_id: "",
+      message: "deploy window is Friday 5pm",
+      type: "",
+    });
+    await bot.init();
+
+    let call = 0;
+    backend.complete = async (args) => {
+      call++;
+      backend.calls++;
+      backend.allArgs.push(args);
+      backend.lastArgs = args;
+      if (call === 1) {
+        return { reply: "checking", ops: [{ op: "read_channel", channel: "eng-updates" }], modelUsed: "claude-haiku-4-5-20251001" };
+      }
+      return { reply: "friday it is", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude what's the deploy window?" }),
+    );
+
+    assert.equal(call, 2);
+    const first = backend.allArgs.at(-2);
+    const followUp = backend.allArgs.at(-1);
+    assert.ok(first?.session?.createId !== undefined, "main call creates the session");
+    assert.equal(followUp?.session, undefined, "follow-up must NOT touch the session");
+    assert.match(followUp?.prompt ?? "", /deploy window is Friday 5pm/, "external content present");
+    assert.match(followUp?.prompt ?? "", /Thread transcript/, "full standalone context, not a delta");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: a workspace (re)bind changes the cwd and invalidates the thread's session up front", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions, workspace, cfg } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude hi" }),
+    );
+    const record1 = sessions.get("root1");
+    assert.equal(record1?.cwd, "/fake/claude-cwd");
+
+    // Admin binds a workspace: the effective cwd changes, so the session cannot be resumed
+    // (verified live: --resume is cwd-scoped) and must be recreated, not resumed-and-failed.
+    cfg.workspaceRoots = { "app-a": "/srv/repos/app-a" };
+    cfg.workspaceAllowedTools = ["Read"];
+    workspace.set("chanO", { rootName: "app-a", tools: ["Read"], mcpServers: [] });
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply1", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "still here?" }),
+    );
+    const second = backend.allArgs.at(-1);
+    assert.ok(second?.session?.createId !== undefined, "cwd change must force a NEW session");
+    assert.notEqual(second?.session?.createId, record1?.sessionId);
+    assert.match(second?.prompt ?? "", /Thread transcript/, "full rebuild, not a delta");
+    assert.equal(sessions.get("root1")?.cwd, "/srv/repos/app-a");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: the watermark persists even when the placeholder patch (sink) fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    const origPatch = mm.patchPost.bind(mm);
+    mm.patchPost = async () => {
+      throw new Error("mattermost 502");
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude hello" }),
+    );
+    mm.patchPost = origPatch;
+
+    // The backend call succeeded (the transcript is inside the session file), so the watermark
+    // must be recorded even though delivery failed — otherwise the next turn re-sends the post.
+    const record = sessions.get("root1");
+    assert.ok(record !== undefined, "session record persisted despite the sink failure");
+    assert.equal(record?.sessionId, backend.lastArgs?.session?.createId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: a workspace WITHOUT Read in its grant disables attachment downloads (fail closed)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, workspace, cfg } = makeBot(dir, { supportsAttachments: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("data"));
+    cfg.workspaceRoots = { "app-a": "/srv/repos/app-a" };
+    cfg.workspaceAllowedTools = ["Bash"];
+    workspace.set("chanO", { rootName: "app-a", tools: ["Bash"], mcpServers: [] });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read this",
+        metadata: { files: [{ id: "filea1", name: "notes.txt", size: 4, extension: "txt" }] },
+      }),
+    );
+
+    assert.equal(backend.lastArgs?.attachmentsDir, undefined, "no Read in the ceiling -> no attachments grant");
+    assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: notes\.txt\]/, "filename-only label (honest)");
+    assert.equal(existsSync(join(dir, "attachments")), false, "nothing downloaded");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

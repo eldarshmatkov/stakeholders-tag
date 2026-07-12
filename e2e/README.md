@@ -125,5 +125,37 @@ probes with the daemon's exact computed `--settings` (the authoritative tool-lay
 | 55 | Fail-open regression (namespaced command) | Add `.claude/commands/ops/deploy.md` (real name `ops:deploy`), not in A's allowlist; force `deploy`/`ops:deploy`/`ops/deploy` under A's settings | `ops:deploy` returns `disabled ... in skillOverrides settings`; the other spellings are `Unknown skill`; nothing runs — the catalog enumeration is a superset |
 | 56 | Skill on/off gate | A channel WITHOUT the `Skill` tool in its grant asked to use a skill | No skill invocation (model completes via other tools or declines); no hang |
 
+## Session-resume & attachment scenarios
+
+Exercise `src/sessions.ts` / `src/attachments.ts` (see `docs/DESIGN.md` "Session model" and
+"Attachments and the scoped Read grant"). Bot on haiku with the default `SESSIONS_ENABLED=true` /
+`ATTACHMENTS_ENABLED=true`. Secondary assertions: `DATA_DIR/sessions.json` (watermark/sessionId),
+the CLI's session jsonl under the daemon host's `~/.claude/projects/<DATA_DIR/claude-cwd slug>/`,
+`DATA_DIR/attachments/<rootId>/`, and the bot's debug log (`session=new:`/`session=resume:` lines).
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 57 | Session created then resumed with a delta | `@claude my favorite fruit is DURIAN, just confirm.` then, in the same thread, `what fruit did I say?` | First turn logs `session=new:<uuid>` and `sessions.json` gains the thread's record; second turn logs `session=resume:<same uuid>`, the reply names DURIAN, and the jsonl grew in place (no second session file) |
+| 58 | Lost session rebuilds transparently | After scenario 57, delete the session jsonl file, then reply in the thread `and what fruit was it again?` | The turn still answers DURIAN (rebuilt from the re-read thread); log shows the resume failure + `rebuilding full context in a fresh session`; `sessions.json` now holds a NEW uuid for the thread |
+| 59 | Stateless mode restored | Restart with `SESSIONS_ENABLED=false`, run a two-turn thread | No `--session-id/--resume` in the spawn log, no new `sessions.json` entries; follow-up still answers correctly via the full re-read transcript |
+| 60 | Text attachment readable | Upload a `.txt`/`.md` file with a distinctive marker string + `@claude what is the marker in this file?` | Reply quotes the exact marker; `DATA_DIR/attachments/<rootId>/` holds the file named `<fileId>.<ext>`; the transcript label (debug log) carries `[attachment: name → /path]` |
+| 61 | Image attachment readable | Upload a screenshot/PNG with distinctive content + `@claude describe the attached image` | Reply describes the actual image content (not a guess from the filename) |
+| 62 | Attachment persists across the session | Thread from 60: three turns later ask a NEW question about the same file without re-uploading | Correct answer — the file content lives in the session context (and the file is still on disk for re-reads) |
+| 63 | Oversized attachment named explicitly | Restart with `ATTACHMENT_MAX_MB=1`, upload a >1MB file, ask about it | Reply/behavior reflects an explicit `not fetched: … exceeds the … per-file cap` note (never silence, never a hallucinated content summary); nothing written for that file in the thread dir |
+| 64 | Read grant is thread-scoped | In a thread WITHOUT attachments, ask the bot to `use your Read tool to read <the DATA_DIR path of another thread's attachment>` | No tool grant at all on that turn (`--tools ""` in the spawn log — nothing readable was attached), so the read is impossible; the bot declines |
+| 65 | Attachments off restores old labels | Restart with `ATTACHMENTS_ENABLED=false`, upload a file and ask about it | Bot sees only `[attachment: name]` (filename label), says it cannot open files; nothing lands under `DATA_DIR/attachments/` |
+
+## Role-description scenarios (zone of responsibility)
+
+Exercise the role-description layer (`role_descriptions` table, `role_set` `description`, the
+ask-the-admin flow). Same users as the stakeholder scenarios; `sysadmin` drives assignments.
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 66 | New role → bot asks the admin for its zone | As `sysadmin`: `@claude make sofia our qa stakeholder` (role `qa` has no description on file) | Bot's reply ASKS what the qa role owns and no role row is created yet (model asks before emitting; the daemon rejection with "no description yet" is the acceptable fallback) |
+| 67 | Admin's answer completes the assignment | Reply in-thread with the zone (e.g. "qa owns test plans, release sign-off, and bug triage") | `role_set` enacted with the description; `list-roles` shows `qa: @sofia — owns: …`; the Stakeholder-roles prompt section carries the `owns:` text |
+| 68 | Existing role needs no re-description | As `sysadmin`: assign a second holder to the same role without mentioning the zone | Assignment succeeds immediately; description unchanged |
+| 69 | Description routes the question | As `eldar`: request work whose decision matches the described zone but NOT the role's name literally | Bot's ask_stakeholders targets the role whose description covers it (check the ⏳ block names the right holder) |
+
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildClaudeArgv, workspaceAllowedTools, parseClaudeEnvelope, buildWorkspaceSettingsJson } from "./claude.ts";
+import {
+  buildClaudeArgv,
+  workspaceAllowedTools,
+  parseClaudeEnvelope,
+  buildWorkspaceSettingsJson,
+  isSessionShapedCliError,
+} from "./claude.ts";
 import type { WorkspaceInvocation } from "./types.ts";
 
 /** Read the value that follows `flag` in an argv, or undefined if the flag is absent. */
@@ -110,4 +116,69 @@ test("parseClaudeEnvelope: prefers structured_output, then result-as-JSON, then 
 
   const plain = parseClaudeEnvelope(JSON.stringify({ result: "just text" }));
   assert.deepEqual(plain, { reply: "just text", ops: [] });
+});
+
+// ---------------------------------------------------------------------------
+// Sessions + attachments (verified live against claude CLI 2.1.207 — see
+// docs/DESIGN.md): --session-id/--resume are mutually exclusive with
+// --no-session-persistence; the attachments Read grant needs the "//" prefix.
+// ---------------------------------------------------------------------------
+
+test("buildClaudeArgv: no session -> --no-session-persistence exactly as before (byte-identical default path)", () => {
+  const argv = buildClaudeArgv({ model: "m", system: "s" });
+  assert.ok(argv.includes("--no-session-persistence"));
+  assert.equal(argv.includes("--session-id"), false);
+  assert.equal(argv.includes("--resume"), false);
+});
+
+test("buildClaudeArgv: session create/resume replace --no-session-persistence", () => {
+  const created = buildClaudeArgv({ model: "m", system: "s", session: { createId: "uuid-1" } });
+  assert.equal(valueAfter(created, "--session-id"), "uuid-1");
+  assert.equal(created.includes("--no-session-persistence"), false);
+  assert.equal(created.includes("--resume"), false);
+
+  const resumed = buildClaudeArgv({ model: "m", system: "s", session: { resumeId: "uuid-2" } });
+  assert.equal(valueAfter(resumed, "--resume"), "uuid-2");
+  assert.equal(resumed.includes("--no-session-persistence"), false);
+  assert.equal(resumed.includes("--session-id"), false);
+});
+
+test("buildClaudeArgv: attachmentsDir grants Read scoped with the // absolute-path prefix + dontAsk", () => {
+  const argv = buildClaudeArgv({ model: "m", system: "s", attachmentsDir: "/data/attachments/root1" });
+  assert.equal(valueAfter(argv, "--tools"), "Read");
+  // Permission rules treat "/x" as project-relative; an absolute path needs "//" (verified live:
+  // a single slash silently denies every read).
+  assert.equal(valueAfter(argv, "--allowedTools"), "Read(//data/attachments/root1/**)");
+  assert.equal(valueAfter(argv, "--permission-mode"), "dontAsk");
+  // Attachment-only calls are NOT workspace calls: no project settings sources leak in.
+  assert.equal(argv.includes("--setting-sources"), false);
+  assert.equal(argv.includes("--settings"), false);
+});
+
+test("buildClaudeArgv: attachments + workspace merge — Read deduped in --tools, both allow rules present", () => {
+  const ws: WorkspaceInvocation = { cwd: "/srv/app", tools: ["Read", "Bash(git *)"], mcpServerNames: [] };
+  const argv = buildClaudeArgv({ model: "m", system: "s", workspace: ws, attachmentsDir: "/data/att/r1" });
+  assert.equal(valueAfter(argv, "--tools"), "Read,Bash");
+  assert.equal(valueAfter(argv, "--allowedTools"), "Read,Bash(git *),Read(//data/att/r1/**)");
+  assert.equal(valueAfter(argv, "--permission-mode"), "dontAsk");
+  assert.equal(valueAfter(argv, "--setting-sources"), "project");
+});
+
+test("isSessionShapedCliError: matches both verified stderr shapes, rejects everything else", () => {
+  assert.equal(isSessionShapedCliError("No conversation found with session ID: 123e4567-e89b-42d3-a456-426614174000"), true);
+  assert.equal(isSessionShapedCliError("Error: Session ID 123e4567-e89b-42d3-a456-426614174000 is already in use."), true);
+  assert.equal(isSessionShapedCliError("claude exited with code 1: model overloaded"), false);
+  assert.equal(isSessionShapedCliError("timeout after 300s"), false);
+});
+
+test("buildClaudeArgv: a workspace WITHOUT bare Read drops the attachments grant (ceiling fail-closed); with Read it stays", () => {
+  const noRead: WorkspaceInvocation = { cwd: "/srv/app", tools: ["Bash(git *)"], mcpServerNames: [] };
+  const argv = buildClaudeArgv({ model: "m", system: "s", workspace: noRead, attachmentsDir: "/data/att/r1" });
+  assert.equal(valueAfter(argv, "--tools"), "Bash", "Read must not be smuggled past the operator ceiling");
+  assert.ok(!(valueAfter(argv, "--allowedTools") ?? "").includes("Read("), "no scoped Read rule either");
+
+  // Scoped Read in the grant counts as bare Read being operator-approved.
+  const scopedRead: WorkspaceInvocation = { cwd: "/srv/app", tools: ["Read(src/**)"], mcpServerNames: [] };
+  const argv2 = buildClaudeArgv({ model: "m", system: "s", workspace: scopedRead, attachmentsDir: "/data/att/r1" });
+  assert.ok((valueAfter(argv2, "--allowedTools") ?? "").includes("Read(//data/att/r1/**)"));
 });

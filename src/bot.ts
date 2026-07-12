@@ -16,13 +16,24 @@ import type { MemoryStore } from "./memory.ts";
 import type { RoutineStore, Routine } from "./routines.ts";
 import type { AdminStore, AdminConfig } from "./admin.ts";
 import { resolveChannelAllowed } from "./admin.ts";
-import type { Backend, WorkspaceInvocation } from "./backend/types.ts";
-import { buildSystemPrompt, buildUserPrompt, formatTranscript, appendExternalChannelContext } from "./prompt.ts";
+import type { Backend, BackendResult, SessionSpec, WorkspaceInvocation } from "./backend/types.ts";
+import { SessionResumeError } from "./backend/types.ts";
+import {
+  buildSystemPrompt,
+  buildUserPrompt,
+  buildSessionDeltaPrompt,
+  formatTranscript,
+  appendExternalChannelContext,
+} from "./prompt.ts";
 import { enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
-import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills } from "./workspace.ts";
+import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
 import type { ProjectStore, Question } from "./project.ts";
+import type { SessionStore, SessionWatermark } from "./sessions.ts";
+import { mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
+import { fetchAttachments, existingAttachmentsDir } from "./attachments.ts";
+import type { AttachmentsResult } from "./attachments.ts";
 import { KeyedQueue } from "./queue.ts";
 
 const PLACEHOLDER = "🤔 _Thinking…_";
@@ -61,8 +72,23 @@ export interface BotDeps {
   admin: AdminStore;
   workspace: WorkspaceStore;
   project: ProjectStore;
+  sessions: SessionStore;
   backend: Backend;
   log: Logger;
+}
+
+/** How build() should shape the user prompt: the full transcript (new/rebuilt session or
+ * stateless), or only the posts past the session watermark (resumed session). */
+type BuildMode = "full" | "delta";
+
+/** What build() hands deliver(): the prompts plus the session/attachment side-channels. */
+interface BuiltContext {
+  system: string;
+  prompt: string;
+  /** Set when this turn downloaded readable attachments — the backend scopes a Read grant to it. */
+  attachmentsDir?: string;
+  /** Newest post actually included in the prompt; persisted after a successful session call. */
+  watermark?: SessionWatermark;
 }
 
 export class Bot {
@@ -74,6 +100,7 @@ export class Bot {
   private admin: AdminStore;
   private workspace: WorkspaceStore;
   private project: ProjectStore;
+  private sessions: SessionStore;
   private backend: Backend;
   private log: Logger;
   private me: MmUser | null;
@@ -93,6 +120,7 @@ export class Bot {
     this.admin = deps.admin;
     this.workspace = deps.workspace;
     this.project = deps.project;
+    this.sessions = deps.sessions;
     this.backend = deps.backend;
     this.log = deps.log;
     this.me = null;
@@ -148,6 +176,7 @@ export class Bot {
     return {
       project: {
         stakeholderRoles: this.project.listRoles(teamId),
+        roleDescriptions: this.project.listRoleDescriptions(teamId),
         tasks: this.project.listActiveTasks(teamId),
         pendingQuestions: rootId === "" ? [] : this.project.pendingForThread(rootId),
         pendingElsewhere: this.project.pendingCountElsewhere(teamId, rootId),
@@ -436,6 +465,13 @@ export class Bot {
    * ops, append warnings + a footer naming the model that actually answered,
    * and hand the message to the sink. Any failure goes through the SAME sink
    * as an explicit ❌ decline. Returns true when the reply was delivered.
+   *
+   * Sessions (useSession, respond() only): when enabled and the thread has a valid session
+   * record, the backend RESUMES that CLI session and build() supplies only the delta since the
+   * watermark; otherwise a new session is created from the full transcript. A session-shaped
+   * failure (SessionResumeError — the CLI lost/GC'd the jsonl) is retried exactly once as
+   * "full rebuild in a fresh session": the Mattermost thread is the source of truth, so lost
+   * continuity costs one rebuild, never a failed user turn. All other errors stay explicit.
    */
   private async deliver(args: {
     channelId: string;
@@ -450,17 +486,75 @@ export class Bot {
     errorLead: string;
     /** Optional reply prefix, e.g. the routine banner. */
     prefix?: string;
-    build: () => Promise<{ system: string; prompt: string }>;
+    /** Opt into per-thread CLI session resume (respond() only; intros/routines stay stateless). */
+    useSession?: boolean;
+    build: (mode: BuildMode, since?: SessionWatermark) => Promise<BuiltContext>;
     sink: (message: string) => Promise<unknown>;
   }): Promise<boolean> {
     try {
-      const { system, prompt } = await args.build();
       // Resolved+ceiling-revalidated fresh every call (like admin.get()) — if the operator
       // shrank the ceiling since this channel was configured, it silently falls back to the safe
       // tool-less path rather than erroring (same posture as isChannelAllowed/runRoutine).
       const resolvedWorkspace: WorkspaceInvocation | undefined = resolveWorkspace(this.workspace.get(args.channelId), this.ceiling());
       const timeoutSec = resolvedWorkspace !== undefined ? this.cfg.workspaceTimeoutSec : this.cfg.botTimeoutSec;
-      const result = await this.backend.complete({ system, prompt, model: args.model, timeoutSec, workspace: resolvedWorkspace });
+
+      // Sessions are cwd-scoped (verified live) — the effective cwd is part of the record's
+      // identity, so a workspace (re)bind invalidates the thread's session up front.
+      const callCwd = resolvedWorkspace?.cwd ?? this.backend.defaultCwd;
+      const sessionsOn =
+        args.useSession === true &&
+        this.cfg.sessionsEnabled &&
+        this.backend.supportsSessions &&
+        args.rootId !== "" &&
+        callCwd !== undefined;
+      let record = sessionsOn ? this.sessions.get(args.rootId) : undefined;
+      if (record !== undefined && record.cwd !== callCwd) {
+        this.log.info(`thread ${args.rootId}: session cwd changed (${record.cwd} -> ${callCwd}); starting a fresh session`);
+        this.sessions.delete(args.rootId);
+        record = undefined;
+      }
+
+      let built = await args.build(record !== undefined ? "delta" : "full", record);
+      let session: SessionSpec | undefined = sessionsOn
+        ? record !== undefined
+          ? { resumeId: record.sessionId }
+          : { createId: newSessionId() }
+        : undefined;
+      const callBackend = (): Promise<BackendResult> =>
+        this.backend.complete({
+          system: built.system,
+          prompt: built.prompt,
+          model: args.model,
+          timeoutSec,
+          workspace: resolvedWorkspace,
+          session,
+          attachmentsDir: built.attachmentsDir,
+        });
+      let result: BackendResult;
+      try {
+        result = await callBackend();
+      } catch (err) {
+        if (!sessionsOn || !(err instanceof SessionResumeError)) throw err;
+        this.log.warn(`thread ${args.rootId}: session call failed (${errMessage(err)}); rebuilding full context in a fresh session`);
+        this.sessions.delete(args.rootId);
+        built = await args.build("full");
+        session = { createId: newSessionId() };
+        result = await callBackend();
+      }
+      // Persist the watermark IMMEDIATELY after the call succeeds: the delta now lives inside the
+      // session jsonl, so even if op enactment or the sink fails below, the next turn must not
+      // re-send the same posts into the session. A RESUMED turn merges with the stored watermark
+      // (later wins, ties union ids) — this turn may have force-sent an old post (empty delta),
+      // and regressing the mark would re-send everything after it on the next turn.
+      const sessionId = session?.resumeId ?? session?.createId;
+      if (sessionsOn && sessionId !== undefined && callCwd !== undefined && built.watermark !== undefined) {
+        const watermark =
+          session?.resumeId !== undefined && record !== undefined
+            ? mergeWatermarks(record, built.watermark)
+            : built.watermark;
+        this.sessions.set(args.rootId, { sessionId, cwd: callCwd, ...watermark, updatedAt: Date.now() });
+      }
+
       const outcomes = await enactOps(result.ops, this.opContext(args.channelId, args.rootId, args.requesterId, args.teamId));
       for (const o of outcomes) this.log.info(`op ${o.op}: ${o.ok ? "ok" : "rejected"} — ${o.detail}`);
 
@@ -488,13 +582,26 @@ export class Bot {
         const alreadyEnacted = new Set(
           result.ops.filter((_, i) => outcomes[i]?.ok).map((o) => JSON.stringify(o)),
         );
-        const followUpPrompt = appendExternalChannelContext(prompt, target.channelName, externalTranscript, enactedNotes);
+        // The follow-up is ALWAYS a stateless one-off call, even in session mode: resuming the
+        // session here would bake the fetched channel's transcript into this thread's DURABLE
+        // context, where later turns could surface it to participants who were never membership-
+        // checked against that channel (only the original requester was — see ops.ts's
+        // read_channel authorization). Since a session turn's prompt was only a delta, rebuild
+        // the full transcript so the standalone follow-up has complete context.
+        const followUpBase = session !== undefined ? await args.build("full") : built;
+        const followUpPrompt = appendExternalChannelContext(
+          followUpBase.prompt,
+          target.channelName,
+          externalTranscript,
+          enactedNotes,
+        );
         const followUp = await this.backend.complete({
-          system,
+          system: followUpBase.system,
           prompt: followUpPrompt,
           model: args.model,
           timeoutSec,
           workspace: resolvedWorkspace,
+          attachmentsDir: followUpBase.attachmentsDir,
         });
         const followUpOps = followUp.ops.filter(
           (o) => o.op !== "read_channel" && !alreadyEnacted.has(JSON.stringify(o)),
@@ -555,28 +662,50 @@ export class Bot {
       teamId: channel.team_id,
       model,
       errorLead: "I couldn't finish this",
+      useSession: true,
       sink: (message) => this.mm.patchPost(placeholder.id, message),
-      build: async () => {
-        // Thread context: capped at THREAD_WINDOW from the thread START (like
-        // Claude Tag) — the server bounds the fetch (see mm.getThread). The
-        // triggering post is always kept so we never reply blind. Independent
-        // fetches run in parallel.
+      build: async (mode, since) => {
+        const useDelta = mode === "delta" && since !== undefined;
+        // Thread context. Full mode: capped at THREAD_WINDOW from the thread START (like Claude
+        // Tag) — the server bounds the fetch (see mm.getThread). Delta mode: the session already
+        // holds everything up to the watermark, so fetch the NEWEST window instead and keep only
+        // the posts past it. The triggering post is always kept so we never reply blind.
+        // Independent fetches run in parallel.
         const [threadRaw, recentRaw] = await Promise.all([
-          this.mm.getThread(rootId, this.cfg.threadWindow),
-          isFreshRootMention
+          this.mm.getThread(rootId, this.cfg.threadWindow, useDelta ? "up" : "down"),
+          isFreshRootMention && !useDelta
             ? this.mm.getChannelPosts(channel.id, this.cfg.channelHistoryLimit).catch(() => [] as MmPost[])
             : Promise.resolve([] as MmPost[]),
         ]);
         const threadPosts = await this.filterPosts(threadRaw, [placeholder.id]);
-        let windowed = threadPosts.slice(0, this.cfg.threadWindow);
+        let windowed: MmPost[];
+        if (useDelta) {
+          // Delta = human posts the session hasn't seen. The bot's own posts are excluded too:
+          // its replies are already the session's assistant turns, and its daemon-authored posts
+          // (nudges, waiting blocks) restate durable state the system prompt already carries.
+          windowed = postsAfterWatermark(threadPosts, since).filter((p) => p.user_id !== me.id);
+        } else {
+          windowed = threadPosts.slice(0, this.cfg.threadWindow);
+        }
         if (!windowed.some((p) => p.id === post.id)) windowed = [...windowed, post];
 
         const users = await this.usernameMap(windowed);
-        const transcript = formatTranscript(windowed, users, me.id);
+        // Attachments on the prompt-visible posts land in this thread's directory; the backend
+        // gets a Read grant scoped to exactly that dir (claude only — see fetchTurnAttachments).
+        const attachments = await this.fetchTurnAttachments(channel.id, rootId, windowed);
+        const hasAttachments = attachments?.anyReadable === true;
+        // A delta turn whose new posts carry no files must still keep the grant when EARLIER
+        // turns downloaded files — the session transcript references those paths, and a
+        // "what's on page 3?" follow-up needs to re-Read them.
+        let attachmentsDir = hasAttachments ? attachments?.dir : undefined;
+        if (attachmentsDir === undefined && useDelta && this.attachmentsAllowed(channel.id)) {
+          attachmentsDir = existingAttachmentsDir(this.cfg.dataDir, rootId);
+        }
+        const transcript = formatTranscript(windowed, users, me.id, attachments?.notes);
 
         // Fresh root mentions get recent channel context for grounding.
         let recentChannelContext: string | undefined;
-        if (isFreshRootMention) {
+        if (isFreshRootMention && !useDelta) {
           const ctxPosts = await this.filterPosts(recentRaw, [post.id, placeholder.id]);
           if (ctxPosts.length > 0) {
             const ctxUsers = await this.usernameMap(ctxPosts);
@@ -597,10 +726,54 @@ export class Bot {
           ...this.workspacePromptContext(channel.id),
           ...this.projectPromptContext(channel.team_id, rootId),
         });
-        const prompt = buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext });
-        return { system, prompt };
+        const prompt = useDelta
+          ? buildSessionDeltaPrompt({ deltaTranscript: transcript, botUsername: me.username, hasAttachments })
+          : buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext, hasAttachments });
+        return {
+          system,
+          prompt,
+          attachmentsDir,
+          watermark: watermarkOf(windowed),
+        };
       },
     });
+  }
+
+  /**
+   * True when this channel's calls may carry the attachments Read grant: feature on, backend
+   * capable, and — for a workspace-bound channel — Read already inside the operator-granted tool
+   * set. Without that last check the attachments feature would add a tool the workspace ceiling
+   * never approved (and the bound repo's own project settings, loaded via `--setting-sources
+   * project`, could widen its scope beyond the attachments dir). Fail closed: such channels keep
+   * filename-only labels. buildClaudeArgv enforces the same rule as defense-in-depth.
+   */
+  private attachmentsAllowed(channelId: string): boolean {
+    if (!this.cfg.attachmentsEnabled || !this.backend.supportsAttachments) return false;
+    const ws = resolveWorkspace(this.workspace.get(channelId), this.ceiling());
+    return ws === undefined || workspaceGrantsTool(ws, "Read");
+  }
+
+  /**
+   * Download this turn's attachments into DATA_DIR/attachments/<thread>/ (respond() only —
+   * intro/routine histories keep filename-only labels). Per-file caps/failures surface as
+   * explicit transcript notes (attachments.ts); only an unexpected infrastructure failure is
+   * caught here, logged, and degrades the labels to filename-only rather than failing the turn.
+   */
+  private async fetchTurnAttachments(channelId: string, threadKey: string, posts: MmPost[]): Promise<AttachmentsResult | undefined> {
+    if (!this.attachmentsAllowed(channelId)) return undefined;
+    try {
+      return await fetchAttachments({
+        mm: this.mm,
+        dataDir: this.cfg.dataDir,
+        threadKey,
+        posts,
+        maxBytes: this.cfg.attachmentMaxBytes,
+        maxFiles: this.cfg.attachmentMaxFiles,
+      });
+    } catch (err) {
+      this.log.warn(`attachment fetch failed for thread ${threadKey}`, err);
+      return undefined;
+    }
   }
 
   private async handleUserAdded(data: Record<string, unknown>, broadcast: Record<string, unknown>): Promise<void> {

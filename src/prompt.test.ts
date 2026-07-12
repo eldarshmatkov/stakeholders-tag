@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildSystemPrompt, formatTranscript, RESPONSE_SCHEMA, appendExternalChannelContext } from "./prompt.ts";
+import {
+  ATTACHMENTS_HINT,
+  buildSystemPrompt,
+  buildSessionDeltaPrompt,
+  buildUserPrompt,
+  formatTranscript,
+  RESPONSE_SCHEMA,
+  appendExternalChannelContext,
+} from "./prompt.ts";
 import type { MmPost } from "./mattermost.ts";
 
 const BASE_PROMPT_ARGS = {
@@ -102,6 +110,7 @@ test("buildSystemPrompt: project sections render for team channels and are absen
         { teamId: "t1", userId: "u3", username: "sofia", role: "design", createdAt: 0 },
         { teamId: "t1", userId: "u2", username: "eldar", role: "product", createdAt: 0 },
       ],
+      roleDescriptions: { design: "owns UI/UX and interface copy" },
       tasks: [
         {
           id: "t-1",
@@ -172,8 +181,8 @@ test("buildSystemPrompt: project sections render for team channels and are absen
     },
   });
   assert.match(withProject, /## Stakeholder roles/);
-  assert.match(withProject, /- design: @marta, @sofia/);
-  assert.match(withProject, /- product: @eldar/);
+  assert.match(withProject, /- design: @marta, @sofia — owns: owns UI\/UX and interface copy/);
+  assert.match(withProject, /- product: @eldar — \(no responsibility description on file/);
   assert.match(withProject, /1\. \[t-1\] Auth rework — in_progress — JWT to sessions/);
   assert.match(withProject, /2\. \[t-2\] Payments — todo \(depends on: t-1\)/);
   assert.match(withProject, /\[q-1\] design \(@marta, @sofia\): "Modal or inline\?" — asked for @eldar/);
@@ -288,3 +297,53 @@ test("appendExternalChannelContext: appends the fetched transcript and forbids a
   const empty = appendExternalChannelContext("p", "chan", "");
   assert.match(empty, /no visible messages/);
 });
+
+// ---------------------------------------------------------------------------
+// Attachment labels + session prompts
+// ---------------------------------------------------------------------------
+
+function postWithFile(id: string, message: string, files: NonNullable<MmPost["metadata"]>["files"]): MmPost {
+  return { id, create_at: 1, user_id: "u1", channel_id: "c1", root_id: "", message, type: "", metadata: { files } };
+}
+
+test("formatTranscript: attachment labels carry the local path, the skip note, or (without a map) just the name", () => {
+  const posts = [
+    postWithFile("p1", "look", [
+      { id: "f1", name: "shot.png" },
+      { id: "f2", name: "huge.bin" },
+      { id: "f3", name: "other.txt" },
+    ]),
+  ];
+  const users = new Map([["u1", "eldar"]]);
+
+  const plain = formatTranscript(posts, users, "bot1");
+  assert.match(plain, /\[attachment: shot\.png\]/);
+  assert.doesNotMatch(plain, /→/);
+
+  const mapped = formatTranscript(
+    posts,
+    users,
+    "bot1",
+    new Map([
+      ["f1", { path: "/data/attachments/r1/f1.png" }],
+      ["f2", { note: "not fetched: 50.0MB exceeds the 10.0MB per-file cap" }],
+    ]),
+  );
+  assert.match(mapped, /\[attachment: shot\.png → \/data\/attachments\/r1\/f1\.png\]/);
+  assert.match(mapped, /\[attachment: huge\.bin — not fetched: .*per-file cap\]/);
+  assert.match(mapped, /\[attachment: other\.txt\]/, "files missing from the map keep the plain label");
+});
+
+test("buildUserPrompt/buildSessionDeltaPrompt: the Read-tool hint appears exactly when attachments are readable", () => {
+  const full = buildUserPrompt({ transcript: "[@u]: hi", botUsername: "claude", hasAttachments: true });
+  assert.ok(full.includes(ATTACHMENTS_HINT));
+  const fullWithout = buildUserPrompt({ transcript: "[@u]: hi", botUsername: "claude" });
+  assert.ok(!fullWithout.includes(ATTACHMENTS_HINT));
+
+  const delta = buildSessionDeltaPrompt({ deltaTranscript: "[@u]: new msg", botUsername: "claude", hasAttachments: true });
+  assert.match(delta, /New thread messages since your last reply/);
+  assert.ok(delta.includes("[@u]: new msg"));
+  assert.ok(delta.includes(ATTACHMENTS_HINT));
+  assert.doesNotMatch(delta, /Thread transcript, oldest first/, "delta prompt never claims to be the full transcript");
+});
+

@@ -16,10 +16,10 @@
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RESPONSE_SCHEMA } from "../prompt.ts";
-import { BackendError, sanitizeOps } from "./types.ts";
-import type { Backend, BackendReply, BackendResult, WorkspaceInvocation } from "./types.ts";
+import { BackendError, SessionResumeError, sanitizeOps } from "./types.ts";
+import type { Backend, BackendReply, BackendResult, SessionSpec, WorkspaceInvocation } from "./types.ts";
 import { runCli } from "./subprocess.ts";
-import { listWorkspaceSkills, computeSkillOverrides } from "../workspace.ts";
+import { listWorkspaceSkills, computeSkillOverrides, workspaceGrantsTool } from "../workspace.ts";
 import type { Logger } from "../log.ts";
 
 /** Extract {reply, ops} from the claude CLI JSON envelope (tolerates both shapes). */
@@ -101,6 +101,10 @@ export function buildClaudeArgv(args: {
   workspace?: WorkspaceInvocation;
   /** Precomputed `--settings` JSON for a workspace call (see buildWorkspaceSettingsJson). */
   settingsJson?: string;
+  /** Create/resume a persistent CLI session; omitted = stateless `--no-session-persistence`. */
+  session?: SessionSpec;
+  /** Grants Read scoped to exactly this absolute directory (this thread's downloaded attachments). */
+  attachmentsDir?: string;
 }): string[] {
   const tools = args.workspace?.tools ?? [];
   // --tools only understands bare built-in tool names, NOT scoped patterns like "Bash(git *)"
@@ -108,18 +112,44 @@ export function buildClaudeArgv(args: {
   // the CLI indefinitely instead of erroring. Strip any "(...)" suffix and dedupe before --tools;
   // --allowedTools gets the full, unmodified (possibly scoped) strings.
   const bareTools = [...new Set(tools.map((t) => (t.includes("(") ? t.slice(0, t.indexOf("(")).trim() : t)))];
-  const allowedToolsArg = workspaceAllowedTools(args.workspace).join(",");
+  const allowedTools = workspaceAllowedTools(args.workspace);
+  // Defense-in-depth twin of bot.ts's fetchTurnAttachments gate: a workspace call may only carry
+  // the attachments Read grant when the operator ceiling already granted Read there — otherwise
+  // this would add a tool the ceiling never approved, and the bound repo's own project settings
+  // (--setting-sources project) could widen its scope beyond the attachments dir.
+  const attachmentsDir =
+    args.workspace !== undefined && args.attachmentsDir !== undefined && !workspaceGrantsTool(args.workspace, "Read")
+      ? undefined
+      : args.attachmentsDir;
+  if (attachmentsDir !== undefined) {
+    if (!bareTools.includes("Read")) bareTools.push("Read");
+    // Permission-rule path patterns treat a SINGLE leading "/" as project-relative; an absolute
+    // filesystem path needs the "//" prefix (verified live: with one slash every read is denied).
+    // attachmentsDir is absolute (attachments.ts resolves it), so one more "/" yields exactly that.
+    allowedTools.push(`Read(/${attachmentsDir}/**)`);
+  }
+  const allowedToolsArg = allowedTools.join(",");
   const argv = ["-p", "--output-format", "json", "--json-schema", JSON.stringify(RESPONSE_SCHEMA), "--tools", bareTools.join(",")];
-  if (args.workspace !== undefined) {
-    // Every workspace-enabled call runs with dontAsk (never prompt/hang headless — no TTY exists
+  if (args.workspace !== undefined || attachmentsDir !== undefined) {
+    // Every tool-granting call runs with dontAsk (never prompt/hang headless — no TTY exists
     // to answer a prompt anyway). --allowedTools pre-approves exactly the granted, ceiling-
-    // intersected tools + MCP servers; dontAsk denies anything else. This is unconditional for a
-    // workspace call: an MCP-only grant (empty tools) must still get dontAsk, or the call would
-    // hang/deny — see src/workspace.ts's permissionMode note.
+    // intersected tools + MCP servers (plus the scoped attachments Read); dontAsk denies anything
+    // else. This is unconditional for a workspace call: an MCP-only grant (empty tools) must
+    // still get dontAsk, or the call would hang/deny — see src/workspace.ts's permissionMode note.
     if (allowedToolsArg !== "") argv.push("--allowedTools", allowedToolsArg);
     argv.push("--permission-mode", "dontAsk");
   }
-  argv.push("--no-session-persistence", "--strict-mcp-config");
+  // Sessions (verified live against 2.1.207): --session-id creates under our UUID, --resume
+  // continues one — both persist the jsonl, so --no-session-persistence must be ABSENT then.
+  // Stateless calls keep it so nothing accumulates under ~/.claude/projects.
+  if (args.session?.createId !== undefined) {
+    argv.push("--session-id", args.session.createId);
+  } else if (args.session?.resumeId !== undefined) {
+    argv.push("--resume", args.session.resumeId);
+  } else {
+    argv.push("--no-session-persistence");
+  }
+  argv.push("--strict-mcp-config");
   if (args.workspace?.mcpConfigJson !== undefined) {
     argv.push("--mcp-config", args.workspace.mcpConfigJson);
   }
@@ -137,17 +167,27 @@ export function buildClaudeArgv(args: {
   return argv;
 }
 
+/** Session-shaped CLI failures recoverable by "new session + full rebuild" (verified stderr text):
+ * a resume of a session the CLI no longer has, or a --session-id collision. Exported (pure) so the
+ * classification is unit-testable without spawning the real CLI. */
+export function isSessionShapedCliError(message: string): boolean {
+  return /No conversation found with session ID|Session ID .{0,80} is already in use/i.test(message);
+}
+
 export class ClaudeBackend implements Backend {
   name = "claude";
+  supportsSessions = true;
+  supportsAttachments = true;
+  /** Also the session cwd for non-workspace calls — resume is cwd-scoped (see types.ts). */
+  defaultCwd: string;
   private bin: string;
-  private cwd: string;
   private log: Logger;
 
   constructor(args: { bin: string; dataDir: string; log: Logger }) {
     this.bin = args.bin;
     // Empty working dir under DATA_DIR so no project CLAUDE.md leaks into calls.
-    this.cwd = resolve(join(args.dataDir, "claude-cwd"));
-    mkdirSync(this.cwd, { recursive: true });
+    this.defaultCwd = resolve(join(args.dataDir, "claude-cwd"));
+    mkdirSync(this.defaultCwd, { recursive: true });
     this.log = args.log;
   }
 
@@ -157,6 +197,8 @@ export class ClaudeBackend implements Backend {
     model: string;
     timeoutSec: number;
     workspace?: WorkspaceInvocation;
+    session?: SessionSpec;
+    attachmentsDir?: string;
   }): Promise<BackendResult> {
     // Workspace calls get a --settings JSON that (a) removes host bundled skills and (b) enforces
     // the grant's skill allowlist by turning catalog-minus-grant skills off (see claude.ts notes).
@@ -164,20 +206,43 @@ export class ClaudeBackend implements Backend {
       args.workspace !== undefined
         ? buildWorkspaceSettingsJson(args.workspace, listWorkspaceSkills(args.workspace.cwd))
         : undefined;
-    const argv = buildClaudeArgv({ model: args.model, system: args.system, workspace: args.workspace, settingsJson });
+    const argv = buildClaudeArgv({
+      model: args.model,
+      system: args.system,
+      workspace: args.workspace,
+      settingsJson,
+      session: args.session,
+      attachmentsDir: args.attachmentsDir,
+    });
 
-    const cwd = args.workspace?.cwd ?? this.cwd;
+    const cwd = args.workspace?.cwd ?? this.defaultCwd;
     const allowedToolsArg = workspaceAllowedTools(args.workspace).join(",");
+    const sessionNote =
+      args.session?.createId !== undefined
+        ? `, session=new:${args.session.createId}`
+        : args.session?.resumeId !== undefined
+          ? `, session=resume:${args.session.resumeId}`
+          : "";
     this.log.debug(
-      `claude backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s` +
+      `claude backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s${sessionNote}` +
         (args.workspace !== undefined ? `, workspace cwd=${cwd}, tools=${allowedToolsArg || "(none)"})` : ")"),
     );
-    const { stdout } = await runCli(this.bin, argv, {
-      stdinData: args.prompt,
-      cwd,
-      timeoutSec: args.timeoutSec,
-      name: "claude",
-    });
+    let stdout: string;
+    try {
+      ({ stdout } = await runCli(this.bin, argv, {
+        stdinData: args.prompt,
+        cwd,
+        timeoutSec: args.timeoutSec,
+        name: "claude",
+      }));
+    } catch (err) {
+      // Re-classify session-shaped failures so bot.ts can rebuild-and-retry; everything else
+      // stays a plain BackendError (explicit decline in the thread, as always).
+      if (err instanceof BackendError && args.session !== undefined && isSessionShapedCliError(err.message)) {
+        throw new SessionResumeError(err.message);
+      }
+      throw err;
+    }
     // The CLI serves exactly the model passed via --model (or errors out).
     return { ...parseClaudeEnvelope(stdout), modelUsed: args.model };
   }

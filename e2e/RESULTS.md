@@ -1,5 +1,103 @@
 # E2E Results
 
+## Run 2026-07-12 (part 2) — role zone-of-responsibility descriptions (scenarios 66-69)
+
+Roles now carry an admin-supplied description of what decisions they own (`role_descriptions`
+table, per team+role): it renders as `owns: …` in the Stakeholder-roles prompt section and routes
+`ask_stakeholders` by actual ownership instead of name-guessing. A first-time `role_set` without a
+description is daemon-rejected; the model is instructed to ask the assigning admin for the zone
+first. Same stack as part 1, bot on haiku, driven via REST as `sysadmin`/`eldar`.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 66 | New role → bot asks the admin for its zone | **PASS** | `@claude make sofia our qa stakeholder` → reply asks "What should the QA role's zone of responsibility be? (1-2 sentences …)"; no role row created. |
+| 67 | Admin's in-thread answer completes the assignment | **PASS** | Admin replied with the zone; `role_set` enacted; `list-roles` shows `qa: @sofia — owns: qa owns test plans, release sign-off criteria, and bug triage priorities` (stored verbatim). |
+| 68 | Existing role needs no re-description | **PASS** | `set-role main eldar qa` (no description) succeeded, description kept; the CLI guard for a NEW role (`set-role main eldar growth`) fails with the describe-it message. |
+| 69 | Description routes the question | **PASS** | `eldar` asked about "release sign-off criteria" (words from the DESCRIPTION, role name never mentioned) → ⏳ block targeted **qa @sofia**. |
+
+**4/4 PASS.** Unit state: 194/194, `tsc --noEmit` clean.
+
+### Notes
+- Pre-existing roles are grandfathered: they keep working without a description and render an
+  explicit "(no responsibility description on file)" note nudging an admin to add one via
+  `role_set`/`set-role`.
+- Cosmetic haiku artifact in scenario 69: the model imitated a "⏳ Waiting on" block inside its own
+  reply text (it had seen daemon-authored blocks in the recent-channel context), so the block
+  appeared twice — the daemon-authored one is authoritative. The ask_stakeholders prompt now says
+  "NEVER render a ⏳ block yourself, even if you see them in context".
+
+---
+
+## Run 2026-07-12 — per-thread session resume + attachments (scenarios 57-65 + regression subset)
+
+Two new features landed together: per-thread `claude` CLI session resume (`src/sessions.ts` — first
+turn `--session-id`, later turns `--resume` + delta-only prompts, transparent full rebuild on any
+session loss) and post attachments (`src/attachments.ts` — daemon-downloaded files + a Read grant
+scoped to the thread's own dir; text/images/PDFs). Before this run: the backend paths were verified
+live outside Mattermost (create-with-Read-grant → resume recalls the file → missing-session resume
+classifies as `SessionResumeError`), and a 25-agent adversarial review of the diff confirmed 6 real
+defects, all fixed and unit-pinned first (see Notes). Driven via REST as `eldar`/`marta` against
+the Docker stack, bot on haiku, reused volumes from the 07-11 stack (pre-existing roles/tasks —
+deliberately a "live upgrade" posture, not a fresh provision).
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 1 (regr.) | Mention → threaded reply | **PASS** | In-thread reply, placeholder patched, footer `claude-haiku-4-5-20251001 · claude`. |
+| 2 (regr.) | Thread follow-up, no re-mention | **PASS** | Un-mentioned reply in the joined thread answered. |
+| 3 (regr.) | DM always answers | **PASS** | `ping` → `pong` in the DM. |
+| 4 (regr.) | Channel memory add + recall | **PASS** | `BLUEBIRD-9` saved in one thread, recalled in a brand-new thread. |
+| 23 (regr.) | Cross-channel read (follow-up path CHANGED this diff) | **PASS** | Fact seeded in `#off-topic`; asked from town-square → exact quote `THURSDAY 16:00 CET`; the follow-up now runs stateless by design. |
+| 31/33 (regr.) | Stakeholder ask → answer → auto-resume UNDER session deltas | **PASS** | Waiting block @marta (registry-verified); marta's un-mentioned reply (a delta resume turn) recorded the answer, dropped the block, and shipped a plan quoting her exact spec — even cross-referencing an in-flight task. |
+| 57 | Session created then resumed with a delta | **PASS** | Log `session=new:<uuid>` → `session=resume:<same uuid>`; `sessions.json` record (absolute cwd + watermark); ONE jsonl at the cwd slug (no fork); "what fruit did I say?" → `Durian.` |
+| 58 | Lost session rebuilds transparently | **PASS** | Deleted the jsonl mid-thread; next reply still answered `Durian.`; log shows `No conversation found … rebuilding full context in a fresh session`; `sessions.json` now holds a NEW uuid. |
+| 59 | `SESSIONS_ENABLED=false` restores stateless | **PASS** | Restarted with the flag off: two-turn thread coherent via full re-read; **zero** `session=` lines in the log. |
+| 60 | Text attachment readable | **PASS** | Uploaded `report.txt` → reply is exactly the marker `XYLOPHONE-77`; file on disk as `data/attachments/<rootId>/<fileId>.txt`. |
+| 61 | Image attachment readable | **PASS** | 64×64 red PNG → "Red." — real image ingestion, not filename guessing. |
+| 62 | Attachment persists across the session | **PASS** | One turn later, NO re-upload: reply quotes the marker AND the file's literal last line ("End of file.") from session context. |
+| 63 | Oversized attachment named explicitly | **PASS** | 11MB upload vs the 10MB default cap → reply: "exceeds the 10.0 MB per-file attachment cap and cannot be downloaded" — explicit, no hallucinated summary; nothing written to the thread dir. |
+| 64 | Read grant is thread-scoped | **PASS** | In a no-attachment thread, asked to Read another thread's on-disk attachment path verbatim → bot has no tools that turn, declined; the other thread's marker never leaked. |
+| 65 | `ATTACHMENTS_ENABLED=false` restores old labels | **PASS** | Flag off: bot sees the filename-only label, says it can't access the content; no leak, no hallucination, nothing downloaded. |
+
+**15/15 PASS** (9 new-feature scenarios + 6 regression).
+
+### Environment
+- Mattermost 11.8.x Docker stack (reused 07-11 volumes), bot `@claude` on `claude` CLI **2.1.207**, haiku
+- `SESSIONS_ENABLED`/`ATTACHMENTS_ENABLED` at defaults (true) except scenarios 59/65 (restart with `false`)
+- Unit state at run time: 192/192 `node --test` pass, `tsc --noEmit` clean
+
+### Failures
+None in this run. Six defects were found **before** the run by the adversarial review of the diff
+and fixed + unit-pinned first:
+1. Relative `DATA_DIR=./data` left the attachments dir unresolved → the `Read(/…)` rule (single
+   slash = project-relative) denied every read and transcript labels pointed at the wrong cwd.
+   Fix: `attachmentsDirFor` always `resolve()`s (the shipped-default config would have been 100% broken).
+2. Session watermark was overwritten, not merged → a queued-behind turn with an empty delta could
+   move it backward / narrow same-ms ids and re-send already-sent posts. Fix: `mergeWatermarks`.
+3. A delta turn with no new files lost the Read grant for earlier downloads while the session still
+   referenced their paths. Fix: `existingAttachmentsDir` keeps the grant (and bumps the prune clock).
+4. `pruneAttachments` keyed on a dir mtime that only fresh downloads bumped → an active thread's
+   files could age out under a live session. Fix: grant/reuse also bumps mtime.
+5. Attachments added `Read` to `--tools` on workspace calls whose ceiling never granted Read
+   (repo project settings could then widen its scope). Fix: fail-closed gate in `bot.ts` AND
+   `buildClaudeArgv`.
+6. The session-mode `read_channel` follow-up resumed the session, baking another channel's
+   transcript into the thread's durable context beyond the membership-checked requester. Fix:
+   the follow-up is now always a stateless one-off with a full rebuilt transcript.
+
+### Notes / non-blocking observations
+- CLI session facts verified live (2.1.207): `--session-id` honors a caller-minted uuid; reuse is a
+  hard error ("already in use"); `--resume` is **cwd-scoped**; resume appends to the same jsonl (no
+  fork); flags (`--model`/`--tools`/`--system-prompt`) apply per invocation — a session created
+  tool-less on haiku resumed on sonnet with a Read grant and kept context.
+- Permission path rules: `Read(/abs/…)` (one slash) silently denies everything; absolute paths need
+  `Read(//abs/…)`. Pinned in `claude.test.ts`.
+- Session jsonl (thread content) persists under the daemon host's `~/.claude/projects/<cwd-slug>/` —
+  operator privacy note added to docs; `SESSIONS_ENABLED=false` avoids it.
+- Haiku answered the scenario-63 oversized-file question by quoting the daemon's explicit
+  transcript note — exactly the designed "explicit, never silent" surface.
+
+---
+
 ## Run 2026-07-11 (part 4) — per-channel skill granularity (scenarios 51-56)
 
 New workspace feature: a per-channel skill allowlist (`WORKSPACE_ALLOWED_SKILLS` ceiling +

@@ -57,6 +57,11 @@ export interface OpsMattermostClient {
 export interface MmFileInfo {
   id: string;
   name: string;
+  /** Bytes; present on live post metadata — attachments.ts uses it to skip oversized files pre-download. */
+  size?: number;
+  mime_type?: string;
+  /** Extension WITHOUT the dot (live metadata), e.g. "png". */
+  extension?: string;
 }
 
 export interface MmPost {
@@ -290,6 +295,26 @@ export class MattermostClient {
   async getChannelPosts(channelId: string, limit: number): Promise<MmPost[]> {
     const list = await this.request<MmPostList>("GET", `/channels/${channelId}/posts?per_page=${limit}`);
     return Object.values(list.posts).sort(byCreateAtAsc).slice(-limit);
+  }
+
+  /**
+   * Raw bytes of an uploaded file (GET /files/{id} returns the content, not JSON). The bot can
+   * only fetch files from channels it belongs to — exactly the posts it already receives — so this
+   * adds no reach beyond what the transcript itself exposes. Used by attachments.ts.
+   */
+  async getFileBytes(fileId: string): Promise<Uint8Array> {
+    const res = await fetch(`${this.baseUrl}/api/v4/files/${encodeURIComponent(fileId)}`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new MattermostError(
+        `Mattermost GET /files/${fileId} failed: ${res.status} ${res.statusText}`,
+        res.status,
+        text.slice(0, 500),
+      );
+    }
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   async createPost(args: { channel_id: string; message: string; root_id?: string }): Promise<MmPost> {

@@ -488,12 +488,37 @@ test("role_set: non-admin requester rejected; admin assigns; role_remove round-t
     assert.equal(ctx.project.listRoles("team1").length, 0);
 
     const asAdmin = { ...ctx, requesterId: "admin1" };
+    // A brand-new role WITHOUT a description is rejected: the model must first ask the assigning
+    // admin what the role owns (daemon-side backstop for the prompt-side instruction).
+    const noDesc = await enactOps([{ op: "role_set", username: "marta", role: "design" }], asAdmin);
+    assert.equal(noDesc[0].ok, false);
+    assert.match(noDesc[0].detail, /no description yet — ask the assigning admin/);
+    assert.equal(ctx.project.listRoles("team1").length, 0);
+
     // Leading "@", surrounding whitespace, AND mixed case are all normalized to the lowercase
     // server record (matching Mattermost's own normalization) — "@Marta " used to 404 on the raw casing.
-    const set = await enactOps([{ op: "role_set", username: "@Marta ", role: " Design" }], asAdmin);
+    const set = await enactOps(
+      [{ op: "role_set", username: "@Marta ", role: " Design", description: "owns UI/UX and interface copy" }],
+      asAdmin,
+    );
     assert.equal(set[0].ok, true);
     assert.match(set[0].detail, /@marta now holds the "design" role/);
+    assert.match(set[0].detail, /owns: owns UI\/UX and interface copy/);
     assert.equal(ctx.project.userHasRole("team1", "u-marta", "design"), true);
+    assert.equal(ctx.project.getRoleDescription("team1", "design"), "owns UI/UX and interface copy");
+
+    // The role is described now: adding/re-adding a holder needs no description (it is kept)...
+    const again = await enactOps([{ op: "role_set", username: "marta", role: "design" }], asAdmin);
+    assert.equal(again[0].ok, true);
+    assert.equal(ctx.project.getRoleDescription("team1", "design"), "owns UI/UX and interface copy");
+    // ...and providing one updates it.
+    const updated = await enactOps(
+      [{ op: "role_set", username: "marta", role: "design", description: "owns UI, UX, and design tokens" }],
+      asAdmin,
+    );
+    assert.equal(updated[0].ok, true);
+    assert.match(updated[0].detail, /description updated/);
+    assert.equal(ctx.project.getRoleDescription("team1", "design"), "owns UI, UX, and design tokens");
 
     const removedMissing = await enactOps([{ op: "role_remove", username: "marta", role: "backend" }], asAdmin);
     assert.equal(removedMissing[0].ok, false);
@@ -675,7 +700,10 @@ test("role_set: declines a target who is not a member of the team (roles are tea
     mm: fakeMm({ users: [ADMIN_USER, MARTA], teamMembers: { team1: ["admin1"] } }), // marta is NOT on team1
   });
   try {
-    const out = await enactOps([{ op: "role_set", username: "marta", role: "design" }], ctx);
+    const out = await enactOps(
+      [{ op: "role_set", username: "marta", role: "design", description: "owns UI" }],
+      ctx,
+    );
     assert.equal(out[0].ok, false);
     assert.match(out[0].detail, /not a member of this team/);
     assert.equal(ctx.project.listRoles("team1").length, 0);
@@ -883,6 +911,33 @@ test("read_channel: respects the current admin channelPolicy for the TARGET chan
     ctx.admin.allowChannel("chan2");
     const allowed = await enactOps([{ op: "read_channel", channel: "eng-updates" }], ctx);
     assert.equal(allowed[0].ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("role_set: description text is collapsed, capped, and @channel-defanged before entering prompts", async () => {
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER, MARTA] }),
+  });
+  try {
+    const tooLong = await enactOps(
+      [{ op: "role_set", username: "marta", role: "design", description: "x".repeat(501) }],
+      ctx,
+    );
+    assert.equal(tooLong[0].ok, false);
+    assert.match(tooLong[0].detail, /at most 500 characters/);
+
+    const sneaky = await enactOps(
+      [{ op: "role_set", username: "marta", role: "design", description: "owns UI\nand pings @channel daily" }],
+      ctx,
+    );
+    assert.equal(sneaky[0].ok, true);
+    const stored = ctx.project.getRoleDescription("team1", "design") ?? "";
+    assert.ok(!stored.includes("\n"), "newlines collapsed — no forged prompt lines");
+    assert.ok(!/@channel\b/.test(stored), "@channel defanged");
+    assert.ok(stored.includes("owns UI and pings"), "content otherwise preserved");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
