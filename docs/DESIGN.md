@@ -404,7 +404,12 @@ CLI's own `cleanupPeriodDays` GC also ages it out).
   every future delta — so the model could never learn its answer was lost ("as I said above…"
   about a reply nobody saw). deliver() therefore DELETES the record in its catch; the next turn
   rebuilds the full context from the thread, which honestly lacks the reply. One rule covers every
-  "session says answered, channel says nothing" case.
+  IN-PROCESS failure of this shape. Residual, accepted gap: an uncatchable daemon death
+  (SIGKILL/OOM/power loss) inside the persist→sink window skips the catch, so the surviving
+  record resumes a session holding an assistant turn nobody received — bounded to that one crash
+  turn, and symmetric for a crash between a read_channel sink and its replay mark (the delivered
+  answer is then never replayed; the replay write itself is best-effort by design, since after a
+  successful delivery a bookkeeping failure must not re-declare the turn failed).
 - The `read_channel` one-hop follow-up is deliberately a **stateless one-off call, never a resume**:
   resuming would bake the fetched channel's transcript into this thread's durable session context,
   where later turns could surface it to participants who were never membership-checked against

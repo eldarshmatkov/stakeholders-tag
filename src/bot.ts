@@ -28,7 +28,7 @@ import {
 } from "./prompt.ts";
 import { enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
-import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
+import type { WorkspaceStore, WorkspaceCeiling, WorkspaceConfig } from "./workspace.ts";
 import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
 import type { ProjectStore, Question } from "./project.ts";
 import type { SessionRecord, SessionStore, SessionWatermark } from "./sessions.ts";
@@ -81,6 +81,19 @@ export interface BotDeps {
 /** How build() should shape the user prompt: the full transcript (new/rebuilt session or
  * stateless), or only the posts past the session watermark (resumed session). */
 type BuildMode = "full" | "delta";
+
+/**
+ * ONE consistent view of the channel's workspace for a whole turn: deliver() resolves it once and
+ * hands it to the backend call AND every context build, so the system prompt's workspace section,
+ * the attachment transcript labels, and the argv can never disagree mid-turn (a concurrent
+ * workspace_set/clear — another thread's op or an admin CLI write — races the awaited I/O inside
+ * build; re-resolving from disk there splits the view).
+ */
+interface WorkspaceSnapshot {
+  ceiling: WorkspaceCeiling;
+  stored?: WorkspaceConfig;
+  resolved?: WorkspaceInvocation;
+}
 
 /** What build() hands deliver(): the prompts plus the session/attachment side-channels. */
 interface BuiltContext {
@@ -245,8 +258,13 @@ export class Bot {
     return ceilingFromConfig(this.cfg);
   }
 
-  /** System-prompt context describing what's available/currently bound (see prompt.ts's Workspace section). */
-  private workspacePromptContext(channelId: string): {
+  /**
+   * System-prompt context describing what's available/currently bound (see prompt.ts's Workspace
+   * section). Built from deliver()'s ONE per-turn WorkspaceSnapshot — never a fresh store read:
+   * the argv is built from the same snapshot, and re-resolving here let a concurrent
+   * workspace_set/clear make the prompt advertise tools the argv didn't carry (or vice versa).
+   */
+  private workspacePromptContext(snapshot: WorkspaceSnapshot): {
     workspaceRootNames: string[];
     workspaceAllowedTools: string[];
     workspaceMcpNames: string[];
@@ -254,9 +272,7 @@ export class Bot {
     currentWorkspace?: { rootName: string; tools: string[]; mcpServers: string[] };
     workspaceSkills?: string[];
   } {
-    const ceiling = this.ceiling();
-    const stored = this.workspace.get(channelId);
-    const resolved = resolveWorkspace(stored, ceiling);
+    const { ceiling, stored, resolved } = snapshot;
     // Skills actually usable in this channel this turn: the root's catalog, narrowed to the grant's
     // allowlist when one is set (this is exactly what the backend enforces via skillOverrides).
     let workspaceSkills: string[] | undefined;
@@ -490,22 +506,28 @@ export class Bot {
     /** Opt into per-thread CLI session resume (respond() only; intros/routines stay stateless). */
     useSession?: boolean;
     /**
-     * `workspace` is deliver()'s OWN resolved snapshot, handed down so the build and the backend
-     * call can never disagree: re-resolving inside build() (which runs during awaited I/O) let a
-     * concurrent workspace_set/clear make the transcript promise readable attachments while the
-     * argv dropped the Read grant (found by the adversarial review).
+     * `workspace` is deliver()'s OWN per-turn snapshot (ceiling + stored + resolved), handed down
+     * so the build and the backend call can never disagree: re-resolving inside build() (which
+     * runs during awaited I/O) let a concurrent workspace_set/clear make the transcript promise
+     * readable attachments while the argv dropped the Read grant — and the system prompt's
+     * workspace section advertise a grant the argv didn't carry (found by the adversarial review).
      */
-    build: (mode: BuildMode, since?: SessionRecord, workspace?: WorkspaceInvocation) => Promise<BuiltContext>;
+    build: (mode: BuildMode, since: SessionRecord | undefined, workspace: WorkspaceSnapshot) => Promise<BuiltContext>;
     sink: (message: string) => Promise<unknown>;
   }): Promise<boolean> {
     // True once this turn's backend call succeeded with a session attached — the CLI has recorded
     // an assistant turn. Hoisted out of the try so the catch can see it (delivery-failure rule).
     let sessionAdvancedThisTurn = false;
     try {
-      // Resolved+ceiling-revalidated fresh every call (like admin.get()) — if the operator
+      // Resolved+ceiling-revalidated fresh every TURN (like admin.get()) — if the operator
       // shrank the ceiling since this channel was configured, it silently falls back to the safe
-      // tool-less path rather than erroring (same posture as isChannelAllowed/runRoutine).
-      const resolvedWorkspace: WorkspaceInvocation | undefined = resolveWorkspace(this.workspace.get(args.channelId), this.ceiling());
+      // tool-less path rather than erroring (same posture as isChannelAllowed/runRoutine). One
+      // snapshot per turn: prompt, transcript labels, and argv all derive from it (see
+      // WorkspaceSnapshot).
+      const ceiling = this.ceiling();
+      const storedWorkspace = this.workspace.get(args.channelId);
+      const resolvedWorkspace: WorkspaceInvocation | undefined = resolveWorkspace(storedWorkspace, ceiling);
+      const workspaceSnapshot: WorkspaceSnapshot = { ceiling, stored: storedWorkspace, resolved: resolvedWorkspace };
       const timeoutSec = resolvedWorkspace !== undefined ? this.cfg.workspaceTimeoutSec : this.cfg.botTimeoutSec;
 
       // Sessions are cwd-scoped (verified live) — the effective cwd is part of the record's
@@ -524,7 +546,7 @@ export class Bot {
         record = undefined;
       }
 
-      let built = await args.build(record !== undefined ? "delta" : "full", record, resolvedWorkspace);
+      let built = await args.build(record !== undefined ? "delta" : "full", record, workspaceSnapshot);
       let session: SessionSpec | undefined = sessionsOn
         ? record !== undefined
           ? { resumeId: record.sessionId }
@@ -547,7 +569,7 @@ export class Bot {
         if (!sessionsOn || !(err instanceof SessionResumeError)) throw err;
         this.log.warn(`thread ${args.rootId}: session call failed (${errMessage(err)}); rebuilding full context in a fresh session`);
         this.sessions.delete(args.rootId);
-        built = await args.build("full", undefined, resolvedWorkspace);
+        built = await args.build("full", undefined, workspaceSnapshot);
         session = { createId: newSessionId() };
         result = await callBackend();
       }
@@ -606,7 +628,7 @@ export class Bot {
         // checked against that channel (only the original requester was — see ops.ts's
         // read_channel authorization). Since a session turn's prompt was only a delta, rebuild
         // the full transcript so the standalone follow-up has complete context.
-        const followUpBase = session !== undefined ? await args.build("full", undefined, resolvedWorkspace) : built;
+        const followUpBase = session !== undefined ? await args.build("full", undefined, workspaceSnapshot) : built;
         const followUpPrompt = appendExternalChannelContext(
           followUpBase.prompt,
           target.channelName,
@@ -644,10 +666,19 @@ export class Bot {
       // force-inclusion in the next delta (SessionRecord.pendingReplay) so the session catches up
       // with what the thread actually saw. Privacy holds: this replays only the bot's own public
       // reply, already visible in the thread — never the fetched channel's transcript.
+      //
+      // Best-effort by design: the reply IS delivered at this point, so a failed bookkeeping
+      // write (ENOSPC on sessions.json) must never fall through to the catch — that would
+      // re-patch the delivered answer with ❌ and invalidate a session over a turn that
+      // succeeded. Worst case without the mark is the documented one-thread staleness seam.
       if (sessionsOn && finalResult !== result) {
         const deliveredId = (delivered as { id?: unknown } | null | undefined)?.id;
         if (typeof deliveredId === "string" && deliveredId !== "") {
-          this.sessions.markReplay(args.rootId, [deliveredId]);
+          try {
+            this.sessions.markReplay(args.rootId, [deliveredId]);
+          } catch (err) {
+            this.log.warn(`thread ${args.rootId}: failed to queue read_channel replay — the session will lag the thread`, err);
+          }
         }
       }
       return true;
@@ -658,7 +689,9 @@ export class Bot {
       // it (op enactment, follow-up, or the sink failed) — and the daemon's ❌ post below is
       // bot-authored, so no future delta would ever tell the model its answer was lost. Drop the
       // record: the next turn rebuilds the full context from the thread, which honestly lacks the
-      // reply. One rule covers every "session says answered, channel says nothing" case.
+      // reply. One rule covers every IN-PROCESS failure of this shape; an uncatchable death
+      // (SIGKILL/OOM/power) in the persist→sink window is the documented residual gap — see
+      // DESIGN.md's session-model section.
       if (sessionAdvancedThisTurn) {
         this.log.warn(`thread ${args.rootId}: reply undelivered after the session advanced — invalidating the session`);
         this.sessions.delete(args.rootId);
@@ -745,13 +778,13 @@ export class Bot {
         const users = await this.usernameMap(windowed);
         // Attachments on the prompt-visible posts land in this thread's directory; the backend
         // gets a Read grant scoped to exactly that dir (claude only — see fetchTurnAttachments).
-        const attachments = await this.fetchTurnAttachments(workspace, rootId, windowed, attachmentBudget);
+        const attachments = await this.fetchTurnAttachments(workspace.resolved, rootId, windowed, attachmentBudget);
         const hasAttachments = attachments?.anyReadable === true;
         // A delta turn whose new posts carry no files must still keep the grant when EARLIER
         // turns downloaded files — the session transcript references those paths, and a
         // "what's on page 3?" follow-up needs to re-Read them.
         let attachmentsDir = hasAttachments ? attachments?.dir : undefined;
-        if (attachmentsDir === undefined && useDelta && this.attachmentsAllowed(workspace)) {
+        if (attachmentsDir === undefined && useDelta && this.attachmentsAllowed(workspace.resolved)) {
           attachmentsDir = existingAttachmentsDir(this.cfg.dataDir, rootId);
         }
         const transcript = formatTranscript(windowed, users, me.id, attachments?.notes);
@@ -776,7 +809,7 @@ export class Bot {
           modelAliases: this.cfg.modelAliases,
           globalInstructions: admin.globalInstructions,
           channelInstructions: admin.channelInstructions[channel.id],
-          ...this.workspacePromptContext(channel.id),
+          ...this.workspacePromptContext(workspace),
           ...this.projectPromptContext(channel.team_id, rootId),
         });
         const prompt = useDelta
@@ -871,7 +904,7 @@ export class Bot {
           model,
           errorLead: "I couldn't put together an intro",
           sink: (message) => this.mm.createPost({ channel_id: channelId, message }),
-          build: async () => {
+          build: async (_mode, _since, workspace) => {
             const recent = await this.mm
               .getChannelPosts(channelId, this.cfg.channelHistoryLimit)
               .catch(() => [] as MmPost[]);
@@ -888,7 +921,7 @@ export class Bot {
               modelAliases: this.cfg.modelAliases,
               globalInstructions: admin.globalInstructions,
               channelInstructions: admin.channelInstructions[channelId],
-              ...this.workspacePromptContext(channelId),
+              ...this.workspacePromptContext(workspace),
               ...this.projectPromptContext(channel.team_id, ""),
             });
             const prompt =
@@ -939,7 +972,7 @@ export class Bot {
         prefix: `⏰ **${routine.name}**\n\n`,
         errorLead: `Routine "${routine.name}" failed`,
         sink: (message) => this.mm.createPost({ channel_id: routine.channelId, message }),
-        build: async () => {
+        build: async (_mode, _since, workspace) => {
           const system = buildSystemPrompt({
             botUsername: me.username,
             channelName: channel.type === "D" ? null : channel.name,
@@ -949,7 +982,7 @@ export class Bot {
             modelAliases: this.cfg.modelAliases,
             globalInstructions: admin.globalInstructions,
             channelInstructions: admin.channelInstructions[routine.channelId],
-            ...this.workspacePromptContext(routine.channelId),
+            ...this.workspacePromptContext(workspace),
             ...this.projectPromptContext(channel.team_id, ""),
           });
           const prompt =

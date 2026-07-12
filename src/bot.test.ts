@@ -1153,6 +1153,46 @@ test("sessions: a read_channel turn's REAL answer is replayed into the next delt
   }
 });
 
+test("sessions: a failed replay bookkeeping write never re-declares a DELIVERED turn as failed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "O", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    await bot.init();
+
+    // The reply is already patched into the thread when markReplay runs — an fs failure there
+    // (ENOSPC on sessions.json) must degrade to the documented staleness seam, NOT fall into the
+    // catch, which would overwrite the delivered answer with ❌ and invalidate a healthy session.
+    sessions.markReplay = () => {
+      throw new Error("ENOSPC: no space left on device");
+    };
+    let call = 0;
+    backend.complete = async (args) => {
+      call++;
+      backend.calls++;
+      backend.allArgs.push(args);
+      backend.lastArgs = args;
+      if (call === 1) {
+        return { reply: "checking", ops: [{ op: "read_channel", channel: "eng-updates" }], modelUsed: "claude-haiku-4-5-20251001" };
+      }
+      return { reply: "the real answer", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude check the other channel" }),
+    );
+
+    const finalMessage = mm.posts.at(-1)?.message ?? "";
+    assert.match(finalMessage, /the real answer/, "the delivered answer must survive");
+    assert.ok(!finalMessage.includes("❌"), "a bookkeeping failure after delivery must never surface as a failed turn");
+    assert.ok(sessions.get("root1") !== undefined, "the session record survives — the turn succeeded");
+    assert.equal(sessions.get("root1")?.pendingReplay, undefined, "replay simply lost (documented staleness seam)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("sessions: a force-included older trigger is re-sorted into chronological order, never presented as the latest message", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
   try {
@@ -1278,6 +1318,10 @@ test("attachments: a concurrent workspace change mid-build cannot desync the tra
     assert.equal(backend.lastArgs?.attachmentsDir, undefined);
     assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: notes\.txt\]/, "filename-only label matches the missing grant");
     assert.equal(existsSync(join(dir, "attachments")), false, "nothing downloaded under the no-Read snapshot");
+    // The SYSTEM prompt's workspace section must also come from the snapshot: the argv runs with
+    // the snapshotted grant this turn, so the prompt must keep advertising it — not tell the
+    // model "no workspace" while Bash is live in the repo cwd.
+    assert.match(backend.lastArgs?.system ?? "", /bound to root "app-a"/, "prompt workspace section derives from the snapshot, not a live re-read");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
