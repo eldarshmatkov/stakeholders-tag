@@ -16,7 +16,13 @@ import { MemoryStore } from "./memory.ts";
 import { RoutineStore } from "./routines.ts";
 import { WorkspaceStore, ceilingFromConfig, validateWorkspaceRequest } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
-import { ProjectStore, normalizeRole, MAX_ROLE_DESCRIPTION_CHARS } from "./project.ts";
+import {
+  ProjectStore,
+  normalizeRole,
+  collapseStakeholderText,
+  defangGroupMentions,
+  MAX_ROLE_DESCRIPTION_CHARS,
+} from "./project.ts";
 import { errMessage } from "./log.ts";
 
 const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: npm run admin -- <command> [args])
@@ -450,13 +456,18 @@ async function main(): Promise<void> {
       if (command === "set-role") {
         if (user.is_bot === true) fail("bots cannot hold stakeholder roles");
         // Everything after <role> is the description (so it needs no shell quoting to span words).
-        const description = args.slice(3).join(" ").replace(/\s+/g, " ").trim();
-        if (description.length > MAX_ROLE_DESCRIPTION_CHARS) {
+        // Same neutralization as the chat role_set path (ops.ts): collapse whitespace, cap the
+        // length on the pre-defang form, then defang @channel/@all/@here — the description renders
+        // into every team prompt and can be echoed back by the model into a trusted bot post.
+        const collapsedDesc = collapseStakeholderText(args.slice(3).join(" "));
+        if (collapsedDesc.length > MAX_ROLE_DESCRIPTION_CHARS) {
           fail(`role description must be at most ${MAX_ROLE_DESCRIPTION_CHARS} characters`);
         }
+        const description = defangGroupMentions(collapsedDesc);
+        const existingDescription = project.getRoleDescription(team.id, role);
         // Same rule the chat role_set enforces: a role nobody has described yet must come with its
         // zone of responsibility — it renders into every team prompt and routes ask_stakeholders.
-        if (project.getRoleDescription(team.id, role) === undefined && description === "") {
+        if (existingDescription === undefined && description === "") {
           fail(
             `the "${role}" role has no description yet — describe its zone of responsibility:\n` +
               `  npm run admin -- set-role ${teamRef} ${username} "${role}" <what decisions this role owns>`,
@@ -467,10 +478,21 @@ async function main(): Promise<void> {
         // remove-role stays unguarded so a stale grant from someone who left can be cleaned up.
         const onTeam = await mm.isTeamMember(team.id, user.id).catch(() => false);
         if (!onTeam) fail(`@${user.username} is not a member of team "${team.display_name}" — stakeholder roles are team-scoped`);
+        // Say what actually happened (created vs already-held, description set vs updated) — an
+        // unquoted multi-word role silently splits into role + description, and this echo is how
+        // the operator notices "release" was created instead of "release manager" being updated.
+        const alreadyHeld = project.userHasRole(team.id, user.id, role);
         project.assignRole(team.id, user.id, user.username, role);
         if (description !== "") project.setRoleDescription(team.id, role, description);
-        const descNote = description !== "" ? ` — owns: ${description}` : "";
-        console.log(`@${user.username} now holds the "${role}" role on team "${team.display_name}"${descNote}`);
+        const holdNote = alreadyHeld ? "already held" : "now holds";
+        const newRoleNote = existingDescription === undefined ? " (NEW role)" : "";
+        const descNote =
+          description !== ""
+            ? existingDescription !== undefined
+              ? ` — description updated: ${description}`
+              : ` — owns: ${description}`
+            : "";
+        console.log(`@${user.username} ${holdNote} the "${role}" role${newRoleNote} on team "${team.display_name}"${descNote}`);
       } else {
         if (!project.removeRole(team.id, user.id, role)) {
           fail(`@${user.username} does not hold the "${role}" role on team "${team.display_name}"`);
@@ -490,9 +512,11 @@ async function main(): Promise<void> {
         return;
       }
       // Descriptions may be model-relayed text (chat role_set) — sanitize before the TTY, like tasks.
+      // hasOwn: role names are semi-trusted keys; a role named "constructor" must resolve to its
+      // OWN row or nothing, never to something inherited from Object.prototype.
       const descriptions = project.listRoleDescriptions(team.id);
       for (const r of roles) {
-        const desc = descriptions[r.role];
+        const desc = Object.hasOwn(descriptions, r.role) ? descriptions[r.role] : undefined;
         const note = desc !== undefined && desc !== "" ? ` — owns: ${sanitizeForTerminal(desc)}` : " — (no description)";
         console.log(`  ${r.role}: @${r.username} (${r.userId})${note}`);
       }

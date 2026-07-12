@@ -157,6 +157,13 @@ export function buildMcpConfigJson(selected: string[], catalog: McpCatalog): str
   return JSON.stringify({ mcpServers });
 }
 
+/** The bare built-in tool name of a possibly-scoped grant entry: "Bash(git *)" -> "Bash". The one
+ * scoped-pattern stripper, shared with buildClaudeArgv's `--tools` handling (a scoped pattern in
+ * `--tools` HANGS the CLI — see backend/claude.ts). */
+export function bareToolName(tool: string): string {
+  return tool.includes("(") ? tool.slice(0, tool.indexOf("(")).trim() : tool;
+}
+
 /**
  * True when a grant includes the bare built-in `tool` (a scoped variant like "Bash(git *)" counts
  * as granting bare "Bash"). Used by the attachments feature: a workspace-bound channel only gets
@@ -166,7 +173,7 @@ export function buildMcpConfigJson(selected: string[], catalog: McpCatalog): str
  * scope beyond the attachments dir). Fail closed instead.
  */
 export function workspaceGrantsTool(workspace: Pick<WorkspaceInvocation, "tools">, tool: string): boolean {
-  return workspace.tools.some((t) => (t.includes("(") ? t.slice(0, t.indexOf("(")).trim() : t) === tool);
+  return workspace.tools.some((t) => bareToolName(t) === tool);
 }
 
 /**

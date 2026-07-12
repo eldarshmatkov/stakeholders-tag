@@ -280,18 +280,30 @@ Attachments are the one deliberate, narrow relaxation of "the LLM gets no tools"
 prompt-visible post carries files, the **daemon** (never the model) downloads them via
 `GET /files/{id}` — reachable only for channels the bot already belongs to, i.e. exactly the posts
 it already reads — into `DATA_DIR/attachments/<threadKey>/`, and the claude backend adds
-`--tools Read --allowedTools "Read(//<that dir>/**)" --permission-mode dontAsk` so the model can
-open **only that thread's files** (text, images, PDFs — image reading verified live). Everything
-else stays denied; a turn without attachments keeps the byte-identical tool-less argv. On-disk
+`--tools Read --allowedTools "Read(//<that dir>/**)" --permission-mode dontAsk
+--setting-sources project` so the model can open **only that thread's files** (text, images,
+PDFs — image reading verified live). `--setting-sources project` is on EVERY tool-granting call,
+not only workspace ones: without it the daemon host's personal `~/.claude/settings.json` applies,
+and a host-level `permissions.allow: ["Read"]` would pre-approve every path under dontAsk (allow
+rules union — the scoped rule only adds, never restricts); the attachment-only cwd is the empty
+`DATA_DIR/claude-cwd`, so "project" resolves to no settings at all. Everything else stays denied;
+a turn without attachments keeps the byte-identical tool-less argv. On-disk
 names are daemon-derived (`<fileId><sanitized ext>`) so a hostile filename (`../../x`) can never
 influence the path; the original name appears only as a transcript label
-(`[attachment: name → /path]`). Per-file size (`ATTACHMENT_MAX_MB`, default 10) and per-turn fresh-
-download count (`ATTACHMENT_MAX_FILES`, default 8, newest posts first) caps bound cost, and every
-capped/failed file gets an explicit transcript note naming the reason — never a silent drop. File
+(`[attachment: name → /path]`). Per-file size (`ATTACHMENT_MAX_MB`, default 10; checked against
+metadata pre-download, against Content-Length before buffering, and against actual bytes after)
+and per-turn fresh-download count (`ATTACHMENT_MAX_FILES`, default 8, newest posts first) caps
+bound cost — the count budget is shared across every context build of the SAME turn (a turn can
+build up to three times: initial, resume-error rebuild, read_channel follow-up), so an in-turn
+rebuild can never multiply the cap — and every capped/failed file gets an explicit transcript
+note naming the reason, never a silent drop. Downloads are tmp+rename; a failed write removes its
+own tmp, and `.tmp` leftovers from a crash are ignored when deciding whether a thread dir still
+"has attachments". File
 content is semi-trusted user data exactly like message text (the prompt says so); prompt injection
 via a file lands in the same bounded op-validation ceiling as any channel message. Thread dirs age
-out on the same 30-day idle TTL as sessions/thread state (each turn that grants the dir bumps its
-mtime, so an active thread's files never age out from under its session). The opencode backend has
+out on the same 30-day idle TTL as sessions/thread state (each turn that touches the dir bumps its
+mtime up front — before the awaited downloads — so the daily prune can never race a live fetch on
+a long-idle thread). The opencode backend has
 no attachment support: labels stay filename-only there (the pre-feature behavior), and the model
 says so if asked.
 
@@ -301,11 +313,18 @@ only when `Read` is already inside the channel's operator-granted tool set: addi
 own project settings (loaded via `--setting-sources project`) could then widen Read's scope beyond
 the attachments dir. In a Read-less workspace channel attachments simply keep filename-only labels
 (`bot.ts`'s `attachmentsAllowed`; `buildClaudeArgv` enforces the same rule as defense-in-depth).
+The check runs against the SAME resolved-workspace snapshot the backend call uses (deliver() takes
+one snapshot and hands it into the context build) — re-resolving from disk mid-turn raced
+concurrent `workspace_set`/`workspace_clear` writes, letting the transcript promise readable files
+while the argv dropped the grant.
 
 **Verified-live permission-rule landmine**: in `--allowedTools` path rules, `Read(/abs/path/**)`
 with a SINGLE leading slash is treated as *project-relative* and silently matches nothing (every
 read denied); an absolute filesystem path needs the `//` prefix — `Read(//abs/path/**)`. Pinned by
-a unit test on `buildClaudeArgv`.
+a unit test on `buildClaudeArgv`. Related: the scoped rule is comma-joined into one
+`--allowedTools` value and paren-delimited, so a DATA_DIR path containing `,`/`(`/`)` would
+silently split into deny-everything garbage — `buildClaudeArgv` throws an explicit error for such
+paths instead.
 
 ### Backends
 
@@ -355,12 +374,22 @@ CLI's own `cleanupPeriodDays` GC also ages it out).
 - **Later turns**: `--resume <uuid>` + only the posts past the stored watermark (`create_at`
   high-water mark + the post ids tied at that exact ms, so a same-millisecond post is neither
   dropped nor duplicated). The bot's own posts are excluded from deltas — its replies are already
-  the session's assistant turns. The system prompt is re-sent fresh every call (memory/instructions
-  may have changed; flags are per-invocation on resume — verified live, including a model switch
-  mid-session and granting Read on a session created tool-less).
+  the session's assistant turns — with ONE exception: post ids queued in the record's
+  `pendingReplay` (see the read_channel bullet below) are force-included once. After all
+  force-inclusions (the trigger post, replays) the delta is re-sorted chronologically — a
+  queued-behind turn's trigger can be OLDER than other delta posts, and appending it unsorted
+  presented it as the latest message. The system prompt is re-sent fresh every call
+  (memory/instructions may have changed; flags are per-invocation on resume — verified live,
+  including a model switch mid-session and granting Read on a session created tool-less).
+- **Edited/deleted posts stay stale in the session — deliberately.** The reference semantics are
+  Claude Tag's own: *"edits never change what Claude already saw"*. Session mode is the CANON for
+  this behavior; the stateless mode's full re-read happening to pick up edits was the deviation,
+  not the norm. Real edit detection (tracking `edit_at`, re-including edited posts, signaling
+  deletions) would be a parity-breaking feature, not a fix, and is deliberately out of scope.
 - **The thread stays the source of truth.** Any session-shaped failure — the CLI GC'd the jsonl,
   `DATA_DIR` moved, an id collision ("No conversation found with session ID …" / "Session ID …
-  is already in use", both exit-1 stderr, classified as `SessionResumeError`) — triggers exactly
+  is already in use", classified as `SessionResumeError` whether they arrive as exit-1 stderr OR
+  as an `is_error` JSON envelope on exit 0) — triggers exactly
   ONE rebuild: full transcript into a fresh uuid, same turn, invisible to the user. Losing session
   state costs one rebuild, never a failed turn and never lost thread data.
 - **Sessions are cwd-scoped** (verified live: `--resume` only finds sessions created under the
@@ -368,22 +397,36 @@ CLI's own `cleanupPeriodDays` GC also ages it out).
   root for a workspace-bound channel) and a cwd change — e.g. a workspace rebind — invalidates the
   record up front rather than wasting a doomed spawn.
 - The watermark is persisted immediately after the backend call succeeds (before op enactment and
-  the placeholder patch), because at that point the delta already lives inside the session file —
-  a later same-turn failure must not cause those posts to be re-sent next turn.
+  the placeholder patch) — at that point the delta already lives inside the session file. The
+  flip side is the **undelivered-reply invalidation rule**: if anything AFTER that persist fails
+  (op enactment, the read_channel follow-up, the placeholder patch), the session now holds an
+  assistant turn the user never received, and the daemon's ❌ post is bot-authored — excluded from
+  every future delta — so the model could never learn its answer was lost ("as I said above…"
+  about a reply nobody saw). deliver() therefore DELETES the record in its catch; the next turn
+  rebuilds the full context from the thread, which honestly lacks the reply. One rule covers every
+  "session says answered, channel says nothing" case.
 - The `read_channel` one-hop follow-up is deliberately a **stateless one-off call, never a resume**:
   resuming would bake the fetched channel's transcript into this thread's durable session context,
   where later turns could surface it to participants who were never membership-checked against
   that channel (only the original requester is — see the trust-boundary section). Since a session
   turn's prompt was only a delta, the follow-up rebuilds the full transcript for standalone
-  context. Intros and routines have no thread continuity and stay stateless
-  (`--no-session-persistence`), as does everything when `SESSIONS_ENABLED=false` or on the
-  opencode backend — that mode re-reads the full thread every turn, exactly the old behavior.
+  context. The seam this opens — the session's assistant turn is only the pre-fetch "checking…"
+  reply, while the REAL answer was posted by the stateless follow-up — is reconciled by **replay**:
+  after a successful delivery the delivered post's id is stored on the record (`pendingReplay`),
+  and the next delta force-includes that post (the bot's own public reply, labeled "(you)") so the
+  session catches up with what the thread actually saw. Privacy holds: only the bot's delivered
+  reply is replayed, never the fetched channel's transcript. Intros and routines have no thread
+  continuity and stay stateless (`--no-session-persistence`), as does everything when
+  `SESSIONS_ENABLED=false` or on the opencode backend — that mode re-reads the full thread every
+  turn, exactly the old behavior.
 - Delta caveat: a delta fetch is bounded to the newest `THREAD_WINDOW` posts (the server's
   `fromPost` pagination is broken — see "Mattermost specifics"), so if a thread accumulates more
   than that between two bot turns, the overflow never reaches the session. This mirrors the
   full-transcript mode's existing window cap; both are the same documented trade-off.
 - Registry entries idle >30 days are pruned (same TTL as thread state; the CLI's own GC runs on
-  the same default).
+  the same default), and every record is shape-validated at load — a malformed record (older
+  build, partial write) is dropped there, never allowed to throw inside the delta build on every
+  turn where nothing would ever clear it.
 
 Every turn still re-reads the thread from Mattermost and the channel memory — the session is a
 context-continuity and cost optimization, not a second source of truth. Durable state on disk

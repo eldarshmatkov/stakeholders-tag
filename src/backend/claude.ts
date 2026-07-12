@@ -19,7 +19,7 @@ import { RESPONSE_SCHEMA } from "../prompt.ts";
 import { BackendError, SessionResumeError, sanitizeOps } from "./types.ts";
 import type { Backend, BackendReply, BackendResult, SessionSpec, WorkspaceInvocation } from "./types.ts";
 import { runCli } from "./subprocess.ts";
-import { listWorkspaceSkills, computeSkillOverrides, workspaceGrantsTool } from "../workspace.ts";
+import { bareToolName, listWorkspaceSkills, computeSkillOverrides, workspaceGrantsTool } from "../workspace.ts";
 import type { Logger } from "../log.ts";
 
 /** Extract {reply, ops} from the claude CLI JSON envelope (tolerates both shapes). */
@@ -111,7 +111,7 @@ export function buildClaudeArgv(args: {
   // (that's --allowedTools's job) — verified live: passing a scoped pattern to --tools hangs
   // the CLI indefinitely instead of erroring. Strip any "(...)" suffix and dedupe before --tools;
   // --allowedTools gets the full, unmodified (possibly scoped) strings.
-  const bareTools = [...new Set(tools.map((t) => (t.includes("(") ? t.slice(0, t.indexOf("(")).trim() : t)))];
+  const bareTools = [...new Set(tools.map(bareToolName))];
   const allowedTools = workspaceAllowedTools(args.workspace);
   // Defense-in-depth twin of bot.ts's fetchTurnAttachments gate: a workspace call may only carry
   // the attachments Read grant when the operator ceiling already granted Read there — otherwise
@@ -122,6 +122,16 @@ export function buildClaudeArgv(args: {
       ? undefined
       : args.attachmentsDir;
   if (attachmentsDir !== undefined) {
+    // The scoped rule below is comma-joined into ONE --allowedTools value (the verified multi-rule
+    // delimiter) and delimited by parens — a DATA_DIR path containing either would silently split
+    // into garbage rules that deny every read while the transcript promises the files are
+    // readable. Explicit error (repo rule: never silent), aimed at the operator's DATA_DIR choice.
+    if (/[,()]/.test(attachmentsDir)) {
+      throw new BackendError(
+        `attachments directory path contains ',' '(' or ')' which the CLI's --allowedTools syntax cannot express: ` +
+          `${attachmentsDir} — move DATA_DIR to a path without those characters`,
+      );
+    }
     if (!bareTools.includes("Read")) bareTools.push("Read");
     // Permission-rule path patterns treat a SINGLE leading "/" as project-relative; an absolute
     // filesystem path needs the "//" prefix (verified live: with one slash every read is denied).
@@ -153,11 +163,16 @@ export function buildClaudeArgv(args: {
   if (args.workspace?.mcpConfigJson !== undefined) {
     argv.push("--mcp-config", args.workspace.mcpConfigJson);
   }
-  if (args.workspace !== undefined) {
-    // Exclude the bot HOST's own personal ~/.claude/settings.json (hooks, mcpServers, model
-    // defaults) from ever applying to a channel-configured workspace — only the target repo's
-    // own checked-in project config loads.
+  if (args.workspace !== undefined || attachmentsDir !== undefined) {
+    // EVERY tool-granting call excludes the bot HOST's own personal ~/.claude/settings.json
+    // (hooks, permission allow-rules, mcpServers) — only the effective cwd's checked-in project
+    // config loads. For a workspace that's the bound repo; for an attachment-only call the cwd is
+    // the empty DATA_DIR/claude-cwd, i.e. no settings at all. Without this, a host-level
+    // `permissions.allow: ["Read"]` would pre-approve EVERY path under dontAsk on any call that
+    // carries the scoped attachments Read grant (allow rules union — the scoped rule only adds).
     argv.push("--setting-sources", "project");
+  }
+  if (args.workspace !== undefined) {
     // Per-channel skill control (see buildWorkspaceSettingsJson): disables host bundled skills and
     // turns off any project skill outside the grant's allowlist. Two gates stack: the `Skill` tool
     // must be granted to invoke ANY skill (tool ceiling), and skillOverrides restricts WHICH.
@@ -243,7 +258,17 @@ export class ClaudeBackend implements Backend {
       }
       throw err;
     }
-    // The CLI serves exactly the model passed via --model (or errors out).
-    return { ...parseClaudeEnvelope(stdout), modelUsed: args.model };
+    // The CLI serves exactly the model passed via --model (or errors out). The parse is inside
+    // the same classification: a session-shaped failure can also surface as an is_error envelope
+    // on exit 0 (not only as stderr + exit 1), and missing it here would turn a recoverable
+    // lost-session into a hard ❌ decline instead of the one-shot full rebuild.
+    try {
+      return { ...parseClaudeEnvelope(stdout), modelUsed: args.model };
+    } catch (err) {
+      if (err instanceof BackendError && args.session !== undefined && isSessionShapedCliError(err.message)) {
+        throw new SessionResumeError(err.message);
+      }
+      throw err;
+    }
   }
 }

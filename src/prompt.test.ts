@@ -196,6 +196,25 @@ test("buildSystemPrompt: project sections render for team channels and are absen
   assert.ok(routinesIdx < rolesIdx && rolesIdx < workspaceIdx);
 });
 
+test('buildSystemPrompt: a role named "constructor" with no description renders the honest note, never prototype junk (regression)', () => {
+  // normalizeRole accepts "constructor"; on a plain {} the description lookup resolved through
+  // the prototype to Object.prototype.constructor — a FUNCTION — which passed the render guard
+  // and put `function Object() { [native code] }` into every team system prompt.
+  const system = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    project: {
+      stakeholderRoles: [{ teamId: "t1", userId: "u1", username: "marta", role: "constructor", createdAt: 0 }],
+      roleDescriptions: {}, // worst case: a plain object, not the store's null-prototype record
+      tasks: [],
+      pendingQuestions: [],
+      pendingElsewhere: 0,
+      recentDecisions: [],
+    },
+  });
+  assert.match(system, /- constructor: @marta — \(no responsibility description on file/);
+  assert.ok(!system.includes("native code"), "prototype members must never leak into the prompt");
+});
+
 test("buildSystemPrompt: omits admin instructions sections cleanly when unset/empty", () => {
   const system = buildSystemPrompt(BASE_PROMPT_ARGS);
   assert.ok(!system.includes("Organization-wide instructions"));

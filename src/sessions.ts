@@ -14,7 +14,7 @@
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { atomicWriteJson, readJsonOr } from "./state.ts";
+import { atomicWriteJson, readJsonOr, IDLE_TTL_MS } from "./state.ts";
 
 export interface SessionWatermark {
   /** create_at (ms epoch) of the newest post already sent into the session. */
@@ -29,15 +29,49 @@ export interface SessionRecord extends SessionWatermark {
   cwd: string;
   /** ms epoch of the last successful use; feeds the 30-day prune. */
   updatedAt: number;
+  /**
+   * Bot-authored post ids the next DELTA turn must force-include despite the "no bot posts in
+   * deltas" rule: a read_channel turn's REAL answer is delivered by a deliberately stateless
+   * follow-up call, so the session's own assistant turn is only the pre-fetch "checking…" reply —
+   * replaying the delivered post reconciles the session with what the thread actually saw.
+   * Cleared when the turn that consumed it persists its watermark.
+   */
+  pendingReplay?: string[];
 }
 
 interface SessionsFile {
   threads: Record<string, SessionRecord>;
 }
 
-/** Matches the thread-state TTL (state.ts) — a thread idle this long has lost its session anyway
+/** The shared idle TTL (state.ts) — a thread idle this long has lost its session anyway
  * (the claude CLI's own cleanupPeriodDays defaults to 30 days too). */
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+const SESSION_TTL_MS = IDLE_TTL_MS;
+
+/**
+ * Shape-check one loaded record: sessions.json is external input (older builds, partial writes,
+ * hand edits), and a record with, say, a missing lastSentIds would otherwise throw a TypeError
+ * inside the delta build EVERY turn — before the backend call, so the SessionResumeError recovery
+ * can never fire and the record is never cleared. Malformed records are dropped at load; the
+ * thread just rebuilds its session from the transcript (the source of truth). Exported for tests.
+ */
+export function isValidSessionRecord(value: unknown): value is SessionRecord {
+  if (typeof value !== "object" || value === null) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.sessionId === "string" &&
+    r.sessionId !== "" &&
+    typeof r.cwd === "string" &&
+    r.cwd !== "" &&
+    typeof r.updatedAt === "number" &&
+    Number.isFinite(r.updatedAt) &&
+    typeof r.lastSentCreateAt === "number" &&
+    Number.isFinite(r.lastSentCreateAt) &&
+    Array.isArray(r.lastSentIds) &&
+    r.lastSentIds.every((id) => typeof id === "string") &&
+    (r.pendingReplay === undefined ||
+      (Array.isArray(r.pendingReplay) && r.pendingReplay.every((id) => typeof id === "string")))
+  );
+}
 
 /** Fresh v4 UUID for `--session-id`; never reuse an old id (verified: reuse is a hard CLI error). */
 export function newSessionId(): string {
@@ -52,7 +86,12 @@ export class SessionStore {
     mkdirSync(dataDir, { recursive: true });
     this.file = join(dataDir, "sessions.json");
     const parsed = readJsonOr<Partial<SessionsFile>>(this.file, {});
-    this.data = { threads: parsed.threads ?? {} };
+    // Per-record validation: a malformed record (older build, partial write) is dropped here,
+    // never allowed to throw mid-turn where nothing would ever clear it.
+    this.data = { threads: {} };
+    for (const [rootId, rec] of Object.entries(parsed.threads ?? {})) {
+      if (isValidSessionRecord(rec)) this.data.threads[rootId] = rec;
+    }
     this.prune();
     setInterval(() => this.prune(), 24 * 60 * 60 * 1_000).unref();
   }
@@ -86,6 +125,24 @@ export class SessionStore {
   delete(rootId: string): void {
     if (this.data.threads[rootId] === undefined) return;
     delete this.data.threads[rootId];
+    this.persist();
+  }
+
+  /**
+   * Queue bot-authored post ids for force-inclusion in the thread's next delta (see
+   * SessionRecord.pendingReplay). No-op when the thread has no session — a full rebuild
+   * carries the whole thread including bot posts, so nothing needs replaying there.
+   */
+  markReplay(rootId: string, postIds: string[]): void {
+    const record = this.data.threads[rootId];
+    if (record === undefined || postIds.length === 0) return;
+    // Clone, never mutate in place: callers hold references to records they read earlier (bot.ts
+    // passes one through a whole turn), and an in-place write would leak pendingReplay into any
+    // later spread of that stale reference.
+    this.data.threads[rootId] = {
+      ...record,
+      pendingReplay: [...new Set([...(record.pendingReplay ?? []), ...postIds])],
+    };
     this.persist();
   }
 }

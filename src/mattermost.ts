@@ -96,7 +96,9 @@ interface MmPostList {
   posts: Record<string, MmPost>;
 }
 
-function byCreateAtAsc(a: MmPost, b: MmPost): number {
+/** Chronological post order (create_at, id tiebreak) — the transcript contract is "oldest first",
+ * so every consumer that inserts posts out of band (bot.ts's delta build) must re-sort with this. */
+export function byCreateAtAsc(a: Pick<MmPost, "id" | "create_at">, b: Pick<MmPost, "id" | "create_at">): number {
   return a.create_at - b.create_at || a.id.localeCompare(b.id);
 }
 
@@ -113,7 +115,13 @@ export class MattermostClient {
     this.channelCache = new Map();
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /**
+   * The ONE authenticated-fetch seam: auth header + non-2xx -> MattermostError shaping live here,
+   * shared by the JSON path (request) and the raw-bytes path (getFileBytes) so neither can drift.
+   * Returns the raw Response for the caller to consume; on error the body is read into the
+   * MattermostError (bounded) and the response is fully drained.
+   */
+  private async authedFetch(method: string, path: string, body?: unknown): Promise<Response> {
     const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
       method,
       headers: {
@@ -122,14 +130,20 @@ export class MattermostClient {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const text = await res.text();
     if (!res.ok) {
+      const text = await res.text().catch(() => "");
       throw new MattermostError(
         `Mattermost ${method} ${path} failed: ${res.status} ${res.statusText}`,
         res.status,
         text.slice(0, 500),
       );
     }
+    return res;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.authedFetch(method, path, body);
+    const text = await res.text();
     if (text === "") return undefined as T;
     try {
       return JSON.parse(text) as T;
@@ -301,18 +315,24 @@ export class MattermostClient {
    * Raw bytes of an uploaded file (GET /files/{id} returns the content, not JSON). The bot can
    * only fetch files from channels it belongs to — exactly the posts it already receives — so this
    * adds no reach beyond what the transcript itself exposes. Used by attachments.ts.
+   *
+   * `maxBytes`: reject via the Content-Length header BEFORE arrayBuffer() pulls the whole body
+   * into memory — the caller's own size cap otherwise only fires after a multi-hundred-MB upload
+   * was already buffered (reachable when file METADATA lacks/understates `size`, so the caller's
+   * pre-download check was skipped). Bodies without the header still buffer; the caller's
+   * post-download check remains the backstop.
    */
-  async getFileBytes(fileId: string): Promise<Uint8Array> {
-    const res = await fetch(`${this.baseUrl}/api/v4/files/${encodeURIComponent(fileId)}`, {
-      headers: { Authorization: `Bearer ${this.token}` },
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new MattermostError(
-        `Mattermost GET /files/${fileId} failed: ${res.status} ${res.statusText}`,
-        res.status,
-        text.slice(0, 500),
-      );
+  async getFileBytes(fileId: string, maxBytes?: number): Promise<Uint8Array> {
+    const res = await this.authedFetch("GET", `/files/${encodeURIComponent(fileId)}`);
+    if (maxBytes !== undefined) {
+      const declared = Number(res.headers.get("content-length") ?? "");
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new MattermostError(
+          `file ${fileId} is ${declared} bytes, over the ${maxBytes}-byte per-file cap`,
+          413,
+        );
+      }
     }
     return new Uint8Array(await res.arrayBuffer());
   }

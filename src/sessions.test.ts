@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionStore, mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
+import { writeFileSync } from "node:fs";
+import { SessionStore, isValidSessionRecord, mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
 import type { SessionRecord } from "./sessions.ts";
 
 function record(overrides: Partial<SessionRecord> = {}): SessionRecord {
@@ -97,6 +98,60 @@ test("watermark helpers compose: nothing sent twice, nothing dropped across turn
     delta.map((p) => p.id),
     ["c", "d"],
   );
+});
+
+test("isValidSessionRecord: accepts complete records (with or without pendingReplay), rejects every malformed shape", () => {
+  assert.equal(isValidSessionRecord(record()), true);
+  assert.equal(isValidSessionRecord(record({ pendingReplay: ["post1"] })), true);
+  assert.equal(isValidSessionRecord(undefined), false);
+  assert.equal(isValidSessionRecord(null), false);
+  assert.equal(isValidSessionRecord("not a record"), false);
+  assert.equal(isValidSessionRecord({ ...record(), lastSentIds: undefined }), false); // the perpetual-TypeError shape
+  assert.equal(isValidSessionRecord({ ...record(), lastSentIds: [42] }), false);
+  assert.equal(isValidSessionRecord({ ...record(), sessionId: "" }), false);
+  assert.equal(isValidSessionRecord({ ...record(), cwd: undefined }), false);
+  assert.equal(isValidSessionRecord({ ...record(), updatedAt: Number.NaN }), false); // NaN > TTL is false -> never pruned
+  assert.equal(isValidSessionRecord({ ...record(), pendingReplay: "post1" }), false);
+});
+
+test("SessionStore: a malformed record in sessions.json is dropped at load, never allowed to throw every turn (regression)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-sess-"));
+  try {
+    const good = record();
+    // A record missing lastSentIds (older build / partial write) used to TypeError inside the
+    // delta build BEFORE the backend call — unclassifiable as SessionResumeError, so it failed
+    // the same thread's every turn for up to 30 days (forever, when updatedAt was missing too).
+    const broken = { sessionId: newSessionId(), cwd: "/data/claude-cwd", updatedAt: Date.now() };
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify({ threads: { good: good, broken: broken } }));
+    const store = new SessionStore(dir);
+    assert.deepEqual(store.get("good"), good);
+    assert.equal(store.get("broken"), undefined, "malformed record dropped; the thread just rebuilds fresh");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionStore.markReplay: appends+dedupes on an existing record, no-ops without one, cleared by the next set()", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-sess-"));
+  try {
+    const store = new SessionStore(dir);
+    store.markReplay("ghost", ["p1"]); // no record -> nothing to reconcile (full rebuilds carry bot posts anyway)
+    assert.equal(store.get("ghost"), undefined);
+
+    const rec = record();
+    store.set("root1", rec);
+    store.markReplay("root1", ["p1"]);
+    store.markReplay("root1", ["p1", "p2"]);
+    assert.deepEqual(store.get("root1")?.pendingReplay, ["p1", "p2"]);
+    // Persisted across restarts — the replay must survive a daemon bounce between turns.
+    assert.deepEqual(new SessionStore(dir).get("root1")?.pendingReplay, ["p1", "p2"]);
+
+    // The consuming turn writes a fresh record (bot.ts's watermark persist) — replay is spent.
+    store.set("root1", { ...rec, updatedAt: Date.now() });
+    assert.equal(store.get("root1")?.pendingReplay, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("mergeWatermarks: later wins in both directions; a tie unions ids (regression: never move backward)", () => {

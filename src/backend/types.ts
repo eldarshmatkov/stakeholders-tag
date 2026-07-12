@@ -38,15 +38,15 @@ export interface WorkspaceInvocation {
 }
 
 /**
- * Per-call CLI session directive (claude backend only — see src/sessions.ts). Exactly one of the
- * two fields is set: `createId` starts a NEW persistent session under a daemon-minted UUID,
- * `resumeId` continues an existing one. Omitting the whole object = the original stateless call
+ * Per-call CLI session directive (claude backend only — see src/sessions.ts). A union so the
+ * type itself forbids both-set: `createId` starts a NEW persistent session under a daemon-minted
+ * UUID, `resumeId` continues an existing one (the two adapters used to disagree on which won when
+ * both were present). Omitting the whole object = the original stateless call
  * (`--no-session-persistence`), byte-identical to pre-session behavior.
  */
-export interface SessionSpec {
-  createId?: string;
-  resumeId?: string;
-}
+export type SessionSpec =
+  | { createId: string; resumeId?: undefined }
+  | { resumeId: string; createId?: undefined };
 
 export interface Backend {
   /** Short name for footers/logs, e.g. "claude" or "opencode". */

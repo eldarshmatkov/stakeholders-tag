@@ -117,11 +117,20 @@ export function loadDotEnv(path = ".env", env: NodeJS.ProcessEnv = process.env):
 
 const DEFAULT_ALLOWED_MODELS = "claude-opus-4-8,claude-sonnet-5,claude-haiku-4-5-20251001";
 
-/** Parse an env int, falling back when below `min` (default 1). Pass min 0 where 0 means "feature off". */
-function intOr(value: string | undefined, fallback: number, min = 1): number {
+/**
+ * Parse an env int; absent/empty falls back, but a MALFORMED or below-`min` value fails LOUD
+ * (ConfigError, repo rule: explicit errors, never silence). The old silent fallback widened
+ * operator-tightened limits: ATTACHMENT_MAX_MB=0.5 became the 10MB default (20x looser) with no
+ * log. Pass min 0 where 0 means "feature off".
+ */
+function intOr(name: string, value: string | undefined, fallback: number, min = 1): number {
   if (value === undefined || value.trim() === "") return fallback;
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n >= min ? n : fallback;
+  const trimmed = value.trim();
+  const n = /^-?\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : Number.NaN;
+  if (!Number.isFinite(n) || n < min) {
+    throw new ConfigError(`${name} must be an integer >= ${min}, got "${value}"`);
+  }
+  return n;
 }
 
 /** Parse an env boolean: true/1/yes/on and false/0/no/off (case-insensitive); anything else falls back. */
@@ -208,7 +217,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
 
   const claudeModel = env.CLAUDE_MODEL ?? "claude-opus-4-8";
   const opencodeModel = env.OPENCODE_MODEL ?? "openai/gpt-5.5";
-  const botTimeoutSec = intOr(env.BOT_TIMEOUT_SEC, 300);
+  const botTimeoutSec = intOr("BOT_TIMEOUT_SEC", env.BOT_TIMEOUT_SEC, 300);
 
   return {
     mattermostUrl: normalizeBaseUrl(env.MATTERMOST_URL ?? "http://localhost:8065"),
@@ -224,8 +233,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     allowedModels,
     modelAliases: buildAliases(allowedModels),
     botTimeoutSec,
-    threadWindow: intOr(env.THREAD_WINDOW, 50),
-    channelHistoryLimit: intOr(env.CHANNEL_HISTORY_LIMIT, 30),
+    threadWindow: intOr("THREAD_WINDOW", env.THREAD_WINDOW, 50),
+    channelHistoryLimit: intOr("CHANNEL_HISTORY_LIMIT", env.CHANNEL_HISTORY_LIMIT, 30),
     logLevel,
     // First-run-only convenience: seeds admin.json if it doesn't exist yet.
     // Once admin.json exists, it is the sole source of truth (see admin.ts).
@@ -241,11 +250,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     workspaceAllowedTools: splitCsv(env.WORKSPACE_ALLOWED_TOOLS),
     workspaceAllowedSkills: splitCsv(env.WORKSPACE_ALLOWED_SKILLS),
     workspaceMcpCatalogFile: env.WORKSPACE_MCP_CATALOG_FILE,
-    workspaceTimeoutSec: intOr(env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
-    nudgeAfterMinutes: intOr(env.NUDGE_AFTER_MINUTES, 240, 0),
+    workspaceTimeoutSec: intOr("WORKSPACE_TIMEOUT_SEC", env.WORKSPACE_TIMEOUT_SEC, botTimeoutSec),
+    nudgeAfterMinutes: intOr("NUDGE_AFTER_MINUTES", env.NUDGE_AFTER_MINUTES, 240, 0),
     sessionsEnabled: boolOr(env.SESSIONS_ENABLED, true),
     attachmentsEnabled: boolOr(env.ATTACHMENTS_ENABLED, true),
-    attachmentMaxBytes: intOr(env.ATTACHMENT_MAX_MB, 10) * 1024 * 1024,
-    attachmentMaxFiles: intOr(env.ATTACHMENT_MAX_FILES, 8),
+    attachmentMaxBytes: intOr("ATTACHMENT_MAX_MB", env.ATTACHMENT_MAX_MB, 10) * 1024 * 1024,
+    attachmentMaxFiles: intOr("ATTACHMENT_MAX_FILES", env.ATTACHMENT_MAX_FILES, 8),
   };
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProjectStore, normalizeRole, isTaskStatus } from "./project.ts";
+import { ProjectStore, normalizeRole, isTaskStatus, collapseStakeholderText, defangGroupMentions } from "./project.ts";
 
 function withStore(fn: (store: ProjectStore, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "ctm-proj-"));
@@ -307,12 +307,46 @@ test("role descriptions: per (team, role), survive holder churn, update in place
     // Team-scoped: another team's identically-named role is independent.
     assert.equal(store.getRoleDescription("team2", "design"), undefined);
     store.setRoleDescription("team1", "backend", "owns API contracts");
-    assert.deepEqual(store.listRoleDescriptions("team1"), {
-      design: "owns UI, UX, and tokens",
-      backend: "owns API contracts",
-    });
+    // Compare entries, not the object: listRoleDescriptions deliberately returns a
+    // null-prototype record (see the "constructor" test below), which deepEqual distinguishes.
+    assert.deepEqual(Object.entries(store.listRoleDescriptions("team1")).sort(), [
+      ["backend", "owns API contracts"],
+      ["design", "owns UI, UX, and tokens"],
+    ]);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('role descriptions: a role named "constructor" never resolves through the prototype (regression)', () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-proj-"));
+  const store = new ProjectStore(dir);
+  try {
+    // normalizeRole accepts "constructor" as a role name; with a plain {} the missing-description
+    // lookup resolved to Object.prototype.constructor — a FUNCTION — which passed the
+    // `desc !== undefined` render guard and crashed list-roles' sanitizeForTerminal.
+    assert.equal(normalizeRole("Constructor"), "constructor");
+    store.assignRole("team1", "u1", "marta", "constructor");
+    const descriptions = store.listRoleDescriptions("team1");
+    assert.equal(descriptions["constructor"], undefined, "no stored description must mean undefined, never a function");
+    assert.equal(Object.hasOwn(descriptions, "constructor"), false);
+
+    store.setRoleDescription("team1", "constructor", "owns the build pipeline");
+    assert.equal(store.listRoleDescriptions("team1")["constructor"], "owns the build pipeline");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collapseStakeholderText + defangGroupMentions: shared neutralization helpers (chat AND CLI paths)", () => {
+  assert.equal(collapseStakeholderText("  owns\nUI\t and  UX  "), "owns UI and UX");
+  const defanged = defangGroupMentions("ping @channel and @ALL and @here now");
+  assert.ok(!defanged.includes("@channel"), "@channel broken up");
+  assert.ok(!/@ALL\b/.test(defanged), "@all broken up case-insensitively");
+  assert.ok(!defanged.includes("@here"), "@here broken up");
+  assert.ok(defanged.includes("​"), "zero-width space inserted");
+  // Plain user mentions survive untouched.
+  assert.equal(defangGroupMentions("ask @marta"), "ask @marta");
 });

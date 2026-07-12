@@ -22,6 +22,8 @@ import { validateWorkspaceRequest } from "./workspace.ts";
 import type { ProjectStore } from "./project.ts";
 import {
   normalizeRole,
+  collapseStakeholderText,
+  defangGroupMentions,
   isTaskStatus,
   TASK_STATUSES,
   MAX_PENDING_PER_THREAD,
@@ -81,24 +83,9 @@ async function requesterUsername(ctx: OpContext): Promise<string> {
   return user.username;
 }
 
-/**
- * Collapse ALL runs of whitespace in model-authored stakeholder text to a single space (and trim),
- * so an injected newline cannot forge extra list lines that look daemon-verified when the text is
- * later rendered in the ⏳ Waiting-on block / nudge posts / future prompts. The caller measures the
- * length cap on THIS (pre-defang) form so daemon-inserted zero-width chars don't count against it.
- */
-function collapseStakeholderText(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
-}
-
-/**
- * Break up @channel/@all/@here with a zero-width space after the "@" so the bot's trusted post
- * cannot be turned into a mass-ping. Applied AFTER the length check (see collapseStakeholderText).
- */
-function defangGroupMentions(text: string): string {
-  const zeroWidth = String.fromCharCode(0x200b);
-  return text.replace(/@(channel|all|here)\b/gi, (_m, kw: string) => `@${zeroWidth}${kw}`);
-}
+// collapseStakeholderText / defangGroupMentions moved to project.ts — the admin CLI's set-role
+// applies the SAME neutralization to role descriptions, so the helpers live with the store both
+// writers share.
 
 export interface OpOutcome {
   op: string;

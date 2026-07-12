@@ -11,6 +11,7 @@ import type { Config } from "./config.ts";
 import { errMessage } from "./log.ts";
 import type { Logger } from "./log.ts";
 import type { MattermostClient, MmChannel, MmPost, MmUser } from "./mattermost.ts";
+import { byCreateAtAsc } from "./mattermost.ts";
 import type { StateStore, ThreadState } from "./state.ts";
 import type { MemoryStore } from "./memory.ts";
 import type { RoutineStore, Routine } from "./routines.ts";
@@ -30,7 +31,7 @@ import type { OpContext } from "./ops.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
 import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
 import type { ProjectStore, Question } from "./project.ts";
-import type { SessionStore, SessionWatermark } from "./sessions.ts";
+import type { SessionRecord, SessionStore, SessionWatermark } from "./sessions.ts";
 import { mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
 import { fetchAttachments, existingAttachmentsDir } from "./attachments.ts";
 import type { AttachmentsResult } from "./attachments.ts";
@@ -488,9 +489,18 @@ export class Bot {
     prefix?: string;
     /** Opt into per-thread CLI session resume (respond() only; intros/routines stay stateless). */
     useSession?: boolean;
-    build: (mode: BuildMode, since?: SessionWatermark) => Promise<BuiltContext>;
+    /**
+     * `workspace` is deliver()'s OWN resolved snapshot, handed down so the build and the backend
+     * call can never disagree: re-resolving inside build() (which runs during awaited I/O) let a
+     * concurrent workspace_set/clear make the transcript promise readable attachments while the
+     * argv dropped the Read grant (found by the adversarial review).
+     */
+    build: (mode: BuildMode, since?: SessionRecord, workspace?: WorkspaceInvocation) => Promise<BuiltContext>;
     sink: (message: string) => Promise<unknown>;
   }): Promise<boolean> {
+    // True once this turn's backend call succeeded with a session attached — the CLI has recorded
+    // an assistant turn. Hoisted out of the try so the catch can see it (delivery-failure rule).
+    let sessionAdvancedThisTurn = false;
     try {
       // Resolved+ceiling-revalidated fresh every call (like admin.get()) — if the operator
       // shrank the ceiling since this channel was configured, it silently falls back to the safe
@@ -514,7 +524,7 @@ export class Bot {
         record = undefined;
       }
 
-      let built = await args.build(record !== undefined ? "delta" : "full", record);
+      let built = await args.build(record !== undefined ? "delta" : "full", record, resolvedWorkspace);
       let session: SessionSpec | undefined = sessionsOn
         ? record !== undefined
           ? { resumeId: record.sessionId }
@@ -537,22 +547,30 @@ export class Bot {
         if (!sessionsOn || !(err instanceof SessionResumeError)) throw err;
         this.log.warn(`thread ${args.rootId}: session call failed (${errMessage(err)}); rebuilding full context in a fresh session`);
         this.sessions.delete(args.rootId);
-        built = await args.build("full");
+        built = await args.build("full", undefined, resolvedWorkspace);
         session = { createId: newSessionId() };
         result = await callBackend();
       }
       // Persist the watermark IMMEDIATELY after the call succeeds: the delta now lives inside the
-      // session jsonl, so even if op enactment or the sink fails below, the next turn must not
-      // re-send the same posts into the session. A RESUMED turn merges with the stored watermark
-      // (later wins, ties union ids) — this turn may have force-sent an old post (empty delta),
-      // and regressing the mark would re-send everything after it on the next turn.
+      // session jsonl. If anything BELOW fails (op enactment, follow-up, sink), the catch deletes
+      // this record — the session then holds an assistant turn the user never received, and the
+      // only honest recovery is a full rebuild from the thread (the source of truth). A RESUMED
+      // turn merges with the stored watermark (later wins, ties union ids) — this turn may have
+      // force-sent an old post (empty delta), and regressing the mark would re-send everything
+      // after it on the next turn. Writing a fresh record here also CLEARS a consumed
+      // pendingReplay (the delta this turn carried the replayed posts).
       const sessionId = session?.resumeId ?? session?.createId;
       if (sessionsOn && sessionId !== undefined && callCwd !== undefined && built.watermark !== undefined) {
         const watermark =
           session?.resumeId !== undefined && record !== undefined
             ? mergeWatermarks(record, built.watermark)
             : built.watermark;
-        this.sessions.set(args.rootId, { sessionId, cwd: callCwd, ...watermark, updatedAt: Date.now() });
+        // Destructure rather than spread: mergeWatermarks may return the stored RECORD itself
+        // (stored mark later than this turn's), and spreading it would smuggle a consumed
+        // pendingReplay into the fresh record instead of clearing it.
+        const { lastSentCreateAt, lastSentIds } = watermark;
+        this.sessions.set(args.rootId, { sessionId, cwd: callCwd, lastSentCreateAt, lastSentIds, updatedAt: Date.now() });
+        sessionAdvancedThisTurn = true;
       }
 
       const outcomes = await enactOps(result.ops, this.opContext(args.channelId, args.rootId, args.requesterId, args.teamId));
@@ -588,7 +606,7 @@ export class Bot {
         // checked against that channel (only the original requester was — see ops.ts's
         // read_channel authorization). Since a session turn's prompt was only a delta, rebuild
         // the full transcript so the standalone follow-up has complete context.
-        const followUpBase = session !== undefined ? await args.build("full") : built;
+        const followUpBase = session !== undefined ? await args.build("full", undefined, resolvedWorkspace) : built;
         const followUpPrompt = appendExternalChannelContext(
           followUpBase.prompt,
           target.channelName,
@@ -620,11 +638,31 @@ export class Bot {
         (warnings.length > 0 ? "\n\n" + warnings.join("\n") : "") +
         this.waitingBlock(args.teamId, args.rootId) +
         this.footer(finalResult.modelUsed);
-      await args.sink(message);
+      const delivered = await args.sink(message);
+      // A read_channel turn's REAL answer came from the stateless follow-up, so the session's own
+      // assistant turn is only the pre-fetch "checking…" reply. Queue the delivered post for
+      // force-inclusion in the next delta (SessionRecord.pendingReplay) so the session catches up
+      // with what the thread actually saw. Privacy holds: this replays only the bot's own public
+      // reply, already visible in the thread — never the fetched channel's transcript.
+      if (sessionsOn && finalResult !== result) {
+        const deliveredId = (delivered as { id?: unknown } | null | undefined)?.id;
+        if (typeof deliveredId === "string" && deliveredId !== "") {
+          this.sessions.markReplay(args.rootId, [deliveredId]);
+        }
+      }
       return true;
     } catch (err) {
       // Errors are explicit, never silent.
       this.log.error(`delivery failed (${args.errorLead})`, err);
+      // The session recorded this turn's reply as an assistant turn, but the user never received
+      // it (op enactment, follow-up, or the sink failed) — and the daemon's ❌ post below is
+      // bot-authored, so no future delta would ever tell the model its answer was lost. Drop the
+      // record: the next turn rebuilds the full context from the thread, which honestly lacks the
+      // reply. One rule covers every "session says answered, channel says nothing" case.
+      if (sessionAdvancedThisTurn) {
+        this.log.warn(`thread ${args.rootId}: reply undelivered after the session advanced — invalidating the session`);
+        this.sessions.delete(args.rootId);
+      }
       await args
         .sink(`❌ ${args.errorLead}: ${errMessage(err)}. Try again or switch models.`)
         .catch((sinkErr) => this.log.error("failed to deliver error message", sinkErr));
@@ -655,6 +693,11 @@ export class Bot {
     // Model: thread override -> channel default -> global default.
     const model = threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
 
+    // ONE fresh-download budget for the whole turn: build() can run up to three times (initial,
+    // resume-error rebuild, read_channel follow-up), and a per-call counter would multiply the
+    // ATTACHMENT_MAX_FILES cap by that factor (files already on disk stay free either way).
+    const attachmentBudget = { fresh: 0 };
+
     await this.deliver({
       channelId: channel.id,
       rootId,
@@ -664,7 +707,7 @@ export class Bot {
       errorLead: "I couldn't finish this",
       useSession: true,
       sink: (message) => this.mm.patchPost(placeholder.id, message),
-      build: async (mode, since) => {
+      build: async (mode, since, workspace) => {
         const useDelta = mode === "delta" && since !== undefined;
         // Thread context. Full mode: capped at THREAD_WINDOW from the thread START (like Claude
         // Tag) — the server bounds the fetch (see mm.getThread). Delta mode: the session already
@@ -683,22 +726,32 @@ export class Bot {
           // Delta = human posts the session hasn't seen. The bot's own posts are excluded too:
           // its replies are already the session's assistant turns, and its daemon-authored posts
           // (nudges, waiting blocks) restate durable state the system prompt already carries.
+          // EXCEPTION: pendingReplay ids — the bot's own delivered read_channel answers, which the
+          // session never recorded (the follow-up call is stateless); force-include them once so
+          // the session's history matches what the thread actually saw.
+          const replayIds = new Set(since.pendingReplay ?? []);
           windowed = postsAfterWatermark(threadPosts, since).filter((p) => p.user_id !== me.id);
+          const replays = threadPosts.filter((p) => replayIds.has(p.id) && !windowed.some((w) => w.id === p.id));
+          windowed = [...windowed, ...replays];
         } else {
           windowed = threadPosts.slice(0, this.cfg.threadWindow);
         }
         if (!windowed.some((p) => p.id === post.id)) windowed = [...windowed, post];
+        // The prompt promises "oldest first", but the force-included trigger and replayed posts
+        // were appended out of band — a queued-behind turn could otherwise present an OLDER post
+        // as the latest message and answer the wrong one. Always restore chronological order.
+        windowed.sort(byCreateAtAsc);
 
         const users = await this.usernameMap(windowed);
         // Attachments on the prompt-visible posts land in this thread's directory; the backend
         // gets a Read grant scoped to exactly that dir (claude only — see fetchTurnAttachments).
-        const attachments = await this.fetchTurnAttachments(channel.id, rootId, windowed);
+        const attachments = await this.fetchTurnAttachments(workspace, rootId, windowed, attachmentBudget);
         const hasAttachments = attachments?.anyReadable === true;
         // A delta turn whose new posts carry no files must still keep the grant when EARLIER
         // turns downloaded files — the session transcript references those paths, and a
         // "what's on page 3?" follow-up needs to re-Read them.
         let attachmentsDir = hasAttachments ? attachments?.dir : undefined;
-        if (attachmentsDir === undefined && useDelta && this.attachmentsAllowed(channel.id)) {
+        if (attachmentsDir === undefined && useDelta && this.attachmentsAllowed(workspace)) {
           attachmentsDir = existingAttachmentsDir(this.cfg.dataDir, rootId);
         }
         const transcript = formatTranscript(windowed, users, me.id, attachments?.notes);
@@ -740,17 +793,20 @@ export class Bot {
   }
 
   /**
-   * True when this channel's calls may carry the attachments Read grant: feature on, backend
+   * True when this turn's calls may carry the attachments Read grant: feature on, backend
    * capable, and — for a workspace-bound channel — Read already inside the operator-granted tool
    * set. Without that last check the attachments feature would add a tool the workspace ceiling
    * never approved (and the bound repo's own project settings, loaded via `--setting-sources
    * project`, could widen its scope beyond the attachments dir). Fail closed: such channels keep
    * filename-only labels. buildClaudeArgv enforces the same rule as defense-in-depth.
+   *
+   * Judged against deliver()'s OWN resolved-workspace snapshot (passed into build), never a fresh
+   * disk read: re-resolving here raced concurrent workspace_set/clear writes, letting the
+   * transcript promise readable files while the backend argv dropped the Read grant.
    */
-  private attachmentsAllowed(channelId: string): boolean {
+  private attachmentsAllowed(workspace: WorkspaceInvocation | undefined): boolean {
     if (!this.cfg.attachmentsEnabled || !this.backend.supportsAttachments) return false;
-    const ws = resolveWorkspace(this.workspace.get(channelId), this.ceiling());
-    return ws === undefined || workspaceGrantsTool(ws, "Read");
+    return workspace === undefined || workspaceGrantsTool(workspace, "Read");
   }
 
   /**
@@ -758,9 +814,15 @@ export class Bot {
    * intro/routine histories keep filename-only labels). Per-file caps/failures surface as
    * explicit transcript notes (attachments.ts); only an unexpected infrastructure failure is
    * caught here, logged, and degrades the labels to filename-only rather than failing the turn.
+   * `budget` is the turn-wide fresh-download counter (see respond()'s attachmentBudget).
    */
-  private async fetchTurnAttachments(channelId: string, threadKey: string, posts: MmPost[]): Promise<AttachmentsResult | undefined> {
-    if (!this.attachmentsAllowed(channelId)) return undefined;
+  private async fetchTurnAttachments(
+    workspace: WorkspaceInvocation | undefined,
+    threadKey: string,
+    posts: MmPost[],
+    budget: { fresh: number },
+  ): Promise<AttachmentsResult | undefined> {
+    if (!this.attachmentsAllowed(workspace)) return undefined;
     try {
       return await fetchAttachments({
         mm: this.mm,
@@ -769,6 +831,7 @@ export class Bot {
         posts,
         maxBytes: this.cfg.attachmentMaxBytes,
         maxFiles: this.cfg.attachmentMaxFiles,
+        budget,
       });
     } catch (err) {
       this.log.warn(`attachment fetch failed for thread ${threadKey}`, err);

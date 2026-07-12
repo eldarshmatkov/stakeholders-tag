@@ -14,13 +14,15 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MmPost } from "./mattermost.ts";
+import { IDLE_TTL_MS } from "./state.ts";
 
-/** Same 30-day TTL as sessions.ts/state.ts — an idle thread's files go with its session. */
-export const ATTACHMENTS_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+/** The shared 30-day idle TTL (state.ts) — an idle thread's files go with its session. */
+export const ATTACHMENTS_TTL_MS = IDLE_TTL_MS;
 
-/** The one MattermostClient method this module needs (narrow for tests, like OpsMattermostClient). */
+/** The one MattermostClient method this module needs (narrow for tests, like OpsMattermostClient).
+ * `maxBytes` lets the client reject an over-cap body BEFORE buffering it (Content-Length check). */
 export interface AttachmentsClient {
-  getFileBytes(fileId: string): Promise<Uint8Array>;
+  getFileBytes(fileId: string, maxBytes?: number): Promise<Uint8Array>;
 }
 
 /** Per-file outcome, keyed by Mattermost file id and rendered into the transcript by prompt.ts:
@@ -61,7 +63,10 @@ export function attachmentsDirFor(dataDir: string, threadKey: string): string {
 export function existingAttachmentsDir(dataDir: string, threadKey: string): string | undefined {
   const dir = attachmentsDirFor(dataDir, threadKey);
   try {
-    if (readdirSync(dir).length === 0) return undefined;
+    // Ignore .tmp leftovers (a write that crashed between writeFileSync and renameSync): they are
+    // not attachments, and counting them would re-grant Read over a dir holding only junk — and
+    // keep bumping its mtime so the prune could never collect it.
+    if (readdirSync(dir).filter((name) => !name.endsWith(".tmp")).length === 0) return undefined;
     const now = new Date();
     utimesSync(dir, now, now);
     return dir;
@@ -90,10 +95,14 @@ function fmtMb(bytes: number): string {
  * Returns undefined when the posts carry no attachments at all (no dir is created, no Read grant).
  *
  * Caps (explicit, never silent — a capped/failed file gets a transcript note naming the reason):
- *   - maxBytes per file, checked against metadata size BEFORE downloading and against the actual
- *     byte count after (metadata is server-authored but cheap to distrust).
- *   - maxFiles FRESH downloads per call; files already on disk from earlier turns are free and
- *     always listed, so a resumed session can keep referencing them.
+ *   - maxBytes per file, checked against metadata size BEFORE downloading, against Content-Length
+ *     before buffering (getFileBytes), and against the actual byte count after (metadata is
+ *     server-authored but cheap to distrust).
+ *   - maxFiles FRESH downloads per `budget` — callers share ONE budget object across every call
+ *     of the same turn (bot.ts can build up to three times per turn: initial, resume-error
+ *     rebuild, read_channel follow-up), so the cap bounds the TURN, not each call. Files already
+ *     on disk from earlier turns are free and always listed, so a resumed session can keep
+ *     referencing them. Omitting `budget` gives the call its own (single-call turn).
  */
 export async function fetchAttachments(args: {
   mm: AttachmentsClient;
@@ -102,15 +111,21 @@ export async function fetchAttachments(args: {
   posts: MmPost[];
   maxBytes: number;
   maxFiles: number;
+  budget?: { fresh: number };
 }): Promise<AttachmentsResult | undefined> {
   const withFiles = args.posts.filter((p) => (p.metadata?.files?.length ?? 0) > 0);
   if (withFiles.length === 0) return undefined;
 
   const dir = attachmentsDirFor(args.dataDir, args.threadKey);
   mkdirSync(dir, { recursive: true });
+  // Stamp the idle clock BEFORE the awaited downloads below: mkdirSync on an existing dir does
+  // not touch its mtime, so the daily prune sweep could otherwise race this very fetch and
+  // remove the dir mid-download on a thread that just came back after ~30 idle days.
+  const start = new Date();
+  utimesSync(dir, start, start);
 
   const notes = new Map<string, AttachmentNote>();
-  let fresh = 0;
+  const budget = args.budget ?? { fresh: 0 };
   // Newest posts first: when the count cap bites, it's the OLDER files that drop out.
   const newestFirst = [...withFiles].sort((a, b) => b.create_at - a.create_at || b.id.localeCompare(a.id));
   for (const post of newestFirst) {
@@ -125,21 +140,28 @@ export async function fetchAttachments(args: {
         notes.set(f.id, { note: `not fetched: ${fmtMb(f.size)} exceeds the ${fmtMb(args.maxBytes)} per-file cap` });
         continue;
       }
-      if (fresh >= args.maxFiles) {
+      if (budget.fresh >= args.maxFiles) {
         notes.set(f.id, { note: `not fetched: over the ${args.maxFiles}-files-per-turn cap` });
         continue;
       }
       try {
-        const bytes = await args.mm.getFileBytes(f.id);
+        const bytes = await args.mm.getFileBytes(f.id, args.maxBytes);
         if (bytes.byteLength > args.maxBytes) {
           notes.set(f.id, { note: `not fetched: ${fmtMb(bytes.byteLength)} exceeds the ${fmtMb(args.maxBytes)} per-file cap` });
           continue;
         }
-        // tmp + rename so a crash mid-write can't leave a truncated file that later turns reuse.
+        // tmp + rename so a crash mid-write can't leave a truncated file that later turns reuse;
+        // a FAILED write must remove its tmp too, or the junk entry keeps the dir looking like it
+        // holds real attachments (see existingAttachmentsDir) and lives inside the Read grant.
         const tmp = `${path}.${process.pid}.tmp`;
-        writeFileSync(tmp, bytes);
-        renameSync(tmp, path);
-        fresh++;
+        try {
+          writeFileSync(tmp, bytes);
+          renameSync(tmp, path);
+        } catch (writeErr) {
+          rmSync(tmp, { force: true });
+          throw writeErr;
+        }
+        budget.fresh++;
         notes.set(f.id, { path });
       } catch (err) {
         notes.set(f.id, { note: `download failed: ${err instanceof Error ? err.message : String(err)}` });

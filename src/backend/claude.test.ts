@@ -150,9 +150,22 @@ test("buildClaudeArgv: attachmentsDir grants Read scoped with the // absolute-pa
   // a single slash silently denies every read).
   assert.equal(valueAfter(argv, "--allowedTools"), "Read(//data/attachments/root1/**)");
   assert.equal(valueAfter(argv, "--permission-mode"), "dontAsk");
-  // Attachment-only calls are NOT workspace calls: no project settings sources leak in.
-  assert.equal(argv.includes("--setting-sources"), false);
+  // EVERY tool-granting call excludes the host's personal ~/.claude/settings.json: without
+  // --setting-sources project, a host-level permissions.allow:["Read"] would pre-approve every
+  // path under dontAsk on a call that carries a real Read tool (allow rules union, never narrow).
+  // The attachment-only cwd is the empty DATA_DIR/claude-cwd, so "project" resolves to no settings.
+  assert.equal(valueAfter(argv, "--setting-sources"), "project");
+  // Still not a workspace call: no --settings (skill overrides are workspace-only).
   assert.equal(argv.includes("--settings"), false);
+});
+
+test("buildClaudeArgv: an attachments dir containing ',' or parens is an explicit error, never a silently split allow rule", () => {
+  // ',' is the live-verified multi-rule delimiter inside the single --allowedTools value, and
+  // parens delimit the scope pattern — either would corrupt Read(//dir/**) into rules that deny
+  // every read while the transcript promises the files are readable.
+  for (const dir of ["/Users/x/proj,v2/data/att/r1", "/data/att(1)/r1"]) {
+    assert.throws(() => buildClaudeArgv({ model: "m", system: "s", attachmentsDir: dir }), /cannot express/);
+  }
 });
 
 test("buildClaudeArgv: attachments + workspace merge — Read deduped in --tools, both allow rules present", () => {
@@ -169,6 +182,20 @@ test("isSessionShapedCliError: matches both verified stderr shapes, rejects ever
   assert.equal(isSessionShapedCliError("Error: Session ID 123e4567-e89b-42d3-a456-426614174000 is already in use."), true);
   assert.equal(isSessionShapedCliError("claude exited with code 1: model overloaded"), false);
   assert.equal(isSessionShapedCliError("timeout after 300s"), false);
+});
+
+test("envelope-path session errors: an is_error envelope (exit 0) carrying the lost-session text is classifiable", () => {
+  // A lost session can surface as an is_error JSON envelope rather than stderr+exit 1. complete()
+  // re-classifies the parse failure with the same isSessionShapedCliError; this pins the two
+  // pieces composing: the envelope error preserves the session-shaped text in its message.
+  const stdout = JSON.stringify({ type: "result", is_error: true, result: "No conversation found with session ID: abc-123" });
+  try {
+    parseClaudeEnvelope(stdout);
+    assert.fail("expected parseClaudeEnvelope to throw");
+  } catch (err) {
+    assert.ok(err instanceof Error);
+    assert.equal(isSessionShapedCliError(err.message), true, "classification must see the session-shaped text");
+  }
 });
 
 test("buildClaudeArgv: a workspace WITHOUT bare Read drops the attachments grant (ceiling fail-closed); with Read it stays", () => {

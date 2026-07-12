@@ -88,3 +88,19 @@ test("loadConfig: session/attachment settings default on with sane caps, and par
   assert.equal(overridden.attachmentMaxBytes, 2 * 1024 * 1024);
   assert.equal(overridden.attachmentMaxFiles, 3);
 });
+
+test("loadConfig: malformed int env vars fail LOUD — a tightened cap must never silently relax to a looser default", () => {
+  const base = { BOT_TOKEN: "t" };
+  // The regression: ATTACHMENT_MAX_MB=0.5 parsed to 0 (< min) and silently became the 10MB
+  // default — 20x LOOSER than what the operator asked for. Same for MAX_FILES=0 -> 8.
+  assert.throws(() => loadConfig({ ...base, ATTACHMENT_MAX_MB: "0.5" } as NodeJS.ProcessEnv), ConfigError);
+  assert.throws(() => loadConfig({ ...base, ATTACHMENT_MAX_FILES: "0" } as NodeJS.ProcessEnv), ConfigError);
+  assert.throws(() => loadConfig({ ...base, BOT_TIMEOUT_SEC: "banana" } as NodeJS.ProcessEnv), ConfigError);
+  assert.throws(() => loadConfig({ ...base, THREAD_WINDOW: "-5" } as NodeJS.ProcessEnv), ConfigError);
+  // The error names the offending variable so the operator knows what to fix.
+  assert.throws(() => loadConfig({ ...base, ATTACHMENT_MAX_MB: "0.5" } as NodeJS.ProcessEnv), /ATTACHMENT_MAX_MB/);
+
+  // Absent/empty still fall back (unset is not a mistake), and 0 stays valid where 0 = off.
+  assert.equal(loadConfig({ ...base, ATTACHMENT_MAX_MB: " " } as NodeJS.ProcessEnv).attachmentMaxBytes, 10 * 1024 * 1024);
+  assert.equal(loadConfig({ ...base, NUDGE_AFTER_MINUTES: "0" } as NodeJS.ProcessEnv).nudgeAfterMinutes, 0);
+});

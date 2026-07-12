@@ -1058,27 +1058,226 @@ test("sessions: a workspace (re)bind changes the cwd and invalidates the thread'
   }
 });
 
-test("sessions: the watermark persists even when the placeholder patch (sink) fails", async () => {
+test("sessions: an undelivered reply invalidates the session — the next turn rebuilds the full context fresh", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
   try {
     const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
     mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
     await bot.init();
 
+    const t0 = Date.now() - 5_000;
+    // The root post exists in the thread store (as it would on a real server) so the next turn's
+    // full rebuild can actually re-fetch it.
+    mm.posts.push({ id: "root1", create_at: t0, user_id: "user1", channel_id: "chanO", root_id: "", message: "@claude hello", type: "" });
     const origPatch = mm.patchPost.bind(mm);
     mm.patchPost = async () => {
       throw new Error("mattermost 502");
     };
     await (bot as unknown as BotInternals).handlePosted(
-      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude hello" }),
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", create_at: t0, message: "@claude hello" }),
     );
     mm.patchPost = origPatch;
 
-    // The backend call succeeded (the transcript is inside the session file), so the watermark
-    // must be recorded even though delivery failed — otherwise the next turn re-sends the post.
+    // The backend call succeeded, so the session recorded an assistant reply — but the user never
+    // received it (sink failed), and the daemon's ❌ post is bot-authored, i.e. excluded from every
+    // future delta. Resuming would let the model say "as I said above…" about a reply nobody saw,
+    // so the record must be dropped; the thread (source of truth) honestly lacks the reply.
+    assert.equal(sessions.get("root1"), undefined, "undelivered reply must invalidate the session record");
+
+    // Next turn: full rebuild in a fresh session, trigger post included — nothing lost, one rebuild.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply1", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "did you get that?" }),
+    );
+    const next = backend.allArgs.at(-1);
+    assert.ok(next?.session?.createId !== undefined, "next turn creates a fresh session");
+    assert.match(next?.prompt ?? "", /Thread transcript/, "full rebuild, not a delta");
+    assert.match(next?.prompt ?? "", /hello/, "the original post is back in context");
+    assert.equal(sessions.get("root1")?.sessionId, next?.session?.createId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: a read_channel turn's REAL answer is replayed into the next delta (seam fix)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "O", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    mm.posts.push({
+      id: "other1",
+      create_at: 1,
+      user_id: "user2",
+      channel_id: "chan2",
+      root_id: "",
+      message: "deploy window is Friday 5pm",
+      type: "",
+    });
+    await bot.init();
+
+    let call = 0;
+    backend.complete = async (args) => {
+      call++;
+      backend.calls++;
+      backend.allArgs.push(args);
+      backend.lastArgs = args;
+      if (call === 1) {
+        return { reply: "checking the channel…", ops: [{ op: "read_channel", channel: "eng-updates" }], modelUsed: "claude-haiku-4-5-20251001" };
+      }
+      return { reply: "the deploy window is Friday 5pm", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude what's the deploy window?" }),
+    );
+    assert.equal(call, 2);
+    const answerPost = mm.posts.find((p) => p.message.includes("the deploy window is Friday 5pm"));
+    assert.ok(answerPost !== undefined, "real answer delivered to the thread");
+    // The session's own assistant turn is only "checking…" (the follow-up was stateless), so the
+    // delivered post must be queued for replay into the next delta.
+    assert.deepEqual(sessions.get("root1")?.pendingReplay, [answerPost.id]);
+
+    // Next turn: the delta force-includes the bot's own delivered answer, labeled "(you)", so the
+    // session catches up with reality — the model won't re-read the channel or contradict itself.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "reply1", user_id: "user1", channel_id: "chanO", root_id: "root1", message: "thanks — and staging?" }),
+    );
+    const next = backend.allArgs.at(-1);
+    assert.ok(next?.session?.resumeId !== undefined, "still the same session (no rebuild needed)");
+    assert.match(next?.prompt ?? "", /New thread messages since your last reply/);
+    assert.match(next?.prompt ?? "", /the deploy window is Friday 5pm/, "the replayed answer is in the delta");
+    assert.match(next?.prompt ?? "", /\(you\)/, "replayed post is attributed to the bot itself");
+    assert.equal(sessions.get("root1")?.pendingReplay, undefined, "replay consumed exactly once");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions: a force-included older trigger is re-sorted into chronological order, never presented as the latest message", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+
+    const t0 = Date.now() - 10_000;
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", create_at: t0, message: "@claude hello" }),
+    );
     const record = sessions.get("root1");
-    assert.ok(record !== undefined, "session record persisted despite the sink failure");
-    assert.equal(record?.sessionId, backend.lastArgs?.session?.createId);
+    assert.ok(record !== undefined);
+
+    // Simulate the queued-behind race: while this turn waited on the per-thread queue, an earlier
+    // turn's fetch already advanced the watermark past the trigger (q2), and a NEWER post (q3)
+    // landed. The delta is then [q3] and q2 is only force-included as the trigger.
+    const t1 = t0 + 1_000;
+    const t2 = t0 + 2_000;
+    mm.posts.push(
+      { id: "postQ2", create_at: t1, user_id: "user1", channel_id: "chanO", root_id: "root1", message: "question two", type: "" },
+      { id: "postQ3", create_at: t2, user_id: "user1", channel_id: "chanO", root_id: "root1", message: "question three", type: "" },
+    );
+    sessions.set("root1", { ...record, lastSentCreateAt: t1, lastSentIds: ["postQ2"] });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "postQ2", user_id: "user1", channel_id: "chanO", root_id: "root1", create_at: t1, message: "question two" }),
+    );
+    const prompt = backend.lastArgs?.prompt ?? "";
+    const i2 = prompt.indexOf("question two");
+    const i3 = prompt.indexOf("question three");
+    assert.ok(i2 !== -1 && i3 !== -1, "both posts present in the delta");
+    assert.ok(i2 < i3, `the prompt claims oldest-first, so q2 (older) must precede q3 — got q2@${i2}, q3@${i3}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: the fresh-download cap bounds the whole TURN, not each in-turn build (rebuild cap-reset regression)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, cfg } = makeBot(dir, { supportsSessions: true, supportsAttachments: true });
+    cfg.attachmentMaxFiles = 1;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "O", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    mm.files.set("filea1", new TextEncoder().encode("file one"));
+    mm.files.set("fileb2", new TextEncoder().encode("file two"));
+    await bot.init();
+
+    // The read_channel follow-up rebuilds the full context in session mode — a second
+    // fetchAttachments call in the SAME turn. A per-call counter would let it download fileb2
+    // beyond the 1-file cap (files already on disk stay free either way).
+    let call = 0;
+    backend.complete = async (args) => {
+      call++;
+      backend.calls++;
+      backend.allArgs.push(args);
+      backend.lastArgs = args;
+      if (call === 1) {
+        return { reply: "checking", ops: [{ op: "read_channel", channel: "eng-updates" }], modelUsed: "claude-haiku-4-5-20251001" };
+      }
+      return { reply: "done", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read these",
+        metadata: {
+          files: [
+            { id: "filea1", name: "a.txt", size: 8, extension: "txt" },
+            { id: "fileb2", name: "b.txt", size: 8, extension: "txt" },
+          ],
+        },
+      }),
+    );
+
+    assert.equal(call, 2, "follow-up ran (second build in the same turn)");
+    const att = join(dir, "attachments", "root1");
+    const downloaded = [existsSync(join(att, "filea1.txt")), existsSync(join(att, "fileb2.txt"))].filter(Boolean).length;
+    assert.equal(downloaded, 1, "exactly ONE fresh download this turn — the cap survives the in-turn rebuild");
+    assert.match(backend.lastArgs?.prompt ?? "", /over the 1-files-per-turn cap/, "the capped file is noted, never silent");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachments: a concurrent workspace change mid-build cannot desync the transcript from the argv (snapshot race)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, workspace, cfg } = makeBot(dir, { supportsAttachments: true });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("data"));
+    cfg.workspaceRoots = { "app-a": "/srv/repos/app-a" };
+    cfg.workspaceAllowedTools = ["Bash"];
+    workspace.set("chanO", { rootName: "app-a", tools: ["Bash"], mcpServers: [] });
+    await bot.init();
+
+    // Simulate another thread's workspace_clear landing DURING this turn's awaited thread fetch:
+    // deliver() already snapshotted the no-Read workspace for the backend call. Re-resolving from
+    // disk inside build() would now see "no workspace" and download+label the file while the argv
+    // (built from the snapshot) drops the Read grant — a transcript that promises readable files.
+    const origGetThread = mm.getThread.bind(mm);
+    mm.getThread = async (rootId: string) => {
+      workspace.clear("chanO");
+      return origGetThread(rootId);
+    };
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read this",
+        metadata: { files: [{ id: "filea1", name: "notes.txt", size: 4, extension: "txt" }] },
+      }),
+    );
+
+    // Consistent fail-closed pair: the snapshot said "workspace without Read", so BOTH the
+    // transcript (filename-only label) and the argv (no attachments dir) must agree.
+    assert.equal(backend.lastArgs?.attachmentsDir, undefined);
+    assert.match(backend.lastArgs?.prompt ?? "", /\[attachment: notes\.txt\]/, "filename-only label matches the missing grant");
+    assert.equal(existsSync(join(dir, "attachments")), false, "nothing downloaded under the no-Read snapshot");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

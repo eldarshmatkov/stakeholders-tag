@@ -45,6 +45,28 @@ export function normalizeRole(raw: string): string | null {
   return /^[a-z0-9][a-z0-9 _-]{0,31}$/.test(role) ? role : null;
 }
 
+/**
+ * Collapse ALL runs of whitespace in stakeholder text (question/answer/role-description) to a
+ * single space and trim, so an injected newline cannot forge extra list lines that look
+ * daemon-verified when the text is later rendered in the ⏳ Waiting-on block / nudge posts /
+ * prompts. Callers measure their length cap on THIS (pre-defang) form so daemon-inserted
+ * zero-width chars don't count against it. Shared by ops.ts (chat path) and admin-cli.ts
+ * (operator path) so the two neutralizations can never drift.
+ */
+export function collapseStakeholderText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Break up @channel/@all/@here with a zero-width space after the "@" so a trusted bot post (or a
+ * prompt-rendered role description) cannot be turned into a mass-ping. Applied AFTER the length
+ * check (see collapseStakeholderText).
+ */
+export function defangGroupMentions(text: string): string {
+  const zeroWidth = String.fromCharCode(0x200b);
+  return text.replace(/@(channel|all|here)\b/gi, (_m, kw: string) => `@${zeroWidth}${kw}`);
+}
+
 export interface RoleAssignment {
   teamId: string;
   userId: string;
@@ -365,12 +387,15 @@ export class ProjectStore {
     return row === undefined ? undefined : asString(row.description);
   }
 
-  /** role -> description for a whole team (prompt rendering / CLI listing). */
+  /** role -> description for a whole team (prompt rendering / CLI listing). Null-prototype: role
+   * names are semi-trusted keys, and on a plain `{}` a role named "constructor" with no stored
+   * description would resolve through the prototype to Object.prototype.constructor — rendering
+   * function source into every team prompt and crashing the CLI's list-roles. */
   listRoleDescriptions(teamId: string): Record<string, string> {
     const rows = this.db
       .prepare(`SELECT role, description FROM role_descriptions WHERE team_id = ?`)
       .all(teamId) as Row[];
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const r of rows) out[asString(r.role)] = asString(r.description);
     return out;
   }

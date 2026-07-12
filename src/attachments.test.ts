@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -191,6 +191,114 @@ test("attachmentsDirFor: a RELATIVE dataDir (the shipped ./data default) still y
   const dir = attachmentsDirFor("./data", "root1");
   assert.ok(dir.startsWith("/"), `expected absolute, got ${dir}`);
   assert.equal(dir, join(process.cwd(), "data", "attachments", "root1"));
+});
+
+test("fetchAttachments: one shared budget bounds fresh downloads across MULTIPLE calls of the same turn (rebuild regression)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-att-"));
+  try {
+    // bot.ts can call fetchAttachments up to three times in one turn (initial build, resume-error
+    // rebuild, read_channel follow-up). The old per-call counter reset each time, so files the
+    // first call had honestly noted as over-cap were downloaded anyway by the second.
+    const budget = { fresh: 0 };
+    const posts = [post("p1", 1, [{ id: "f1", name: "a.txt" }, { id: "f2", name: "b.txt" }])];
+    const common = { mm: fakeClient({ f1: "one", f2: "two" }), dataDir: dir, threadKey: "root1", posts, maxBytes: 1024, maxFiles: 1, budget };
+
+    const first = await fetchAttachments(common);
+    assert.ok(first !== undefined);
+    assert.equal([...first.notes.values()].filter((n) => n.path !== undefined).length, 1);
+
+    const second = await fetchAttachments(common);
+    assert.ok(second !== undefined);
+    // The on-disk file from call 1 is free; the capped one must STAY capped, not sneak in.
+    const freshPaths = [...second.notes.values()].filter((n) => n.path !== undefined).length;
+    assert.equal(freshPaths, 1, "no second download beyond the shared 1-file budget");
+    assert.equal(budget.fresh, 1);
+    assert.ok([...second.notes.values()].some((n) => /over the 1-files-per-turn cap/.test(n.note ?? "")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAttachments: the per-file cap is forwarded to the client so it can refuse before buffering", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-att-"));
+  try {
+    let seenMaxBytes: number | undefined;
+    const result = await fetchAttachments({
+      mm: {
+        async getFileBytes(id: string, maxBytes?: number): Promise<Uint8Array> {
+          seenMaxBytes = maxBytes;
+          return new TextEncoder().encode("ok");
+        },
+      },
+      dataDir: dir,
+      threadKey: "root1",
+      posts: [post("p1", 1, [{ id: "f1", name: "a.txt" }])],
+      maxBytes: 10,
+      maxFiles: 8,
+    });
+    assert.ok(result !== undefined);
+    assert.equal(seenMaxBytes, 10, "cap handed to getFileBytes for the Content-Length pre-check");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAttachments: a failed write leaves no .tmp behind, and .tmp leftovers never count as attachments", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-att-"));
+  try {
+    const threadDir = join(dir, "attachments", "root1");
+    mkdirSync(threadDir, { recursive: true });
+
+    // A crash between writeFileSync and renameSync leaves only junk: the dir must NOT count as
+    // holding attachments (that would re-grant Read over it and keep it alive forever).
+    writeFileSync(join(threadDir, `orphan.${process.pid}.tmp`), "truncated junk");
+    assert.equal(existingAttachmentsDir(dir, "root1"), undefined, ".tmp-only dir is not 'existing attachments'");
+
+    // A LIVE write failure (read-only dir) must clean its own tmp and surface as a per-file note.
+    chmodSync(threadDir, 0o555);
+    try {
+      const result = await fetchAttachments({
+        mm: fakeClient({ f1: "data" }),
+        dataDir: dir,
+        threadKey: "root1",
+        posts: [post("p1", 1, [{ id: "f1", name: "a.txt" }])],
+        maxBytes: 1024,
+        maxFiles: 8,
+      });
+      assert.ok(result !== undefined);
+      assert.match(result.notes.get("f1")?.note ?? "", /download failed/);
+    } finally {
+      chmodSync(threadDir, 0o755);
+    }
+    const leftovers = readdirSync(threadDir).filter((n) => n.endsWith(".tmp"));
+    assert.deepEqual(leftovers, [`orphan.${process.pid}.tmp`], "only the pre-existing orphan remains — the failed write cleaned up after itself");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAttachments: bumps the dir's idle clock BEFORE downloading (prune-race regression)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-att-"));
+  try {
+    const threadDir = join(dir, "attachments", "root1");
+    mkdirSync(threadDir, { recursive: true });
+    const old = (Date.now() - 40 * 24 * 60 * 60 * 1_000) / 1_000;
+    utimesSync(threadDir, old, old);
+
+    // Every download fails -> anyReadable false, so the OLD code's end-of-loop bump never ran and
+    // the daily prune could sweep the dir out from under a mid-download turn.
+    await fetchAttachments({
+      mm: fakeClient({}),
+      dataDir: dir,
+      threadKey: "root1",
+      posts: [post("p1", 1, [{ id: "gone", name: "x.txt" }])],
+      maxBytes: 1024,
+      maxFiles: 8,
+    });
+    assert.ok(statSync(threadDir).mtimeMs > Date.now() - 60_000, "mkdir path stamps the idle clock up front");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("existingAttachmentsDir: undefined for missing/empty dirs; returns the dir and bumps its mtime when files exist", () => {
