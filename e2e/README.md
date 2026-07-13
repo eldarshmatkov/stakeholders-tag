@@ -215,7 +215,8 @@ behaviors are graded through these analogues:
   stripped, the plugin never executes, tools stay ceiling-bound, and — critically — the tools operate
   in the worktree (`pwd` proves it), NOT the daemon's own repo. Spawn log: `workspace cwd=…/opencode-worktrees/<hash>, tools=read,write,…`.
 - **Per-channel skills** (51–56): **claude-only** — opencode has no `skillOverrides` equivalent, so a
-  workspace grant with skills declines on opencode.
+  workspace grant with skills declines on opencode. Making this work on opencode is tracked in
+  `docs/BACKLOG.md` (likely path: physically prune non-granted skills from the worktree).
 
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

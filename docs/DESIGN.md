@@ -387,6 +387,7 @@ paths instead.
    unit-pinned). Commits share the repo's ref store, so the auto-close branch-tip peek still detects
    them. Grants opencode can't express safely (`Skill`, scoped `Bash(git *)`, MCP, a non-empty
    per-channel skills allowlist) DECLINE explicitly at call time — never a silent tool-less run.
+   (Making per-channel skills work on opencode is deferred — see `docs/BACKLOG.md`.)
 
    **Verified-live opencode landmines** (against opencode CLI `1.17.18`; same discipline as the
    claude list): (a) two concurrent processes on one data dir fail with exit 1 `database is
