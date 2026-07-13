@@ -444,7 +444,14 @@ paths instead.
    (g) the default (agent-less) `opencode run` executes bash/read tools without prompting, and a
    project `opencode.json` in cwd overrides the per-call config — the daemon-authored
    `tools: {"*": false}` agent config PLUS the isolated git-repo cwd are together what hold the
-   tool-less trust boundary, verified live (no tool definitions offered, no tool events); (h) a
+   tool-less trust boundary, verified live (no tool definitions offered, no tool events); a
+   Bash-granted workspace turn is arbitrary shell, so both sibling-injection surfaces are re-guarded
+   FAIL-CLOSED every spawn — the `opencode-cwd` `.git` walk-up barrier is re-asserted/recreated
+   (`ensureToolLessBarrier`; a bare `.git` FILE doesn't count, so validity is
+   `rev-parse --is-inside-work-tree`) and the pinned `HOME`/`XDG_CONFIG_HOME` (`DATA_DIR/opencode-home`,
+   where opencode auto-executes `$HOME/.opencode/plugin`) is wiped AND re-verified empty
+   (`wipeHomeIso` throws on any residue, so a plugin made un-deletable via `chflags`/`chmod` can't
+   survive the wipe and auto-execute); (h) a
    TOP-LEVEL `permission.skill` map validates but does NOT enforce — the compiled permission list
    is evaluated last-match-wins and a system-appended trailing `skill/*/allow` rule lands after
    top-level config rules (a wildcard-denied skill ran anyway) — only AGENT-level placement

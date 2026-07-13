@@ -73,10 +73,12 @@ import {
   buildWorkspaceConfigJson,
   mapWorkspaceTools,
   prepareWorktree,
+  runGit,
   stripConfigEntries,
   validateWorkspaceRoot,
   worktreeKey,
 } from "./opencode-workspace.ts";
+import { errMessage } from "../log.ts";
 import type { Logger } from "../log.ts";
 
 /** The primary agent every call runs as; defined fresh in each per-call config file. */
@@ -469,6 +471,66 @@ export class OpencodeBackend implements Backend {
     return { ok: true };
   }
 
+  /**
+   * Re-assert the tool-less cwd's `.git` isolation barrier and RECREATE it if missing/broken —
+   * every spawn, not just at construction. A Bash-granted workspace turn is arbitrary shell and can
+   * `rm -rf $DATA_DIR/opencode-cwd/.git` (a sibling of its worktree) and plant an `opencode.json`
+   * in a PARENT on the walk-up path; without the barrier the next tool-less call in ANY channel
+   * walks up to that config, which OUTRANKS the per-call `tools:{"*":false}` — tools re-enabled on a
+   * supposedly tool-less call (finding #3). A bare `.git` FILE does NOT stop the walk-up (verified),
+   * so validity is `rev-parse --is-inside-work-tree`, not mere existence. Fail CLOSED (return false →
+   * the caller throws) if the barrier can't be restored — better a declined tool-less call than one
+   * that silently regains tools. Serialized with every other call, so no TOCTOU with a live spawn. */
+  private async ensureToolLessBarrier(): Promise<boolean> {
+    const valid = async (): Promise<boolean> =>
+      existsSync(join(this.defaultCwd, ".git")) &&
+      (await runGit(this.defaultCwd, ["rev-parse", "--is-inside-work-tree"])).status === 0;
+    if (await valid()) return true;
+    // Broken or removed — clear any bogus `.git` (a planted FILE, or a half-deleted dir) and re-init.
+    try {
+      await rm(join(this.defaultCwd, ".git"), { recursive: true, force: true });
+    } catch {
+      /* re-init + the re-check below surface any real failure */
+    }
+    await runGit(this.defaultCwd, ["init", "-q"]);
+    return valid();
+  }
+
+  /**
+   * Wipe the pinned HOME/XDG_CONFIG_HOME dir before EVERY spawn AND verify it is actually empty,
+   * failing CLOSED if not (finding #2). opencode auto-executes `$HOME/.opencode/plugin` and
+   * `$XDG_CONFIG_HOME/opencode/plugin` at startup; a Bash-granted turn (which runs with
+   * HOME=homeIso) could plant one and make it un-deletable — `chflags uchg` the file or `chmod 000`
+   * a parent, both of which `rm` (even `force`) cannot clear non-root on darwin. The prior code
+   * swallowed that `rm` failure and spawned anyway, so the plugin auto-executed on the next call in
+   * any channel — persistent cross-channel code execution, exactly what the pinned HOME exists to
+   * prevent. Re-verifying empty (throw on residue OR on an unreadable dir) turns that silent escape
+   * into a loud, fail-closed decline. homeIso holds nothing legitimate (git identity via GIT_* env,
+   * auth/cache/state via XDG → realHome), so "empty" is the correct invariant. */
+  private async wipeHomeIso(): Promise<void> {
+    try {
+      await rm(this.homeIso, { recursive: true, force: true });
+    } catch {
+      /* verified below — a partial wipe is caught by the emptiness check and fails closed */
+    }
+    mkdirSync(this.homeIso, { recursive: true });
+    let residue: string[];
+    try {
+      residue = readdirSync(this.homeIso);
+    } catch (err) {
+      throw new BackendError(
+        `opencode isolated HOME could not be verified empty (${this.homeIso}): ${errMessage(err)} — ` +
+          "a leftover there could auto-execute a plugin; remove it and restart the daemon",
+      );
+    }
+    if (residue.length > 0) {
+      throw new BackendError(
+        `opencode isolated HOME (${this.homeIso}) could not be wiped before spawn (residual: ${residue.slice(0, 5).join(", ")}) — ` +
+          "a leftover plugin there would auto-execute; remove it and restart the daemon",
+      );
+    }
+  }
+
   private async runOne(args: {
     system: string;
     prompt: string;
@@ -532,6 +594,15 @@ export class OpencodeBackend implements Backend {
       // auto-execute on this and every future tool-less call across all channels. Fail-closed.
       const stripped = await stripConfigEntries(runCwd);
       if (!stripped.ok) throw new BackendError(`opencode run cwd could not be isolated: ${stripped.reason}`);
+      // AND re-assert the `.git` walk-up barrier every spawn (finding #3): the strip only cleans
+      // files INSIDE the cwd, but a Bash turn can delete the `.git` itself so opencode walks UP to a
+      // planted ancestor config that outranks the tool-less config. Recreate it, or fail closed.
+      if (!(await this.ensureToolLessBarrier())) {
+        throw new BackendError(
+          `opencode run cwd could not be isolated: the ${join(this.defaultCwd, ".git")} walk-up barrier is missing and could not be recreated ` +
+            "— an ancestor opencode.json could re-enable tools; check git and DATA_DIR permissions",
+        );
+      }
       configJson = buildOpencodeConfigJson({ system: args.system });
     }
 
@@ -560,22 +631,12 @@ export class OpencodeBackend implements Backend {
     writeFileSync(configPath, configJson);
     const argv = buildOpencodeArgv({ model: args.model, resumeId: args.session?.resumeId, files });
 
-    // Wipe the pinned HOME/XDG_CONFIG_HOME dir before EVERY spawn: a Bash-granted workspace turn
-    // (with HOME=homeIso) could have planted `$HOME/.opencode/plugin` or
-    // `$XDG_CONFIG_HOME/opencode/plugin` there last turn, which opencode auto-executes at startup.
-    // homeIso holds nothing legitimate (git identity is via GIT_* env, auth/cache/state via XDG →
-    // realHome), so wiping is safe and TOCTOU-free (calls are serialized; the wipe precedes spawn).
-    try {
-      await rm(this.homeIso, { recursive: true, force: true });
-    } catch {
-      /* recreated below; a spawn into a stale homeIso is still config-stripped by the wipe attempt */
-    }
-    mkdirSync(this.homeIso, { recursive: true });
     // Deliberate overrides on top of runCli's scrubbed base env (see buildOpencodeEnv): PWD pinned
     // to runCwd (opencode reads tool cwd from PWD, not getcwd()), HOME/XDG_CONFIG_HOME pinned to the
     // wiped homeIso (denies global-plugin injection), auth/cache/state kept at realHome, git
     // identity via GIT_*. runCli ALSO passes opts.cwd=runCwd for config discovery; the two cwd axes
-    // must agree, hence both = runCwd.
+    // must agree, hence both = runCwd. The homeIso wipe (fail-closed) happens inside the try below,
+    // just before the spawn, so a wipe failure still cleans up the per-call config file.
     const env = buildOpencodeEnv({
       runCwd,
       configPath,
@@ -601,6 +662,9 @@ export class OpencodeBackend implements Backend {
 
     let stdout: string;
     try {
+      // Fail-closed HOME wipe immediately before the spawn (inside the try so the finally still
+      // unlinks the per-call config on a wipe failure). Serialized with all calls → TOCTOU-free.
+      await this.wipeHomeIso();
       ({ stdout } = await runCli(this.bin, argv, {
         stdinData: args.prompt,
         cwd: runCwd,

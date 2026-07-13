@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, realpathSync, existsSync, mkdirSync, chmodSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -127,6 +127,77 @@ test("workspaceSessionCwd: returns the isolation-worktree path (so a DATA_DIR mo
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Security: the pinned-HOME wipe fails CLOSED, and the tool-less .git barrier
+// is re-asserted/recreated per spawn (findings #2 and #3).
+// ---------------------------------------------------------------------------
+
+test("wipeHomeIso: wipes a planted plugin dir and leaves the pinned HOME empty", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-wipe-ok-"));
+  try {
+    const backend = new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+    const homeIso = resolve(dataDir, "opencode-home");
+    // A Bash-granted turn ran with HOME=homeIso and planted an auto-executing plugin there.
+    mkdirSync(join(homeIso, ".opencode", "plugin"), { recursive: true });
+    writeFileSync(join(homeIso, ".opencode", "plugin", "pwn.ts"), "export default {}");
+    await (backend as unknown as { wipeHomeIso(): Promise<void> }).wipeHomeIso();
+    assert.equal(existsSync(join(homeIso, ".opencode")), false, "planted plugin wiped");
+    assert.equal(readdirSync(homeIso).length, 0, "pinned HOME is empty before the spawn");
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("wipeHomeIso: throws (fail CLOSED) when the pinned HOME can't be emptied — never spawns into a surviving plugin", async () => {
+  if (process.getuid?.() === 0) return; // root bypasses the perm barrier this test relies on
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-wipe-fail-"));
+  const homeIso = resolve(dataDir, "opencode-home");
+  try {
+    const backend = new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+    mkdirSync(join(homeIso, "residue"), { recursive: true });
+    writeFileSync(join(homeIso, "residue", "x"), "y");
+    // Simulate the attack: a leftover the wipe can't clear (here via an unreadable dir, standing in
+    // for `chflags uchg` / `chmod 000`). The prior code swallowed this and spawned anyway.
+    chmodSync(homeIso, 0o000);
+    await assert.rejects(
+      (backend as unknown as { wipeHomeIso(): Promise<void> }).wipeHomeIso(),
+      /could not be (wiped|verified)/,
+      "a non-empty pinned HOME must fail closed, not spawn",
+    );
+  } finally {
+    try {
+      chmodSync(homeIso, 0o755);
+    } catch {
+      /* best effort */
+    }
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ensureToolLessBarrier: recreates the .git walk-up barrier after a Bash turn deletes it, and replaces a bogus .git file", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-barrier-"));
+  try {
+    const backend = new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+    const cwd = backend.defaultCwd;
+    const ensure = (backend as unknown as { ensureToolLessBarrier(): Promise<boolean> }).ensureToolLessBarrier.bind(backend);
+    assert.equal(existsSync(join(cwd, ".git")), true, "constructor created the barrier");
+
+    // A Bash workspace turn did `rm -rf $DATA_DIR/opencode-cwd/.git` (a sibling of its worktree).
+    rmSync(join(cwd, ".git"), { recursive: true, force: true });
+    assert.equal(existsSync(join(cwd, ".git")), false);
+    assert.equal(await ensure(), true, "barrier recreated");
+    assert.equal(existsSync(join(cwd, ".git")), true);
+
+    // A planted bogus `.git` FILE does NOT stop opencode's walk-up (verified live) — it must be
+    // replaced with a real repo, not accepted on mere existence.
+    rmSync(join(cwd, ".git"), { recursive: true, force: true });
+    writeFileSync(join(cwd, ".git"), "gitdir: /somewhere/evil\n");
+    assert.equal(await ensure(), true, "bogus .git file replaced with a valid repo");
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
 

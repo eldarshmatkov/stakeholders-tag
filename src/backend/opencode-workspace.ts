@@ -290,6 +290,13 @@ function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<{ status:
   });
 }
 
+/** Exported alias of the internal git runner (GIT_*-scrubbed, hooks-off, timeout-bounded,
+ * process-group-killed, never throws). Lets the opencode backend re-assert the tool-less cwd's
+ * `.git` isolation barrier per spawn with the same safe subprocess discipline used here. */
+export function runGit(cwd: string, argv: string[], timeoutMs?: number): Promise<{ status: number; stdout: string; stderr: string }> {
+  return git(cwd, argv, timeoutMs);
+}
+
 /**
  * Remove every config/plugin entry from a run cwd, then assert none remain. Runs before EVERY spawn
  * — NOT only for worktrees but for the shared tool-less cwd too: a Bash-granted workspace turn is
