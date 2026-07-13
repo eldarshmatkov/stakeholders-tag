@@ -858,3 +858,41 @@ raw Mattermost REST state (`GET /api/v4/channels/{id}/posts`, `GET /api/v4/posts
 - Reply latency for simple Haiku turns: placeholder→patch gap generally 5-10s (from `edit_at - create_at` on individual posts); acceptable for a chat UX with a visible "thinking" indicator.
 - Scenario 10's screenshot (`s10.png`) captured mid-page-load (blank spinner) — not a product defect, just unlucky screenshot timing; the scenario is graded PASS from direct REST content instead.
 - No cleanup was performed on the `probe` test bot account or the `e2e-lab` channel — they're harmless local dev-stack fixtures.
+
+---
+
+# Run: 2026-07-14 — opencode regression sweep for the code-review-fix session
+
+Scope: verify the fixes made this session (all non-security code-review findings + the two
+security findings + second-round hardening) did not regress the **opencode / OpenAI** backend.
+Backend `opencode`, model `openai/gpt-5.4-mini`. Driven via REST (`e2e` scratchpad `mm.py`),
+graded from the bot's structured debug log + the `stakeholders.db` / worktree filesystem state.
+
+Environment note: two stale bot daemons were running on one `DATA_DIR` at the start (double-response
+race → intermittent Mattermost `duplicate threads_pkey` 500s + opencode `database is locked`). Killed
+both, ran a single daemon; the 500s then vanished (5/5 clean tool-less replies, no retry). Also
+disabled Mattermost `CollapsedThreads` (was `always_on`) to shrink the reply-thread write race.
+Neither is a product defect — the daemon's Mattermost client is unchanged this session.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| R1 | Tool-less opencode call (per-spawn `wipeHomeIso` + `ensureToolLessBarrier` on the hot path) | **PASS** | `@claude say PONG only` → `PONG` + footer `openai/gpt-5.4-mini · opencode`, 5/5 clean single-attempt after de-duping daemons. The two new security re-guards run on every tool-less spawn and don't break it. |
+| R2 | Workspace bind + real turn (async git rewrite, worktree, `env.PWD`, tools) | **PASS** | `workspace_set` bound `wsrepo` (log `op workspace_set: ok — … tools: Read, Bash, Edit, Write, Glob, Grep`); `@claude read calc.py …` → correctly `add`, `subtract`. Spawn log shows `workspace cwd=…/opencode-worktrees/cd9f7f0573aab00c`. |
+| R3 | `workspace_set` backend preflight declines (my new fix) | **PASS** | `wssub` (subdir): `⚠️ … cannot run this grant: … is a subdirectory of a git repository (pkg/ below its toplevel)`. `wsunborn` (no commits): `⚠️ … has no commits yet …`. Both `rejected` in the op log; neither persisted to `workspaces.json`. |
+| R4 | Data-loss fix (`skip-worktree` on committed strip entries) — finding #1 | **PASS** | ws-repo commits `AGENTS.md`/`opencode.json`/`.opencode`. Worktree: all three stripped from disk; `git status --porcelain` empty; `ls-files -v` shows `S` on all three; `git add -A` stages nothing. And the model's REAL commit `30d5a88` on `feat/multiply` = `calc.py \| 3 +++`, **1 file changed, 0 deletions**. |
+| R5 | Auto-close end-to-end (detection axis, candidate selection, propose, deterministic confirm) | **PASS** | task_create → (same thread) in_progress + branch commit → daemon `task 7b2ca960: proposed close to owner @eldar` + `✅ … looks done …@eldar reply confirm-close`. `eldar` `confirm-close` → `✅ Closed … marked done`, log `closed by owner confirmation`, **no backend spawn** for the token. Store: `status=done`, `close_pending_at=NULL`. Also confirms workspace `session=resume` (my session-cwd fix — no foreign-cwd hang). |
+| R6 | Attachments in a Read-less opencode workspace channel (`-f`, not a Read grant) — finding #12 | **PASS** | ws2 bound with `[Bash,Write,Edit,Glob,Grep]` (no Read). Uploaded `secret.txt` (codename `BLUEBERRY-42`); `@claude what is the codename?` → `BLUEBERRY-42`. Spawn log: `tools=bash,write,edit,glob,grep, attaching 1 file(s)` — delivered via `-f` with no Read grant. |
+| S3 | Security fix #3 live (tool-less `.git` walk-up barrier re-asserted per spawn) | **PASS** | `rm -rf data/opencode-cwd/.git` (simulating a Bash turn) → next tool-less call replied `READY` and `data/opencode-cwd/.git` was recreated + valid (`rev-parse --is-inside-work-tree` = true). |
+
+**7/7 PASS.** Full-run error scan of the daemon log (excluding the known Mattermost env-500) is
+clean: no `ERROR`, `TypeError`, `database is locked`, or unexpected `SessionResumeError`.
+
+Security fix #2 (fail-closed `wipeHomeIso`) is covered by unit tests (planting an un-deletable
+residue requires `chflags`/`chmod` and would wedge the shared HOME); not driven live to avoid
+leaving the dev stack in a fail-closed state. The claude backend was **not** tested (out of scope
+per the request — opencode/OpenAI only).
+
+## Environment
+- Commits under test: `3ba8577` (non-security fixes + hardening) + `d68942e` (security fixes)
+- Backend `opencode`, model `openai/gpt-5.4-mini`; team `main`; fresh channels `rx-toolless/ws/ws2/set-*`
+- Workspace roots (this session's scratchpad): `wsrepo` (toplevel, valid), `wssub` (subdir → decline), `wsunborn` (no commits → decline)
