@@ -58,7 +58,7 @@ public docs:
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `yarn admin` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
-| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"). **claude backend only** — the opencode backend declines workspace calls explicitly (its config model can't isolate a bound repo's own opencode config/plugins from the tool ceiling) | ➕ extension beyond Claude Tag parity |
+| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"; claude backend only). Both backends run workspaces — the opencode backend via physical repo isolation (a stripped git worktree of the bound repo, `env.PWD` pinned to it), declining `Skill`/scoped-`Bash`/MCP grants it can't express safely | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
@@ -138,11 +138,12 @@ never added to (a confused-deputy leak this project's own adversarial security r
 DMs are excluded entirely, even by raw id, so a DM's content can never be pulled into an unrelated
 channel's context. Once a channel has an active
 workspace grant, tool-enabled runs apply to **any member's message there**, not just the admin's —
-admins gate the setup, not each individual turn. On the claude backend (the only one that runs
-workspaces) those calls run with `--setting-sources project` + `--permission-mode dontAsk`, so the
-bot host's own personal Claude config never leaks in and anything outside the granted tools is
-denied without ever prompting or hanging. (The opencode backend declines workspace calls — see
-"Backends".)
+admins gate the setup, not each individual turn. On the claude backend those calls run with
+`--setting-sources project` + `--permission-mode dontAsk`, so the bot host's own personal Claude
+config never leaks in and anything outside the granted tools is denied without ever prompting or
+hanging. The opencode backend runs workspaces too, via physical repo isolation — a stripped git
+worktree of the bound repo with `env.PWD` pinned to it — declining only the grants it can't express
+safely (`Skill`/scoped-`Bash`/MCP); see "Backends".
 
 ### Per-channel skills (`workspace_set` `skills` allowlist)
 
@@ -369,16 +370,23 @@ paths instead.
    `{file:~/.ssh/id_rsa}` would exfiltrate a host file into a reply. Ordinary JSON braces in the
    schema examples are untouched.
 
-   **Why no opencode workspaces**: opencode discovers and DEEP-MERGES a project `opencode.json` /
-   `.opencode/` (and auto-loads `.opencode/plugin/*.ts`) by walking up from the run cwd to the
-   nearest git root, and project config **outranks** the daemon's `OPENCODE_CONFIG` (verified live
-   1.17.18 — neither `--pure` nor `XDG_CONFIG_HOME` disables it). Running real tools in a
-   channel-bound repo would therefore let the repo's own committed config — or a file a
-   Write-granted model plants mid-session — re-enable denied tools or execute plugin code past the
-   operator ceiling. The claude backend's ceiling lives on the argv (`--tools`/`--allowedTools`,
-   which project settings can't widen); opencode has no argv-level equivalent, so securing
-   workspaces would need physical repo isolation (a config/plugin-free worktree) — out of scope.
-   The channel declines explicitly rather than silently running tool-less.
+   **opencode workspaces via physical repo isolation** (`src/backend/opencode-workspace.ts`):
+   opencode discovers and DEEP-MERGES a project `opencode.json` / `.opencode/` (and auto-loads
+   `.opencode/plugin/*.ts`) by walking up from the run cwd to the nearest git root, and project
+   config **outranks** the daemon's `OPENCODE_CONFIG` (verified live 1.17.18 — neither `--pure` nor
+   `XDG_CONFIG_HOME` disables it). The claude backend's ceiling lives on the argv
+   (`--tools`/`--allowedTools`, which project settings can't widen); opencode has no argv-level
+   equivalent. So each opencode workspace call runs in a **stripped git worktree** of the bound repo
+   (`DATA_DIR/opencode-worktrees/<hash>`, detached at HEAD, reused per repo): its own `.git` stops
+   opencode's config walk-up (verified even nested inside another git repo), and
+   `opencode.json`/`opencode.jsonc`/`.opencode`/`AGENTS.md` are removed and re-verified before every
+   spawn — so no committed-or-planted config re-enables tools and no plugin auto-executes. A second
+   axis matters: opencode resolves TOOL file operations from the **`PWD` env var**, not `getcwd()`
+   (verified live — a bound channel's `git checkout -b`/commit escaped to the daemon's own repo
+   before this was found), so every spawn pins `env.PWD` to the worktree (`buildOpencodeEnv`,
+   unit-pinned). Commits share the repo's ref store, so the auto-close branch-tip peek still detects
+   them. Grants opencode can't express safely (`Skill`, scoped `Bash(git *)`, MCP, a non-empty
+   per-channel skills allowlist) DECLINE explicitly at call time — never a silent tool-less run.
 
    **Verified-live opencode landmines** (against opencode CLI `1.17.18`; same discipline as the
    claude list): (a) two concurrent processes on one data dir fail with exit 1 `database is

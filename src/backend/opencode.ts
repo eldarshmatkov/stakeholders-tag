@@ -18,12 +18,19 @@
 //     1.17.18 — `--pure` and XDG_CONFIG_HOME do NOT disable this). So running in a
 //     directory whose repo ships (or whose Write-granted model plants) an
 //     opencode.json can re-enable denied tools and run arbitrary plugin code —
-//     defeating the ceiling. Two consequences, both enforced here:
+//     defeating the ceiling. Two consequences:
 //       (a) defaultCwd is an isolated git repo (a real `.git` STOPS the walk-up,
 //           verified) so no ancestor project config leaks into tool-less calls;
-//       (b) WORKSPACE (tool-using) channels are DECLINED on this backend — securing
-//           them needs physical repo isolation (a config/plugin-free worktree),
-//           out of scope. Declining is explicit, never a silent tool-less downgrade.
+//       (b) WORKSPACE (tool-using) channels run in a stripped, isolated git WORKTREE
+//           of the bound repo (backend/opencode-workspace.ts) — the worktree's own
+//           `.git` stops the walk-up and the config/plugin files are removed, so the
+//           per-call config is authoritative and no plugin auto-executes.
+//   - opencode resolves TOOL file operations from the `PWD` ENV VAR, not getcwd()
+//     (verified live 1.17.18): spawn({cwd}) chdir's the child but leaves PWD
+//     inherited from the daemon (its repo root), so a workspace's write/bash/git
+//     tools would operate on the DAEMON'S OWN repo unless PWD is set. Every spawn
+//     therefore sets env.PWD to the run cwd (worktree for workspaces, defaultCwd
+//     otherwise). Config DISCOVERY still follows the spawn cwd, so both must match.
 //   - opencode INTERPOLATES `{file:/path}` and `{env:VAR}` tokens inside an agent
 //     `prompt` (verified live). The system prompt carries chat-settable memory /
 //     task / question text, so it is neutralized (neutralizeConfigInterpolation)
@@ -49,7 +56,8 @@
 //     event stream (every event carries `sessionID`), returned to bot.ts via
 //     BackendResult.sessionId. SessionSpec.createId is deliberately unused.
 
-import { mkdirSync, readdirSync, writeFileSync, unlinkSync, statSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync, unlinkSync, statSync, existsSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -59,6 +67,7 @@ import { runCli } from "./subprocess.ts";
 import { KeyedQueue } from "../queue.ts";
 import { isWriteLeftover } from "../attachments.ts";
 import { ATTACHED_FILES_HINT } from "../prompt.ts";
+import { buildWorkspaceConfigJson, mapWorkspaceTools, prepareWorktree, stripConfigEntries } from "./opencode-workspace.ts";
 import type { Logger } from "../log.ts";
 
 /** The primary agent every call runs as; defined fresh in each per-call config file. */
@@ -223,6 +232,50 @@ export function buildOpencodeArgv(args: { model: string; resumeId?: string; file
   return argv;
 }
 
+/**
+ * The deliberate env overrides layered on top of runCli's scrubbed base env. Pure/exported so the
+ * security-critical pins are unit-testable.
+ *   - `PWD` MUST equal the run cwd: opencode resolves TOOL file operations from PWD (not getcwd()),
+ *     and Node's spawn({cwd}) leaves PWD inherited from the daemon — without this a workspace's
+ *     write/bash/git tools escape to the daemon's own repo (verified live).
+ *   - `HOME` and `XDG_CONFIG_HOME` are pinned to `homeIso`, a daemon-controlled dir wiped before
+ *     every spawn: opencode ALSO auto-executes plugins from `$HOME/.opencode/plugin` and
+ *     `$XDG_CONFIG_HOME/opencode/plugin` and merges their config (verified live — a Bash-granted
+ *     workspace turn could otherwise plant one in the daemon's real home and get PERSISTENT,
+ *     cross-channel code execution / tool re-enablement on every later call). Auth/cache/state stay
+ *     at the REAL locations (opencode does NOT read plugins from the data dir — verified), so auth
+ *     keeps working: XDG_DATA_HOME = the operator's data dir if set, else `<realHome>/.local/share`;
+ *     cache/state come off `realHome`.
+ *   - `GIT_*` identity: the pinned empty HOME has no `~/.gitconfig`, so a workspace repo lacking
+ *     local git config couldn't commit; supply a daemon identity via env (git precedence: env >
+ *     config) so the model's commits succeed. (opencode-workspace.ts's own git() strips GIT_* for
+ *     the daemon's worktree bookkeeping; this is the MODEL's bash-tool git, a separate process.)
+ */
+export function buildOpencodeEnv(args: {
+  runCwd: string;
+  configPath: string;
+  homeIso: string;
+  realHome: string;
+  opencodeDataDir?: string;
+}): NodeJS.ProcessEnv {
+  const dataHome = args.opencodeDataDir !== undefined && args.opencodeDataDir !== "" ? args.opencodeDataDir : join(args.realHome, ".local", "share");
+  const env: NodeJS.ProcessEnv = {
+    OPENCODE_CONFIG: args.configPath,
+    PWD: args.runCwd,
+    HOME: args.homeIso,
+    XDG_CONFIG_HOME: args.homeIso,
+    XDG_DATA_HOME: dataHome,
+    XDG_CACHE_HOME: join(args.realHome, ".cache"),
+    XDG_STATE_HOME: join(args.realHome, ".local", "state"),
+    GIT_AUTHOR_NAME: "Stakeholders Tag",
+    GIT_AUTHOR_EMAIL: "stakeholders-tag@localhost",
+    GIT_COMMITTER_NAME: "Stakeholders Tag",
+    GIT_COMMITTER_EMAIL: "stakeholders-tag@localhost",
+  };
+  if (args.opencodeDataDir !== undefined && args.opencodeDataDir !== "") env.OPENCODE_DATA_DIR = args.opencodeDataDir;
+  return env;
+}
+
 /** The thread's downloaded attachments as absolute paths. Excludes only genuine crashed-write
  * leftovers via the shared `isWriteLeftover` rule (a user file named `report.tmp` is KEPT).
  * Sorted for deterministic argv. */
@@ -237,7 +290,13 @@ export class OpencodeBackend implements Backend {
   name = "opencode";
   supportsSessions = true;
   supportsAttachments = true;
-  supportsWorkspaces = false;
+  // Workspace (tool-using) channels ARE supported, via physical repo isolation: every workspace
+  // call runs in a stripped git worktree of the bound repo (config discovery) with env.PWD set to
+  // that worktree (tool file operations), so opencode's project-config walk-up, plugin auto-exec,
+  // and PWD-based tool cwd all stay confined to the worktree (see backend/opencode-workspace.ts). A
+  // grant opencode can't express safely (Skill / scoped Bash / MCP) or a non-git root DECLINES the
+  // call explicitly at runtime — never a silent tool-less downgrade.
+  supportsWorkspaces = true;
   /** Attachments are PUSHED as message files (-f), not offered via a Read grant — the hint the
    * prompt builders append must not promise a Read tool this backend never grants. */
   attachmentsHint = ATTACHED_FILES_HINT;
@@ -248,6 +307,18 @@ export class OpencodeBackend implements Backend {
   private bin: string;
   private opencodeDataDir?: string;
   private configDir: string;
+  /** Parent dir for per-repo isolated workspace worktrees (see backend/opencode-workspace.ts).
+   * Under DATA_DIR, which is typically inside a git repo — but each worktree's own `.git` stops
+   * opencode's config walk-up there, verified even when nested inside another repo. */
+  private worktreesDir: string;
+  /** Daemon-controlled HOME/XDG_CONFIG_HOME for every spawn, wiped empty before each call.
+   * opencode auto-executes plugins from `$HOME/.opencode/plugin` + `$XDG_CONFIG_HOME/opencode/plugin`;
+   * pinning both here (with auth/cache/state kept at realHome) denies a Bash-granted turn a
+   * persistent, cross-channel global-config/plugin injection point. */
+  private homeIso: string;
+  /** The daemon's real HOME at construction — auth/cache/state are resolved off it (opencode does
+   * NOT read plugins from the data dir, verified, so keeping auth there is safe). */
+  private realHome: string;
   private log: Logger;
   /** Serializes EVERY call: concurrent opencode processes fail on the shared SQLite store
    * ("database is locked", verified live). One key = one global chain. */
@@ -285,6 +356,9 @@ export class OpencodeBackend implements Backend {
     }
     // Per-call OPENCODE_CONFIG files live here (each carries that call's system prompt). They are
     // deleted after every call; sweep leftovers from crashes at startup so the dir cannot grow.
+    this.worktreesDir = resolve(join(args.dataDir, "opencode-worktrees"));
+    this.homeIso = resolve(join(args.dataDir, "opencode-home"));
+    this.realHome = process.env.HOME !== undefined && process.env.HOME !== "" ? process.env.HOME : homedir();
     this.configDir = resolve(join(args.dataDir, "opencode-configs"));
     mkdirSync(this.configDir, { recursive: true });
     for (const name of readdirSync(this.configDir)) {
@@ -306,25 +380,6 @@ export class OpencodeBackend implements Backend {
     session?: SessionSpec;
     attachmentsDir?: string;
   }): Promise<BackendResult> {
-    // Workspace (tool-using) channels are declined on this backend. opencode auto-discovers and
-    // MERGES a project opencode.json / .opencode/plugin from the run cwd OVER our per-call config
-    // (verified live; no flag disables it), so running real tools in a channel-bound repo whose
-    // content a Write-granted model can mutate would let it re-enable denied tools or execute
-    // plugin code past the operator ceiling. Securing that needs physical repo isolation (a
-    // config/plugin-free worktree) — out of scope. Decline EXPLICITLY, never a silent tool-less
-    // downgrade (F1) — same posture as the pre-parity behavior.
-    if (args.workspace !== undefined) {
-      // Reached only when a channel was bound while on the claude backend and BACKEND later
-      // switched to opencode (workspace_set is rejected up front on opencode — see ops.ts). Name
-      // the CLI recovery: workspace_clear is a chat op, but every turn here declines before ops
-      // enact, so it can't be chat-cleared.
-      throw new BackendError(
-        "this channel has a workspace configured, but the opencode backend does not support " +
-          "workspace-enabled (tool-using) channels — its config model cannot isolate the bound " +
-          "repo's own opencode config/plugins from the tool ceiling. Run " +
-          "`yarn admin clear-channel-workspace <channelId>` or switch BACKEND to claude",
-      );
-    }
     // opencode models are "provider/model" ids. Anything else (e.g. a bare Claude model id from a
     // thread override) is not available here — decline explicitly, never substitute (F1).
     if (!args.model.includes("/")) {
@@ -346,9 +401,41 @@ export class OpencodeBackend implements Backend {
     prompt: string;
     model: string;
     timeoutSec: number;
+    workspace?: WorkspaceInvocation;
     session?: SessionSpec;
     attachmentsDir?: string;
   }): Promise<BackendResult> {
+    // Workspace (tool-using) turn: map the operator-validated grant to opencode tools (declining
+    // anything opencode can't express safely — Skill/scoped-Bash/MCP), then run in a stripped,
+    // isolated git worktree of the bound repo so no project config/plugin escapes the ceiling. Both
+    // failures throw an explicit BackendError (→ error reply), never a silent tool-less run.
+    let configJson: string;
+    let runCwd: string;
+    let workspaceNote = "";
+    if (args.workspace !== undefined) {
+      const mapped = mapWorkspaceTools(args.workspace);
+      if (!mapped.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${mapped.reason}`);
+      const wt = prepareWorktree({ repoRoot: args.workspace.cwd, worktreesDir: this.worktreesDir });
+      if (!wt.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${wt.reason}`);
+      runCwd = wt.cwd;
+      configJson = buildWorkspaceConfigJson({
+        agent: OPENCODE_AGENT,
+        system: args.system,
+        config: mapped.config,
+        neutralize: neutralizeConfigInterpolation,
+      });
+      workspaceNote = `, workspace cwd=${runCwd}, tools=${Object.keys(mapped.config.toolMap).filter((t) => t !== "*").join(",") || "none"}`;
+    } else {
+      runCwd = this.defaultCwd;
+      // Strip the shared tool-less cwd on EVERY spawn, not just at construction: a Bash-granted
+      // workspace turn (running in a sibling worktree under DATA_DIR) is arbitrary shell and can
+      // plant an opencode.json / .opencode/plugin here that would OUTRANK our tools:{"*":false} or
+      // auto-execute on this and every future tool-less call across all channels. Fail-closed.
+      const stripped = stripConfigEntries(runCwd);
+      if (!stripped.ok) throw new BackendError(`opencode run cwd could not be isolated: ${stripped.reason}`);
+      configJson = buildOpencodeConfigJson({ system: args.system });
+    }
+
     const allFiles = args.attachmentsDir !== undefined ? listAttachmentFiles(args.attachmentsDir) : [];
     const seen = args.session?.resumeId !== undefined ? this.attached.get(args.session.resumeId) : undefined;
     const files = seen === undefined ? allFiles : allFiles.filter((f) => !seen.has(f));
@@ -371,17 +458,32 @@ export class OpencodeBackend implements Backend {
     }
 
     const configPath = join(this.configDir, `${randomUUID()}.json`);
-    writeFileSync(configPath, buildOpencodeConfigJson({ system: args.system }));
+    writeFileSync(configPath, configJson);
     const argv = buildOpencodeArgv({ model: args.model, resumeId: args.session?.resumeId, files });
 
-    // Deliberate overrides on top of the scrubbed env: OPENCODE_CONFIG is OURS for this call, and
-    // the operator's OPENCODE_DATA_DIR (a .env-sourced, hence scrubbed, key) is re-injected so the
-    // CLI's own auth/session storage stays where the operator put it.
-    const env: NodeJS.ProcessEnv = { OPENCODE_CONFIG: configPath };
-    if (this.opencodeDataDir !== undefined && this.opencodeDataDir !== "") {
-      env.OPENCODE_DATA_DIR = this.opencodeDataDir;
-      env.XDG_DATA_HOME = this.opencodeDataDir;
+    // Wipe the pinned HOME/XDG_CONFIG_HOME dir before EVERY spawn: a Bash-granted workspace turn
+    // (with HOME=homeIso) could have planted `$HOME/.opencode/plugin` or
+    // `$XDG_CONFIG_HOME/opencode/plugin` there last turn, which opencode auto-executes at startup.
+    // homeIso holds nothing legitimate (git identity is via GIT_* env, auth/cache/state via XDG →
+    // realHome), so wiping is safe and TOCTOU-free (calls are serialized; the wipe precedes spawn).
+    try {
+      rmSync(this.homeIso, { recursive: true, force: true });
+    } catch {
+      /* recreated below; a spawn into a stale homeIso is still config-stripped by the wipe attempt */
     }
+    mkdirSync(this.homeIso, { recursive: true });
+    // Deliberate overrides on top of runCli's scrubbed base env (see buildOpencodeEnv): PWD pinned
+    // to runCwd (opencode reads tool cwd from PWD, not getcwd()), HOME/XDG_CONFIG_HOME pinned to the
+    // wiped homeIso (denies global-plugin injection), auth/cache/state kept at realHome, git
+    // identity via GIT_*. runCli ALSO passes opts.cwd=runCwd for config discovery; the two cwd axes
+    // must agree, hence both = runCwd.
+    const env = buildOpencodeEnv({
+      runCwd,
+      configPath,
+      homeIso: this.homeIso,
+      realHome: this.realHome,
+      opencodeDataDir: this.opencodeDataDir,
+    });
 
     const sessionNote =
       args.session?.resumeId !== undefined
@@ -390,7 +492,7 @@ export class OpencodeBackend implements Backend {
           ? ", session=new:(cli-minted)"
           : "";
     this.log.debug(
-      `opencode backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s${sessionNote}` +
+      `opencode backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s${sessionNote}${workspaceNote}` +
         (files.length > 0 ? `, attaching ${files.length} file(s)` : "") +
         ")",
     );
@@ -399,7 +501,7 @@ export class OpencodeBackend implements Backend {
     try {
       ({ stdout } = await runCli(this.bin, argv, {
         stdinData: args.prompt,
-        cwd: this.defaultCwd,
+        cwd: runCwd,
         env,
         timeoutSec: args.timeoutSec,
         name: "opencode",

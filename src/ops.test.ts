@@ -239,9 +239,11 @@ const FULL_CEILING: WorkspaceCeiling = {
   allowedSkills: [],
 };
 
-test("workspace_set: rejected up front on a backend that can't run workspaces (opencode), nothing persisted", async () => {
-  // Even a real admin can't bind a workspace on opencode — it would wedge the channel (every later
-  // turn declines at the backend, including the workspace_clear op that would undo it).
+test("workspace_set: rejected up front on a backend that can't run workspaces, nothing persisted", async () => {
+  // Guard for any backend whose supportsWorkspaces is false: binding would wedge the channel (every
+  // later turn declines at the backend, including the workspace_clear op that would undo it). Both
+  // shipped backends now support workspaces (claude natively, opencode via worktree+PWD isolation),
+  // so this exercises the guard with a synthetic backendSupportsWorkspaces=false.
   const { ctx, dir } = makeCtx({
     requesterId: "admin1",
     mm: fakeMm({ users: [ADMIN_USER] }),

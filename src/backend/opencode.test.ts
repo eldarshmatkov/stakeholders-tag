@@ -12,6 +12,7 @@ import {
   isOpencodeSessionShapedError,
   buildOpencodeConfigJson,
   buildOpencodeArgv,
+  buildOpencodeEnv,
   listAttachmentFiles,
 } from "./opencode.ts";
 
@@ -29,6 +30,48 @@ const EVENT = (text: string, ses = "ses_0a4346fb0ffeHPiVa6gbopKTFv"): string =>
     sessionID: ses,
     part: { id: "prt_1", messageID: "msg_1", sessionID: ses, type: "text", text },
   });
+
+// ---------------------------------------------------------------------------
+// buildOpencodeEnv — the PWD pin (security-critical: opencode reads tool cwd from PWD)
+// ---------------------------------------------------------------------------
+
+test("buildOpencodeEnv: pins PWD, HOME, and XDG_CONFIG_HOME; auth/cache/state track realHome", () => {
+  const env = buildOpencodeEnv({
+    runCwd: "/data/opencode-worktrees/abc",
+    configPath: "/cfg/x.json",
+    homeIso: "/data/opencode-home",
+    realHome: "/Users/bot",
+  });
+  // PWD MUST equal runCwd — opencode resolves tool file ops from PWD, not getcwd().
+  assert.equal(env.PWD, "/data/opencode-worktrees/abc");
+  assert.equal(env.OPENCODE_CONFIG, "/cfg/x.json");
+  // HOME + XDG_CONFIG_HOME pinned to the wiped homeIso — denies global-plugin/config injection.
+  assert.equal(env.HOME, "/data/opencode-home");
+  assert.equal(env.XDG_CONFIG_HOME, "/data/opencode-home");
+  // auth/cache/state stay at realHome so opencode keeps working (it does NOT read plugins from data).
+  assert.equal(env.XDG_DATA_HOME, "/Users/bot/.local/share");
+  assert.equal(env.XDG_CACHE_HOME, "/Users/bot/.cache");
+  assert.equal(env.XDG_STATE_HOME, "/Users/bot/.local/state");
+  // git identity via env so a pinned empty HOME (no ~/.gitconfig) can still commit.
+  assert.equal(env.GIT_AUTHOR_EMAIL, "stakeholders-tag@localhost");
+  assert.equal(env.OPENCODE_DATA_DIR, undefined);
+});
+
+test("buildOpencodeEnv: operator data dir overrides XDG_DATA_HOME, still pins HOME to homeIso", () => {
+  const env = buildOpencodeEnv({
+    runCwd: "/cwd",
+    configPath: "/c.json",
+    homeIso: "/data/opencode-home",
+    realHome: "/Users/bot",
+    opencodeDataDir: "/opt/oc",
+  });
+  assert.equal(env.PWD, "/cwd");
+  assert.equal(env.HOME, "/data/opencode-home");
+  assert.equal(env.OPENCODE_DATA_DIR, "/opt/oc");
+  assert.equal(env.XDG_DATA_HOME, "/opt/oc");
+  // cache/state still off realHome even when the data dir is redirected
+  assert.equal(env.XDG_CACHE_HOME, "/Users/bot/.cache");
+});
 
 // ---------------------------------------------------------------------------
 // Prompt-interpolation neutralization (verified-live trust boundary)

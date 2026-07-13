@@ -358,6 +358,13 @@ export function buildSystemPrompt(args: SystemPromptArgs): string {
         (args.currentWorkspace === undefined
           ? "This channel currently has no workspace bound (safe, tool-less mode)."
           : `This channel is bound to root "${args.currentWorkspace.rootName}" — tools [${args.currentWorkspace.tools.join(", ") || "none"}], MCP servers [${args.currentWorkspace.mcpServers.join(", ") || "none"}].` +
+            // When tools ARE granted this turn, tell the model to actually USE them. The rest of the
+            // prompt is written for the tool-less JSON-only mode, so without this a weaker model can
+            // answer "I can't access files" or narrate un-executed work instead of invoking its
+            // tools. Harmless for tool-native Claude Code; decisive for opencode's smaller models.
+            (args.currentWorkspace.tools.length > 0
+              ? ` You have these tools available THIS turn — actually invoke them to read, search, and modify the real files in the workspace before answering; never guess a file's contents or say you lack access when a tool would find it. Perform EVERY step of the task with a real tool call: do NOT claim you created a file, ran a command, or made a git commit unless you actually executed it via a tool this turn — no narrating results you did not produce. Only after the work is genuinely done, return your final answer as the JSON {reply, ops}.`
+              : "") +
             (() => {
               const skills = args.workspaceSkills ?? [];
               if (skills.length === 0) return "";

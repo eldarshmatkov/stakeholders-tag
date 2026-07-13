@@ -205,11 +205,17 @@ behaviors are graded through these analogues:
   `attaching` in the spawn log for attachment-free threads"; resumed turns must NOT re-attach
   already-delivered files (dedup, log shows no `attaching` on an unchanged delta turn). Images
   verified via `-f`; PDF rendering on OpenAI models is untested.
-- **Workspaces** (18–25, 43–50, 70–74) and **per-channel skills** (51–56): **claude-only** — the
-  opencode backend DECLINES every workspace (tool-using) call explicitly (a channel with a grant
-  errors on this backend), because opencode's project-config auto-merge can't be isolated from the
-  bound repo. The only opencode workspace assertion is that decline; the tool-execution scenarios
-  are out of scope on opencode.
+- **Workspaces** (18–25, 43–50, 70–74): **now supported on opencode** via physical repo isolation —
+  each call runs in a stripped git worktree of the bound repo with `env.PWD` pinned to it (see
+  `src/backend/opencode-workspace.ts`). The workspace root must be a **git repo** (opencode needs one
+  to isolate; a non-git root declines with an explicit hint). Grants opencode can't express safely —
+  `Skill`, scoped `Bash(git *)`, MCP servers, a non-empty per-channel skills allowlist — DECLINE at
+  call time, so set `WORKSPACE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep` (no `Skill`). Adversarial
+  checks (a bound repo that commits a pwning `opencode.json` + `.opencode/plugin`): the worktree is
+  stripped, the plugin never executes, tools stay ceiling-bound, and — critically — the tools operate
+  in the worktree (`pwd` proves it), NOT the daemon's own repo. Spawn log: `workspace cwd=…/opencode-worktrees/<hash>, tools=read,write,…`.
+- **Per-channel skills** (51–56): **claude-only** — opencode has no `skillOverrides` equivalent, so a
+  workspace grant with skills declines on opencode.
 
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.
