@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildSystemPrompt, formatTranscript, RESPONSE_SCHEMA, appendExternalChannelContext } from "./prompt.ts";
+import {
+  ATTACHMENTS_HINT,
+  buildSystemPrompt,
+  buildSessionDeltaPrompt,
+  buildUserPrompt,
+  formatTranscript,
+  RESPONSE_SCHEMA,
+  appendExternalChannelContext,
+} from "./prompt.ts";
 import type { MmPost } from "./mattermost.ts";
 
 const BASE_PROMPT_ARGS = {
@@ -61,25 +69,150 @@ test("formatTranscript: unresolved user falls back to unknown-user", () => {
   assert.equal(out, "[@unknown-user]: boo");
 });
 
-test("RESPONSE_SCHEMA: requires reply, ops covers all 11 op kinds", () => {
+test("RESPONSE_SCHEMA: requires reply, ops covers all 18 op kinds", () => {
   assert.deepEqual(RESPONSE_SCHEMA.required, ["reply"]);
   const props = RESPONSE_SCHEMA.properties as Record<string, { items?: { anyOf?: unknown[] } }>;
   const kinds = (props.ops.items?.anyOf ?? []).map(
     (s) => ((s as { properties: { op: { const: string } } }).properties.op.const),
   );
   assert.deepEqual(kinds.sort(), [
+    "ask_stakeholders",
     "memory_add",
     "memory_remove",
+    "questions_override",
     "quiet_mode",
     "read_channel",
+    "record_answer",
+    "role_remove",
+    "role_set",
     "routine_create",
     "routine_delete",
     "routine_set_enabled",
     "set_channel_default_model",
     "set_thread_model",
+    "task_create",
+    "task_update",
     "workspace_clear",
     "workspace_set",
   ]);
+});
+
+test("buildSystemPrompt: project sections render for team channels and are absent in DMs", () => {
+  const noProject = buildSystemPrompt(BASE_PROMPT_ARGS);
+  assert.ok(!noProject.includes("## Stakeholder roles"));
+  assert.ok(!noProject.includes("## Project tasks"));
+
+  const withProject = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    project: {
+      stakeholderRoles: [
+        { teamId: "t1", userId: "u1", username: "marta", role: "design", createdAt: 0 },
+        { teamId: "t1", userId: "u3", username: "sofia", role: "design", createdAt: 0 },
+        { teamId: "t1", userId: "u2", username: "eldar", role: "product", createdAt: 0 },
+      ],
+      roleDescriptions: { design: "owns UI/UX and interface copy" },
+      tasks: [
+        {
+          id: "t-1",
+          teamId: "t1",
+          title: "Auth rework",
+          detail: "JWT to sessions",
+          status: "in_progress",
+          position: 1,
+          dependsOn: [],
+          channelId: "c1",
+          rootId: "",
+          createdBy: "u2",
+          createdByUsername: "eldar",
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        {
+          id: "t-2",
+          teamId: "t1",
+          title: "Payments",
+          detail: "",
+          status: "todo",
+          position: 2,
+          dependsOn: ["t-1"],
+          channelId: "c1",
+          rootId: "",
+          createdBy: "u2",
+          createdByUsername: "eldar",
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
+      pendingQuestions: [
+        {
+          id: "q-1",
+          teamId: "t1",
+          channelId: "c1",
+          rootId: "r1",
+          role: "design",
+          question: "Modal or inline?",
+          askedBy: "u2",
+          askedByUsername: "eldar",
+          holders: ["marta"],
+          status: "pending",
+          createdAt: 0,
+        },
+      ],
+      pendingElsewhere: 2,
+      recentDecisions: [
+        {
+          id: "q-0",
+          teamId: "t1",
+          channelId: "c1",
+          rootId: "r0",
+          role: "backend",
+          question: "Extend the endpoint?",
+          askedBy: "u2",
+          askedByUsername: "eldar",
+          holders: ["dev"],
+          status: "answered",
+          answer: "Yes, extend it.",
+          answeredBy: "u9",
+          answeredByUsername: "ivan",
+          createdAt: 0,
+          answeredAt: 1,
+        },
+      ],
+    },
+  });
+  assert.match(withProject, /## Stakeholder roles/);
+  assert.match(withProject, /- design: @marta, @sofia — owns: owns UI\/UX and interface copy/);
+  assert.match(withProject, /- product: @eldar — \(no responsibility description on file/);
+  assert.match(withProject, /1\. \[t-1\] Auth rework — in_progress — JWT to sessions/);
+  assert.match(withProject, /2\. \[t-2\] Payments — todo \(depends on: t-1\)/);
+  assert.match(withProject, /\[q-1\] design \(@marta, @sofia\): "Modal or inline\?" — asked for @eldar/);
+  assert.match(withProject, /2 more question\(s\) are pending/);
+  assert.match(withProject, /"Extend the endpoint\?" → Yes, extend it\. \(answered by @ivan\)/);
+
+  // Sections land between routines and workspace, above the semi-trusted transcript disclaimer.
+  const rolesIdx = withProject.indexOf("## Stakeholder roles");
+  const routinesIdx = withProject.indexOf("## Routines in this channel");
+  const workspaceIdx = withProject.indexOf("## Workspace");
+  assert.ok(routinesIdx < rolesIdx && rolesIdx < workspaceIdx);
+});
+
+test('buildSystemPrompt: a role named "constructor" with no description renders the honest note, never prototype junk (regression)', () => {
+  // normalizeRole accepts "constructor"; on a plain {} the description lookup resolved through
+  // the prototype to Object.prototype.constructor — a FUNCTION — which passed the render guard
+  // and put `function Object() { [native code] }` into every team system prompt.
+  const system = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    project: {
+      stakeholderRoles: [{ teamId: "t1", userId: "u1", username: "marta", role: "constructor", createdAt: 0 }],
+      roleDescriptions: {}, // worst case: a plain object, not the store's null-prototype record
+      tasks: [],
+      pendingQuestions: [],
+      pendingElsewhere: 0,
+      recentDecisions: [],
+    },
+  });
+  assert.match(system, /- constructor: @marta — \(no responsibility description on file/);
+  assert.ok(!system.includes("native code"), "prototype members must never leak into the prompt");
 });
 
 test("buildSystemPrompt: omits admin instructions sections cleanly when unset/empty", () => {
@@ -138,6 +271,41 @@ test("buildSystemPrompt: workspace section reflects feature-off, unbound, and bo
   assert.match(bound, /tools \[Read\]/);
 });
 
+test("buildSystemPrompt: workspace skills are listed as invocable only when the Skill tool is granted", () => {
+  // Skill granted -> skills are invocable.
+  const withSkill = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [] },
+    workspaceSkills: ["analytics", "ship-feature"],
+  });
+  assert.match(withSkill, /Skills available in this workspace \(invoke via the Skill tool\): analytics, ship-feature/);
+
+  // Same skills present in the root, but Skill NOT granted -> explicitly not invocable.
+  const withoutSkill = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read"], mcpServers: [] },
+    workspaceSkills: ["analytics", "ship-feature"],
+  });
+  assert.match(withoutSkill, /Skill tool is NOT granted here, so you cannot invoke them/);
+
+  // No skills in the root -> no skills line at all.
+  const noSkills = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    workspaceRootNames: ["app-a"],
+    workspaceAllowedTools: ["Read", "Skill"],
+    workspaceMcpNames: [],
+    currentWorkspace: { rootName: "app-a", tools: ["Read", "Skill"], mcpServers: [] },
+    workspaceSkills: [],
+  });
+  assert.ok(!noSkills.includes("Skills available in this workspace"));
+});
+
 test("appendExternalChannelContext: appends the fetched transcript and forbids another read_channel", () => {
   const out = appendExternalChannelContext("original prompt", "other-chan", "[@alice]: hi there");
   assert.match(out, /^original prompt/);
@@ -147,4 +315,53 @@ test("appendExternalChannelContext: appends the fetched transcript and forbids a
 
   const empty = appendExternalChannelContext("p", "chan", "");
   assert.match(empty, /no visible messages/);
+});
+
+// ---------------------------------------------------------------------------
+// Attachment labels + session prompts
+// ---------------------------------------------------------------------------
+
+function postWithFile(id: string, message: string, files: NonNullable<MmPost["metadata"]>["files"]): MmPost {
+  return { id, create_at: 1, user_id: "u1", channel_id: "c1", root_id: "", message, type: "", metadata: { files } };
+}
+
+test("formatTranscript: attachment labels carry the local path, the skip note, or (without a map) just the name", () => {
+  const posts = [
+    postWithFile("p1", "look", [
+      { id: "f1", name: "shot.png" },
+      { id: "f2", name: "huge.bin" },
+      { id: "f3", name: "other.txt" },
+    ]),
+  ];
+  const users = new Map([["u1", "eldar"]]);
+
+  const plain = formatTranscript(posts, users, "bot1");
+  assert.match(plain, /\[attachment: shot\.png\]/);
+  assert.doesNotMatch(plain, /→/);
+
+  const mapped = formatTranscript(
+    posts,
+    users,
+    "bot1",
+    new Map([
+      ["f1", { path: "/data/attachments/r1/f1.png" }],
+      ["f2", { note: "not fetched: 50.0MB exceeds the 10.0MB per-file cap" }],
+    ]),
+  );
+  assert.match(mapped, /\[attachment: shot\.png → \/data\/attachments\/r1\/f1\.png\]/);
+  assert.match(mapped, /\[attachment: huge\.bin — not fetched: .*per-file cap\]/);
+  assert.match(mapped, /\[attachment: other\.txt\]/, "files missing from the map keep the plain label");
+});
+
+test("buildUserPrompt/buildSessionDeltaPrompt: the Read-tool hint appears exactly when attachments are readable", () => {
+  const full = buildUserPrompt({ transcript: "[@u]: hi", botUsername: "claude", hasAttachments: true });
+  assert.ok(full.includes(ATTACHMENTS_HINT));
+  const fullWithout = buildUserPrompt({ transcript: "[@u]: hi", botUsername: "claude" });
+  assert.ok(!fullWithout.includes(ATTACHMENTS_HINT));
+
+  const delta = buildSessionDeltaPrompt({ deltaTranscript: "[@u]: new msg", botUsername: "claude", hasAttachments: true });
+  assert.match(delta, /New thread messages since your last reply/);
+  assert.ok(delta.includes("[@u]: new msg"));
+  assert.ok(delta.includes(ATTACHMENTS_HINT));
+  assert.doesNotMatch(delta, /Thread transcript, oldest first/, "delta prompt never claims to be the full transcript");
 });

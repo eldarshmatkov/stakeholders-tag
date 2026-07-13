@@ -1,4 +1,4 @@
-// Admin CLI: node src/admin-cli.ts <command> [args]  (or `npm run admin -- <command> [args]`)
+// Admin CLI: node src/admin-cli.ts <command> [args]  (or `yarn admin <command> [args]`)
 //
 // The ONLY way to change DATA_DIR/admin.json — the operator-only, fully
 // trusted channel-allowlist + system-prompt-instructions layer. Nothing
@@ -11,14 +11,23 @@ import type { Config } from "./config.ts";
 import { AdminStore, resolveChannelAllowed } from "./admin.ts";
 import type { AdminConfig, ChannelPolicy } from "./admin.ts";
 import { MattermostClient } from "./mattermost.ts";
-import type { MmChannel } from "./mattermost.ts";
+import type { MmChannel, MmTeam } from "./mattermost.ts";
 import { MemoryStore } from "./memory.ts";
 import { RoutineStore } from "./routines.ts";
-import { WorkspaceStore, loadMcpCatalog, validateWorkspaceRequest } from "./workspace.ts";
+import { WorkspaceStore, ceilingFromConfig, validateWorkspaceRequest } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
+import {
+  ProjectStore,
+  normalizeRole,
+  collapseStakeholderText,
+  defangGroupMentions,
+  isTaskStatus,
+  TASK_STATUSES,
+  MAX_ROLE_DESCRIPTION_CHARS,
+} from "./project.ts";
 import { errMessage } from "./log.ts";
 
-const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: npm run admin -- <command> [args])
+const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: yarn admin <command> [args])
 
 Commands:
   show                                            pretty-print current admin.json
@@ -35,9 +44,19 @@ Commands:
   audit                                             list-channels, plus full memory + routines dump
   list-workspace-roots                              show the operator ceiling (WORKSPACE_ROOTS/WORKSPACE_ALLOWED_TOOLS/mcp catalog)
   list-workspaces                                    list every channel with a workspace configured
-  set-channel-workspace <channelId> <rootName> [tools] [mcpServers]
-                                                     bind a channel to an operator-approved workspace root (tools/mcpServers are comma lists)
-  clear-channel-workspace <channelId>                unbind a channel's workspace`;
+  set-channel-workspace <channelId> <rootName> [tools] [mcpServers] [skills]
+                                                     bind a channel to an operator-approved workspace root (tools/mcpServers/skills are comma lists;
+                                                     omit skills to default to the operator's WORKSPACE_ALLOWED_SKILLS ceiling — all root skills only
+                                                     when that ceiling is "*"; pass a subset to restrict further — needs "Skill" in tools)
+  clear-channel-workspace <channelId>                unbind a channel's workspace
+  set-role <team> <username> <role> [description]    assign a stakeholder role on a team (team = id, name, or display name);
+                                                     description = the role's zone of responsibility, REQUIRED for a role
+                                                     that has none on file yet (shown in prompts, routes ask_stakeholders)
+  remove-role <team> <username> <role>               remove a stakeholder role assignment
+  list-roles <team>                                  list a team's stakeholder role assignments (with descriptions)
+  list-tasks <team>                                  list a team's project tasks + pending stakeholder questions
+  set-task-status <team> <taskId> <status>           operator override: set a task's status (${TASK_STATUSES.join("/")}) —
+                                                     the ONLY close path that bypasses chat's owner-confirmation (e.g. the owner left)`;
 
 function fail(message: string): never {
   console.error(`❌ ${message}`);
@@ -67,6 +86,19 @@ export function mattermostId(value: string | undefined, label: string): string {
 }
 
 /**
+ * Mattermost username args: usernames may contain "." (which mattermostId rejects),
+ * plus letters/digits/"_"/"-"; a leading "@" is accepted and stripped. Lowercased,
+ * matching Mattermost's own normalization.
+ */
+export function mmUsername(value: string | undefined, label: string): string {
+  const trimmed = nonEmpty(value, label).replace(/^@/, "").toLowerCase();
+  if (trimmed.length > 64 || !/^[a-z0-9._-]+$/.test(trimmed)) {
+    fail(`${label} must look like a Mattermost username (letters/digits/"."/"_"/"-", max 64 chars), got "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
  * `audit` prints memory/routine text that ultimately comes from channel
  * content (via the LLM-emittable memory_add/routine_create ops, validated in
  * ops.ts only as "non-empty string" — no character filtering). Unlike `show`,
@@ -87,13 +119,10 @@ function csvList(value: string | undefined): string[] {
     .filter((s) => s !== "");
 }
 
-/** The operator ceiling from config + the MCP catalog file, read fresh (a catalog edit applies live). */
+/** The operator ceiling — the shared ceilingFromConfig (workspace.ts), so the CLI validates workspace
+ * grants against exactly the same ceiling the daemon enforces (no drift when a field is added). */
 function workspaceCeiling(cfg: Config): WorkspaceCeiling {
-  return {
-    roots: cfg.workspaceRoots,
-    allowedTools: cfg.workspaceAllowedTools,
-    mcpCatalog: loadMcpCatalog(cfg.workspaceMcpCatalogFile),
-  };
+  return ceilingFromConfig(cfg);
 }
 
 function loadCfg(opts: { requireBotToken?: boolean } = {}): Config {
@@ -182,6 +211,7 @@ async function liveDeps(): Promise<{
   admin: AdminStore;
   memory: MemoryStore;
   routines: RoutineStore;
+  project: ProjectStore;
 }> {
   const cfg = loadCfg();
   return {
@@ -189,7 +219,21 @@ async function liveDeps(): Promise<{
     admin: new AdminStore(cfg.dataDir, cfg.adminBootstrap),
     memory: new MemoryStore(cfg.dataDir),
     routines: new RoutineStore(cfg.dataDir),
+    project: new ProjectStore(cfg.dataDir),
   };
+}
+
+/** Resolve a human-typed team reference (id, name, or display name) against the bot's own teams. */
+async function resolveTeam(mm: MattermostClient, ref: string): Promise<MmTeam> {
+  const teams = await mm.getMyTeams();
+  const needle = ref.trim().toLowerCase();
+  const team = teams.find(
+    (t) => t.id === ref || t.name.toLowerCase() === needle || t.display_name.toLowerCase() === needle,
+  );
+  if (team === undefined) {
+    fail(`the bot is not on any team matching "${ref}" (its teams: ${teams.map((t) => t.name).join(", ") || "none"})`);
+  }
+  return team;
 }
 
 async function cmdListChannels(): Promise<void> {
@@ -354,6 +398,7 @@ async function main(): Promise<void> {
       );
       console.log(`allowed tools: ${ceiling.allowedTools.join(", ") || "(none)"}`);
       console.log(`mcp catalog: ${Object.keys(ceiling.mcpCatalog).join(", ") || "(none)"}`);
+      console.log(`allowed skills: ${ceiling.allowedSkills.join(", ") || "(none)"}`);
       return;
     }
     case "list-workspaces": {
@@ -369,8 +414,10 @@ async function main(): Promise<void> {
         const entry = all[channelId];
         const validated = validateWorkspaceRequest(entry, ceiling);
         const status = validated.ok ? "valid" : `INVALID under current ceiling (${validated.reason})`;
+        // undefined skills = no explicit allowlist (defaults to the operator ceiling); [] = none.
+        const skillsNote = entry.skills === undefined ? "(ceiling default)" : `[${entry.skills.join(", ") || "none"}]`;
         console.log(
-          `${channelId}: root="${entry.rootName}" tools=[${entry.tools.join(", ")}] mcp=[${entry.mcpServers.join(", ")}] — ${status}`,
+          `${channelId}: root="${entry.rootName}" tools=[${entry.tools.join(", ")}] mcp=[${entry.mcpServers.join(", ")}] skills=${skillsNote} — ${status}`,
         );
       }
       return;
@@ -380,12 +427,15 @@ async function main(): Promise<void> {
       const rootName = nonEmpty(args[1], "rootName");
       const tools = csvList(args[2]);
       const mcpServers = csvList(args[3]);
+      // 5th arg present (even empty) = explicit skill allowlist; absent = undefined (all root skills).
+      const skills = args[4] !== undefined ? csvList(args[4]) : undefined;
       const cfg = loadCfg({ requireBotToken: false });
-      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers }, workspaceCeiling(cfg));
+      const validated = validateWorkspaceRequest({ rootName, tools, mcpServers, skills }, workspaceCeiling(cfg));
       if (!validated.ok) fail(validated.reason);
-      new WorkspaceStore(cfg.dataDir).set(channelId, { rootName, tools, mcpServers });
+      new WorkspaceStore(cfg.dataDir).set(channelId, { rootName, tools, mcpServers, skills });
+      const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
       console.log(
-        `channel ${channelId} workspace set to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"})`,
+        `channel ${channelId} workspace set to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"}${skillsNote})`,
       );
       return;
     }
@@ -394,6 +444,129 @@ async function main(): Promise<void> {
       const cfg = loadCfg({ requireBotToken: false });
       new WorkspaceStore(cfg.dataDir).clear(channelId);
       console.log(`channel ${channelId} workspace cleared`);
+      return;
+    }
+    case "set-role":
+    case "remove-role": {
+      const teamRef = nonEmpty(args[0], "team");
+      const username = mmUsername(args[1], "username");
+      const roleRaw = nonEmpty(args[2], "role");
+      const role = normalizeRole(roleRaw);
+      if (role === null) fail(`"${roleRaw}" is not a valid role name (1-32 chars: letters/digits/spaces/_/-)`);
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const user = await mm.getUserByUsername(username);
+      if (user === undefined) fail(`no Mattermost user named "@${username}"`);
+      if (command === "set-role") {
+        if (user.is_bot === true) fail("bots cannot hold stakeholder roles");
+        // Everything after <role> is the description (so it needs no shell quoting to span words).
+        // Same neutralization as the chat role_set path (ops.ts): collapse whitespace, cap the
+        // length on the pre-defang form, then defang @channel/@all/@here — the description renders
+        // into every team prompt and can be echoed back by the model into a trusted bot post.
+        const collapsedDesc = collapseStakeholderText(args.slice(3).join(" "));
+        if (collapsedDesc.length > MAX_ROLE_DESCRIPTION_CHARS) {
+          fail(`role description must be at most ${MAX_ROLE_DESCRIPTION_CHARS} characters`);
+        }
+        const description = defangGroupMentions(collapsedDesc);
+        const existingDescription = project.getRoleDescription(team.id, role);
+        // Same rule the chat role_set enforces: a role nobody has described yet must come with its
+        // zone of responsibility — it renders into every team prompt and routes ask_stakeholders.
+        if (existingDescription === undefined && description === "") {
+          fail(
+            `the "${role}" role has no description yet — describe its zone of responsibility:\n` +
+              `  yarn admin set-role ${teamRef} ${username} "${role}" <what decisions this role owns>`,
+          );
+        }
+        // Team-scoped roles must go to a team member (same invariant the chat role_set enforces),
+        // else the holder can never be asked and would be @mentioned in a team they can't see.
+        // remove-role stays unguarded so a stale grant from someone who left can be cleaned up.
+        const onTeam = await mm.isTeamMember(team.id, user.id).catch(() => false);
+        if (!onTeam) fail(`@${user.username} is not a member of team "${team.display_name}" — stakeholder roles are team-scoped`);
+        // Say what actually happened (created vs already-held, description set vs updated) — an
+        // unquoted multi-word role silently splits into role + description, and this echo is how
+        // the operator notices "release" was created instead of "release manager" being updated.
+        const alreadyHeld = project.userHasRole(team.id, user.id, role);
+        project.assignRole(team.id, user.id, user.username, role);
+        if (description !== "") project.setRoleDescription(team.id, role, description);
+        const holdNote = alreadyHeld ? "already held" : "now holds";
+        const newRoleNote = existingDescription === undefined ? " (NEW role)" : "";
+        const descNote =
+          description !== ""
+            ? existingDescription !== undefined
+              ? ` — description updated: ${description}`
+              : ` — owns: ${description}`
+            : "";
+        console.log(`@${user.username} ${holdNote} the "${role}" role${newRoleNote} on team "${team.display_name}"${descNote}`);
+      } else {
+        if (!project.removeRole(team.id, user.id, role)) {
+          fail(`@${user.username} does not hold the "${role}" role on team "${team.display_name}"`);
+        }
+        console.log(`removed the "${role}" role from @${user.username} on team "${team.display_name}"`);
+      }
+      return;
+    }
+    case "list-roles": {
+      const teamRef = nonEmpty(args[0], "team");
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const roles = project.listRoles(team.id);
+      console.log(`stakeholder roles on team "${team.display_name}" (${team.id}):`);
+      if (roles.length === 0) {
+        console.log("  (none assigned)");
+        return;
+      }
+      // Descriptions may be model-relayed text (chat role_set) — sanitize before the TTY, like tasks.
+      // hasOwn: role names are semi-trusted keys; a role named "constructor" must resolve to its
+      // OWN row or nothing, never to something inherited from Object.prototype.
+      const descriptions = project.listRoleDescriptions(team.id);
+      for (const r of roles) {
+        const desc = Object.hasOwn(descriptions, r.role) ? descriptions[r.role] : undefined;
+        const note = desc !== undefined && desc !== "" ? ` — owns: ${sanitizeForTerminal(desc)}` : " — (no description)";
+        console.log(`  ${r.role}: @${r.username} (${r.userId})${note}`);
+      }
+      return;
+    }
+    case "list-tasks": {
+      const teamRef = nonEmpty(args[0], "team");
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      const tasks = project.listAllTasks(team.id);
+      console.log(`project tasks on team "${team.display_name}" (${team.id}):`);
+      if (tasks.length === 0) console.log("  (none)");
+      // Task titles/details and question text originate from channel content (LLM-emitted,
+      // validated only as bounded strings) — sanitize before echoing to the operator's TTY.
+      for (const t of tasks) {
+        const deps = t.dependsOn.length > 0 ? ` deps=[${t.dependsOn.join(", ")}]` : "";
+        const detail = t.detail !== "" ? ` — ${sanitizeForTerminal(t.detail)}` : "";
+        console.log(`  ${t.position}. [${t.id}] ${sanitizeForTerminal(t.title)} — ${t.status}${deps}${detail}`);
+      }
+      const pending = project.pendingForTeam(team.id);
+      console.log(`pending stakeholder questions: ${pending.length === 0 ? "(none)" : ""}`);
+      for (const q of pending) {
+        console.log(
+          `  [${q.id}] ${sanitizeForTerminal(q.role)} in channel ${q.channelId}: ` +
+            `"${sanitizeForTerminal(q.question)}" (asked for @${sanitizeForTerminal(q.askedByUsername)})`,
+        );
+      }
+      return;
+    }
+    case "set-task-status": {
+      const teamRef = nonEmpty(args[0], "team");
+      const taskId = nonEmpty(args[1], "taskId");
+      const statusRaw = nonEmpty(args[2], "status").trim().toLowerCase();
+      if (!isTaskStatus(statusRaw)) {
+        fail(`status must be one of: ${TASK_STATUSES.join(", ")}`);
+      }
+      const { mm, project } = await liveDeps();
+      const team = await resolveTeam(mm, teamRef);
+      // Writes straight through the store — deliberately bypassing ops.ts's owner-confirmation guard,
+      // which is exactly why this is operator-only (CLI/hand-edit, never a chat op). This is the
+      // escape hatch when a task's owner can no longer confirm closure (left the team, etc.).
+      const updated = project.updateTask(team.id, taskId, { status: statusRaw });
+      if (updated === undefined) {
+        fail(`no task with id "${taskId}" on team "${team.display_name}" (${team.id})`);
+      }
+      console.log(`task [${updated.id}] "${sanitizeForTerminal(updated.title)}" is now ${updated.status}`);
       return;
     }
     default: {

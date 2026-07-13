@@ -9,7 +9,7 @@
 // authed on this machine) — every parse path degrades gracefully.
 
 import { BackendError, sanitizeOps } from "./types.ts";
-import type { Backend, BackendResult, WorkspaceInvocation } from "./types.ts";
+import type { Backend, BackendResult, SessionSpec, WorkspaceInvocation } from "./types.ts";
 import { runCli } from "./subprocess.ts";
 import type { Logger } from "../log.ts";
 
@@ -100,6 +100,10 @@ export function accumulateOpencodeText(stdout: string): string {
 
 export class OpencodeBackend implements Backend {
   name = "opencode";
+  /** No session/attachment support: bot.ts checks these and falls back to the stateless
+   * full-transcript flow with filename-only attachment labels (the pre-feature behavior). */
+  supportsSessions = false;
+  supportsAttachments = false;
   private bin: string;
   private dataDir?: string;
   private log: Logger;
@@ -116,6 +120,8 @@ export class OpencodeBackend implements Backend {
     model: string;
     timeoutSec: number;
     workspace?: WorkspaceInvocation;
+    session?: SessionSpec;
+    attachmentsDir?: string;
   }): Promise<BackendResult> {
     // Workspace-enabled (tool-using) channels are ClaudeBackend-only today. Never silently drop
     // the grant and fall back to plain Q&A (F1's "never silent" precedent) — decline explicitly.
@@ -124,6 +130,11 @@ export class OpencodeBackend implements Backend {
         "this channel has a workspace configured, but the opencode backend does not support " +
           "workspace-enabled (tool-using) channels yet — clear the workspace or switch BACKEND to claude",
       );
+    }
+    // bot.ts gates on supportsSessions/supportsAttachments, so these should never arrive here —
+    // if one does, that's a wiring bug worth failing loudly on, never a silent downgrade.
+    if (args.session !== undefined || args.attachmentsDir !== undefined) {
+      throw new BackendError("the opencode backend does not support CLI sessions or attachment reading");
     }
     // opencode models are "provider/model" ids. Anything else (e.g. a bare
     // Claude model id from a thread override) is not available here — decline

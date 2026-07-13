@@ -28,7 +28,12 @@ interface StateFile {
   channels: Record<string, ChannelState>;
 }
 
-const THREAD_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+/**
+ * The ONE idle-state TTL: thread state (here), session records (sessions.ts), and attachment dirs
+ * (attachments.ts) all age out together — a thread idle this long has lost its session and its
+ * files reference nothing. Three prunes, one clock; keep them coupled by importing this constant.
+ */
+export const IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 
 export function atomicWriteJson(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true });
@@ -76,7 +81,7 @@ export class StateStore {
       if (t.lastActivity === undefined) {
         t.lastActivity = now;
         changed = true;
-      } else if (now - t.lastActivity > THREAD_TTL_MS) {
+      } else if (now - t.lastActivity > IDLE_TTL_MS) {
         delete this.data.threads[rootId];
         changed = true;
       }

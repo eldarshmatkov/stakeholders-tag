@@ -44,15 +44,24 @@ export function isSystemAdmin(user: Pick<MmUser, "roles">): boolean {
  */
 export interface OpsMattermostClient {
   getUser(userId: string): Promise<MmUser>;
-  /** Cache-bypassing fetch — the workspace_set/workspace_clear admin checks MUST use this. */
+  /** Cache-bypassing fetch — the workspace_set/workspace_clear/role_set admin checks MUST use this. */
   getUserFresh(userId: string): Promise<MmUser>;
+  /** Always-fresh username resolution — role_set/role_remove target lookup (never trust model-claimed ids). */
+  getUserByUsername(username: string): Promise<MmUser | undefined>;
   getChannelByNameOrId(nameOrId: string): Promise<MmChannel | undefined>;
   isChannelMember(channelId: string, userId: string): Promise<boolean>;
+  /** True when `userId` belongs to `teamId` — role_set uses it to keep team-scoped roles team-scoped. */
+  isTeamMember(teamId: string, userId: string): Promise<boolean>;
 }
 
 export interface MmFileInfo {
   id: string;
   name: string;
+  /** Bytes; present on live post metadata — attachments.ts uses it to skip oversized files pre-download. */
+  size?: number;
+  mime_type?: string;
+  /** Extension WITHOUT the dot (live metadata), e.g. "png". */
+  extension?: string;
 }
 
 export interface MmPost {
@@ -87,7 +96,9 @@ interface MmPostList {
   posts: Record<string, MmPost>;
 }
 
-function byCreateAtAsc(a: MmPost, b: MmPost): number {
+/** Chronological post order (create_at, id tiebreak) — the transcript contract is "oldest first",
+ * so every consumer that inserts posts out of band (bot.ts's delta build) must re-sort with this. */
+export function byCreateAtAsc(a: Pick<MmPost, "id" | "create_at">, b: Pick<MmPost, "id" | "create_at">): number {
   return a.create_at - b.create_at || a.id.localeCompare(b.id);
 }
 
@@ -104,7 +115,13 @@ export class MattermostClient {
     this.channelCache = new Map();
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /**
+   * The ONE authenticated-fetch seam: auth header + non-2xx -> MattermostError shaping live here,
+   * shared by the JSON path (request) and the raw-bytes path (getFileBytes) so neither can drift.
+   * Returns the raw Response for the caller to consume; on error the body is read into the
+   * MattermostError (bounded) and the response is fully drained.
+   */
+  private async authedFetch(method: string, path: string, body?: unknown): Promise<Response> {
     const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
       method,
       headers: {
@@ -113,14 +130,20 @@ export class MattermostClient {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const text = await res.text();
     if (!res.ok) {
+      const text = await res.text().catch(() => "");
       throw new MattermostError(
         `Mattermost ${method} ${path} failed: ${res.status} ${res.statusText}`,
         res.status,
         text.slice(0, 500),
       );
     }
+    return res;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.authedFetch(method, path, body);
+    const text = await res.text();
     if (text === "") return undefined as T;
     try {
       return JSON.parse(text) as T;
@@ -161,6 +184,23 @@ export class MattermostClient {
     return pending;
   }
 
+  /**
+   * Resolve a username (leading "@" already stripped by the caller) to a user, always FRESH —
+   * role_set/role_remove grants hinge on this mapping, so it must reflect the live server, never
+   * a cache. 404 (no such user) returns undefined so the caller declines explicitly; other errors
+   * propagate. The result also refreshes the by-id cache.
+   */
+  async getUserByUsername(username: string): Promise<MmUser | undefined> {
+    try {
+      const user = await this.request<MmUser>("GET", `/users/username/${encodeURIComponent(username)}`);
+      this.userCache.set(user.id, Promise.resolve(user));
+      return user;
+    } catch (err) {
+      if (err instanceof MattermostError && err.status === 404) return undefined;
+      throw err;
+    }
+  }
+
   /** Get a channel by id, with an in-memory cache. */
   getChannel(channelId: string): Promise<MmChannel> {
     return this.cachedGet(this.channelCache, channelId, `/channels/${channelId}`);
@@ -191,15 +231,18 @@ export class MattermostClient {
    * public channel on any team the bot is on". Matching only against the membership list closes
    * that gap and keeps the id and name paths consistent.
    *
-   * Never throws; returns undefined on no match so the caller can turn that into an explicit
-   * decline rather than a silent fallback.
+   * Returns undefined only after every membership listing succeeded and no match exists. A failed
+   * Mattermost lookup propagates, so the caller reports an infrastructure error rather than the
+   * false authorization claim that the bot is not a member.
    */
   async getChannelByNameOrId(nameOrId: string): Promise<MmChannel | undefined> {
     const needle = nameOrId.trim().toLowerCase().replace(/^#/, "");
     if (needle === "") return undefined;
-    const teams = await this.getMyTeams().catch(() => [] as MmTeam[]);
-    for (const team of teams) {
-      const channels = await this.getMyChannelsForTeam(team.id).catch(() => [] as MmChannel[]);
+    const teams = await this.getMyTeams();
+    const channelResults = await Promise.allSettled(teams.map((team) => this.getMyChannelsForTeam(team.id)));
+    for (const result of channelResults) {
+      if (result.status !== "fulfilled") continue;
+      const channels = result.value;
       const match = channels.find(
         (c) =>
           (c.type === "O" || c.type === "P") &&
@@ -207,6 +250,8 @@ export class MattermostClient {
       );
       if (match !== undefined) return match;
     }
+    const failed = channelResults.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
     return undefined;
   }
 
@@ -223,6 +268,23 @@ export class MattermostClient {
   async isChannelMember(channelId: string, userId: string): Promise<boolean> {
     try {
       await this.request<unknown>("GET", `/channels/${channelId}/members/${userId}`);
+      return true;
+    } catch (err) {
+      if (err instanceof MattermostError && err.status === 404) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * True when `userId` is a member of `teamId` — GET /teams/{teamId}/members/{userId} 404s for a
+   * non-member. Used by role_set (ops.ts): stakeholder roles are team-scoped, so a role must not be
+   * assigned to someone outside the team (they could never be asked, and would be @mentioned in a
+   * team they can't see). 404 → false; other errors propagate so a transient failure fails closed
+   * via the caller's `.catch(() => false)`, same posture as isChannelMember.
+   */
+  async isTeamMember(teamId: string, userId: string): Promise<boolean> {
+    try {
+      await this.request<unknown>("GET", `/teams/${teamId}/members/${userId}`);
       return true;
     } catch (err) {
       if (err instanceof MattermostError && err.status === 404) return false;
@@ -252,6 +314,32 @@ export class MattermostClient {
   async getChannelPosts(channelId: string, limit: number): Promise<MmPost[]> {
     const list = await this.request<MmPostList>("GET", `/channels/${channelId}/posts?per_page=${limit}`);
     return Object.values(list.posts).sort(byCreateAtAsc).slice(-limit);
+  }
+
+  /**
+   * Raw bytes of an uploaded file (GET /files/{id} returns the content, not JSON). The bot can
+   * only fetch files from channels it belongs to — exactly the posts it already receives — so this
+   * adds no reach beyond what the transcript itself exposes. Used by attachments.ts.
+   *
+   * `maxBytes`: reject via the Content-Length header BEFORE arrayBuffer() pulls the whole body
+   * into memory — the caller's own size cap otherwise only fires after a multi-hundred-MB upload
+   * was already buffered (reachable when file METADATA lacks/understates `size`, so the caller's
+   * pre-download check was skipped). Bodies without the header still buffer; the caller's
+   * post-download check remains the backstop.
+   */
+  async getFileBytes(fileId: string, maxBytes?: number): Promise<Uint8Array> {
+    const res = await this.authedFetch("GET", `/files/${encodeURIComponent(fileId)}`);
+    if (maxBytes !== undefined) {
+      const declared = Number(res.headers.get("content-length") ?? "");
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new MattermostError(
+          `file ${fileId} is ${declared} bytes, over the ${maxBytes}-byte per-file cap`,
+          413,
+        );
+      }
+    }
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   async createPost(args: { channel_id: string; message: string; root_id?: string }): Promise<MmPost> {

@@ -22,6 +22,7 @@
     "chatops"
   ],
   "type": "module",
+  "packageManager": "yarn@1.22.22",
   "engines": {
     "node": "^22.18.0 || >=23.6.0"
   },
@@ -29,6 +30,6 @@
     "start": "node src/index.ts",
     "admin": "node src/admin-cli.ts",
     "test": "node --test \"src/**/*.test.ts\"",
-    "typecheck": "npm i --no-save --no-package-lock typescript@5.8 @types/node@22 && npx tsc --noEmit"
+    "typecheck": "scripts/typecheck.sh"
   }
 }

@@ -1,238 +1,385 @@
 # Stakeholders Tag
 
-**An AI teammate for teams that self-host.**
+**The AI teammate that turns Mattermost conversations into coordinated work.**
 
-Tag `@claude` in any Mattermost channel and it reads the thread, does the work, and replies
-in-thread. It remembers what your channel decides, runs scheduled routines, switches models on
-request — and, when an admin allows it, becomes a real coding agent inside your own repos. All of
-it runs on your infrastructure, powered by the flat-rate
-[Claude Code](https://www.anthropic.com/claude-code) subscription you already have. No API keys,
-no per-token bills, no bot vendor sitting between your chat and the model.
+Mention `@claude` in a channel. It reads the thread and its attachments, remembers what the team
+decided, notices related work elsewhere in the project, and brings the right stakeholder into the
+conversation when a decision is not its decision to make. In an admin-approved workspace, it can
+also open the repo, investigate, edit code, run tests, and commit the result.
+
+Your Mattermost, bot runtime, permissions, and durable data stay under your control. Model calls
+use the Claude Code subscription you already have—no API key and no per-token bot bill. A ChatGPT
+subscription can be used through the [opencode](https://opencode.ai) backend.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Node ≥ 22.18](https://img.shields.io/badge/node-%E2%89%A5%2022.18-brightgreen)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success)
 ![No build step](https://img.shields.io/badge/build%20step-none-lightgrey)
 
-*Independent open-source project — not affiliated with or endorsed by Anthropic or Mattermost.
+*Independent open-source project—not affiliated with or endorsed by Anthropic or Mattermost.
 See [Trademarks & affiliation](#trademarks--affiliation).*
 
-## Why this exists
+## Work already lives in chat. Now it can move forward there.
 
-Anthropic's [Claude Tag](https://www.anthropic.com/news/introducing-claude-tag) put an AI teammate
-into Slack. Teams on Mattermost — teams that picked self-hosted chat *on purpose* — deserve the
-same working model, built the way they build everything else:
+Teams do not usually get stuck because nobody can generate another answer. They get stuck because
+the answer is buried in an old thread, a decision belongs to someone who was never asked, or “done”
+means different things to the person doing the work and the person accountable for it.
 
-- **Your infra, end to end.** The daemon runs on your hardware and talks to your Mattermost
-  server. The only thing that leaves the building is the model call itself.
-- **Flat-rate, not metered.** Replies come from headless `claude -p` on the Claude Code
-  subscription. A ChatGPT subscription works too, via the [opencode](https://opencode.ai) backend.
-- **Security is the architecture, not a checklist.** The model gets no tools, no shell, no
-  credentials. It emits intents as JSON; the daemon validates them against ground truth and enacts
-  them itself. Prompt injection is bounded by design — see [The trust model](#the-trust-model).
-- **Auditable in an afternoon.** ~3,600 lines of TypeScript with **zero npm dependencies**
-  (runtime *and* dev) and no build step — Node ≥ 22.18 runs the `.ts` files directly. There is no
-  supply chain to trust.
-- **More than chat, when you choose.** Admin-gated
-  [workspaces](#workspaces-turn-a-channel-into-a-coding-agent) bind a channel to one approved
-  directory with an explicit tool grant — a coding agent your whole team drives from chat.
+Stakeholders Tag is built for that gap. It combines an AI working session with the things a real
+team needs around it:
 
-## What it feels like
+- **Context that survives the thread**—channel memory, project tasks, decisions, screenshots,
+  PDFs, and authorized cross-channel reads.
+- **Ownership that stays human**—the bot knows each stakeholder's zone of responsibility and asks
+  them instead of guessing on their behalf.
+- **Work that can become real**—approved channels can give Claude Code narrowly scoped access to a
+  repository, tools, MCP servers, and selected project skills.
+- **Completion that means something**—the model cannot close somebody else's task. When code lands,
+  the daemon asks the task owner to confirm it.
+
+It follows the working model of Anthropic's
+[Claude Tag](https://www.anthropic.com/news/introducing-claude-tag), adapted for Mattermost and
+extended into stakeholder coordination and shared coding workspaces.
+
+## See it in a real team
+
+### Turn a launch thread into a decision path
 
 ```text
-#platform-eng
+#payments-launch
 
-  alice   @claude what did we decide about retry backoff last week?
-  claude  Channel memory says you settled on exponential backoff capped at
-          30s (decided 2026-06-30). Want me to summarize the thread where
-          that was discussed?
-          ─ 🤖 claude-opus-4-8 · claude
+  nina    @claude we're still aiming for Thursday. Read [launch-checklist.pdf],
+          compare it with the open project work, and tell us what can block us.
 
-  alice   remember for this channel: deploy freeze Fridays after 3pm
-  claude  Saved to channel memory.
+  claude  The rollout task is ready, but two things can still block Thursday:
+          • task #14 still depends on the production migration window
+          • the checklist has no rollback threshold, which is owned by reliability
 
-  bob     @claude every weekday at 9:15 post a standup reminder here
-  claude  Routine created: "standup reminder" (15 9 * * 1-5). Anyone in
-          this channel can ask me to list, disable, or delete it.
+          I'm waiting on reliability before recommending a go/no-go.
+
+          ⏳ Waiting on
+          @sam (reliability): What error-rate threshold should trigger rollback?
+
+  sam     Roll back above 2% payment errors for five consecutive minutes.
+
+  claude  Recorded. With that threshold in place, Thursday is still viable;
+          task #14 is the remaining blocker.
 ```
 
-A mention starts a thread session — after that, every reply in the thread reaches the bot without
-re-mentioning. DMs always answer. Replies stream in via an edit-in-place "thinking…" placeholder,
-and every reply's footer names the model that *actually* answered — an unavailable model is
-declined out loud, never silently substituted.
+The PDF is read in the thread. Open tasks and earlier decisions come from the team-wide project
+context. The question is routed using an admin-defined responsibility—not a role the model made up.
+Only the actual role holder's reply counts as the answer.
+
+### Hand a bug to the channel, not to a private coding session
+
+```text
+#checkout-backend       workspace: checkout-api · Read, Grep, Bash
+
+  dana    @claude customers are occasionally charged twice after a timeout.
+          Trace it, fix it, and add a regression test.
+
+  claude  The retry path creates a new idempotency key after the first request
+          times out. I kept the original key across retries, added coverage for
+          the timeout case, and ran the payment tests. All 86 pass.
+
+          I committed the fix on fix/retry-idempotency. Task #21 remains in
+          progress until you confirm it.
+
+  claude  New commits landed for task #21 (owner @dana).
+          Reply `confirm-close` to close it, or `keep-open`.
+
+  dana    confirm-close
+  claude  ✅ Task #21 closed.
+```
+
+The whole team can see the request, investigation, and result. The workspace exists only because
+an admin bound this channel to an operator-approved directory and tool set. The completion prompt
+comes from the daemon after it sees new commits; the model cannot manufacture it or close the task.
+
+### Make the small, repeated work disappear
+
+```text
+#platform
+
+  alice   @claude remember for this channel: production deploys stop Fridays at 15:00 UTC
+  claude  Saved to channel memory.
+
+  bob     @claude every weekday at 09:15, ask for overnight incidents and today's risky changes
+  claude  Routine created: "morning risk check" (15 9 * * 1-5).
+
+  alice   @claude what did #security decide about service-account rotation?
+  claude  #security agreed on 30-day rotation, with a 7-day overlap during rollout.
+          That channel is visible because both you and I are members.
+```
+
+A mention starts one continuous thread session. After that, teammates can reply normally without
+mentioning the bot again. DMs always answer. A “thinking…” reply appears immediately and is edited
+in place when the work finishes; the footer always names the model that actually answered.
+
+## What you can hand it
+
+You do not need to learn commands. Ask for work in ordinary language:
+
+```text
+@claude summarize the decision in this thread and remember the final constraint
+@claude compare this architecture PDF with what we decided last month
+@claude what is blocking the mobile release across the project?
+@claude ask design and security for the decisions we still need
+@claude turn this request into a task after the API migration
+@claude every Monday at 10, post the open risks and owners
+@claude what did #ops say about the maintenance window?
+@claude use the repo to reproduce this failure, fix it, run the tests, and commit it
+@claude switch this thread to sonnet
+@claude only respond when mentioned in this channel
+```
+
+The useful difference is that these requests are connected. A document can reveal a decision;
+that decision can be routed to its owner; their answer becomes project context; the resulting work
+can be tracked, implemented in a workspace, and closed only by the person who owns it.
+
+## Why teams choose it
+
+### It behaves like a teammate, not a stateless chat box
+
+Each Mattermost thread maps to a resumable CLI session. Follow-ups send only what is new, while the
+Mattermost thread remains the source of truth. If the CLI session is lost, the bot rebuilds it from
+the thread automatically. Channel memory preserves durable facts and decisions without turning the
+entire transcript into permanent memory.
+
+### It respects the org chart where it matters
+
+Admins assign team-scoped roles such as product, design, reliability, or backend, together with a
+plain-language description of what each role owns. When work crosses one of those boundaries, the
+bot pauses the dependent part and asks the right person. Questions, answers, overrides, tasks, and
+dependencies are durable across every channel in the Mattermost team.
+
+### It can work in a repo without receiving the keys to everything
+
+Workspaces are opt-in. An operator first declares the directories and capabilities that may ever
+be granted; a real Mattermost system admin can then bind one channel to one of those roots. A
+channel may be read-only, limited to one project skill, or allowed to run tests and make changes.
+Anything outside the grant remains unavailable.
+
+### It fails out loud
+
+An unavailable model is never silently replaced. A skipped attachment is named. An unauthorized
+cross-channel read or workspace change is declined. Backend errors are posted to the thread instead
+of being turned into a canned answer or disappearing.
 
 ## Quick start
 
-Prerequisites: Docker, Node ≥ 22.18, and the [Claude Code
-CLI](https://docs.anthropic.com/en/docs/claude-code) installed and signed in with your
-subscription (`npm install -g @anthropic-ai/claude-code`, then run `claude` once to log in) —
-the bot shells out to it for every reply. Using a non-default install path? Set `CLAUDE_BIN`.
+You need:
+
+- Docker
+- Node.js ≥ 22.18 (or ≥ 23.6)
+- the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in
+  with an active subscription
+
+Then:
 
 ```bash
-# 1. Configure — the provision script in step 2 fills BOT_TOKEN in for you
+# Configure the daemon. The provisioning script fills BOT_TOKEN in the next step.
 cp .env.example .env
 
-# 2. Start Mattermost (Docker) and provision team/users/bot — writes BOT_TOKEN into .env
+# Start a local Mattermost stack and provision a team, users, and the bot.
 scripts/mattermost-up.sh
 
-# 3. Run the bot (zero deps, no build)
-npm start
+# Start Stakeholders Tag. There are no packages to install and no build step.
+yarn start
 ```
 
-Log into http://localhost:8065, invite `@claude` to a channel, and tag it. Already running
-Mattermost? Create a bot account, drop its token in `.env`, and skip step 2.
+Open [http://localhost:8065](http://localhost:8065), invite `@claude` to a channel, and mention it.
 
-## Everything it does
+Already running Mattermost? Create a bot account, put its token in `.env`, and skip the Docker
+provisioning step. If the Claude CLI is installed somewhere outside `PATH`, set `CLAUDE_BIN`.
 
-**In conversation**
+> Re-running `scripts/mattermost-up.sh` regenerates `BOT_TOKEN` and rewrites `.env`. Restart the
+> daemon afterward.
 
-- **Thread = session** — one mention, then free-flowing follow-ups
-- **DMs** always answer, no mention needed
-- **Edit-in-place progress** — instant placeholder, edited into the final answer
-- **Honest footer** — every reply names the model and backend that served it
-- **Explicit errors** — every failure posts its reason; nothing fails silently
-- **Reconnect catch-up** — after a WebSocket drop, recently active threads are re-checked for
-  missed replies
+## Capabilities at a glance
 
-**Memory & automation**
+| Need | What Stakeholders Tag does |
+|---|---|
+| Continue a conversation | One mention joins the thread; later replies resume the same CLI session without another mention |
+| Work with real artifacts | Downloads thread attachments and grants Claude read access only to that thread's size-capped files; images and PDFs are supported |
+| Preserve decisions | Adds, lists, corrects, and removes curated channel memory through conversation |
+| Coordinate across a project | Shares ordered tasks, dependencies, stakeholder questions, and recorded decisions across all channels in a Mattermost team |
+| Reach the right owner | Routes questions using admin-defined stakeholder roles and zones of responsibility; identities are verified by the daemon |
+| Automate recurring work | Turns natural-language schedules into channel routines and lets channel members list, disable, or remove them |
+| Bring in another channel | Reads a channel only when both the requester and the bot are members; DMs cannot be pulled into channel context |
+| Choose the right model | Supports per-thread and per-channel model selection against an operator allowlist; every reply reports the model used |
+| Control attention | Supports channel quiet mode while keeping mentions and pending stakeholder answers responsive |
+| Work in code | Runs real Claude Code in a channel bound to one approved root with an explicit tool, MCP, and skill grant |
+| Keep completion accountable | Tracks project work and requires the task owner—not the model—to confirm terminal status |
+| Recover cleanly | Reconnects with backoff, checks recently active threads for missed posts, and reports every failure explicitly |
 
-- **Channel memory** — "remember for this channel: …"; list, correct, remove via chat
-- **Routines** — "every weekday at 9am post a standup reminder" → real cron-scheduled runs
-- **Model switching** — per-thread or channel default, validated against an operator allowlist
-- **Quiet mode** — "only respond when mentioned"; a mention always re-engages
-- **First-join intro** — on invite, reads recent history and suggests tasks it could take on
-- **Cross-channel reads** — "what did #eng-updates say about the deploy window?" pulls context
-  from another channel, but only if **both** the bot **and the requester** are members of it
+The complete behavior map and implementation notes live in [docs/DESIGN.md](docs/DESIGN.md).
 
-The full feature catalog and architecture live in [docs/DESIGN.md](docs/DESIGN.md).
+## Security is part of the product
 
-## The trust model
+By default, the model receives the conversation but no shell or credentials. When attachments are
+enabled, it may also receive a tightly scoped read grant for that thread's downloaded files. It
+returns a structured response containing a reply and proposed operations. The daemon—not the
+model—validates and performs those operations against Mattermost and its own durable state.
 
-Most chat bots hand the LLM the keys and hope for the best. Here the LLM is never given tools,
-shell, or credentials by default (`claude -p --tools ""`). Each turn it returns JSON —
-`{ "reply": …, "ops": [...] }` — and the daemon validates and enacts each op itself. Everything
-the bot can affect lives in one of three tiers:
+That boundary creates three distinct trust levels:
 
-| Tier | What lives there | Who changes it | How it's enforced |
-|---|---|---|---|
-| **Chat ops** | memory, model switching, routines, quiet mode, cross-channel reads | anyone, by talking to the bot | daemon validates every op against ground truth: model allowlist, cron syntax, live channel-membership lookups |
-| **Workspaces** | per-channel tool/directory grants | Mattermost **system admins** (chat or CLI) | the daemon re-fetches the triggering user's real roles over the API — never trusting who the model *says* asked — then caps the grant at an env-only operator ceiling |
-| **`admin.json`** | where the bot runs, standing instructions | the operator, **CLI only** | deliberately not an op: no schema entry, no code path from channel content to this store |
+| Level | Examples | Who controls it |
+|---|---|---|
+| Conversation operations | Channel memory, routines, model choice, project tasks, stakeholder questions, authorized channel reads | The model proposes; the daemon validates limits, identities, membership, and current state before acting |
+| Admin-gated grants | Stakeholder role assignments and per-channel workspaces | A verified Mattermost `system_admin`, still bounded by the operator's configured ceiling |
+| Operator control plane | Where the bot may run and its standing global/channel instructions | CLI or file access only; there is no conversation operation that can rewrite it |
 
-The worst prompt injection in a channel can do is produce a bad reply or an op that gets rejected.
-It cannot expand where the bot runs, rewrite its standing instructions, or reach a directory or
-tool the operator never pre-approved. Full analysis in [docs/DESIGN.md](docs/DESIGN.md) and
-[SECURITY.md](SECURITY.md).
+A prompt injection may still produce a bad model reply, but it cannot grant itself a directory,
+invent a stakeholder identity, expand the tool ceiling, or rewrite the operator's instructions.
+See [SECURITY.md](SECURITY.md) and [docs/DESIGN.md](docs/DESIGN.md) for the full threat model.
+
+Backend processes are also started without `BOT_TOKEN` or variables the daemon loaded from `.env`.
+Variables already exported by the daemon's parent process remain available, so run it under a
+dedicated account with a minimal environment and keep provider/deployment secrets in `.env` rather
+than a shell profile.
+
+## Workspaces
+
+Safe, tool-less conversation is the default. To turn a channel into a coding workspace, the
+operator defines the maximum possible grant in `.env`:
+
+```dotenv
+WORKSPACE_ROOTS=checkout:/srv/repos/checkout
+WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash,Skill
+WORKSPACE_ALLOWED_SKILLS=analytics,ship-feature
+```
+
+A Mattermost system admin can then bind a channel in conversation:
+
+```text
+@claude set this channel's workspace to checkout with Read, Grep, Bash,
+and only the ship-feature skill
+```
+
+Or the operator can do it directly:
+
+```bash
+yarn admin set-channel-workspace <channelId> checkout Read,Grep,Bash,Skill "" ship-feature
+```
+
+Important guardrails:
+
+- A channel can never reach a root, tool, MCP server, or skill outside the operator ceiling.
+- Admin identity is fetched fresh from Mattermost when the change is enacted; the model's claim
+  about who asked is irrelevant.
+- User-level Claude settings and personal skills are excluded, and bundled skills are disabled.
+  Non-bundled host plugin skills are a documented caveat; use a dedicated HOME or the pruned
+  worktree workflow when hard skill isolation is required.
+- Attachments are readable in a workspace only when its existing grant already includes `Read`.
+- Narrowing the operator ceiling makes an incompatible channel revert to the safe, tool-less mode.
+- New commits can trigger a task-closing proposal, but only the task owner can confirm it.
+
+For strict physical skill isolation, `scripts/skill-worktree.sh` creates a pruned git worktree that
+contains only the skills intended for that channel.
 
 ## Operating it
 
-An operator (not chat) controls where the bot runs and what it's standing-instructed to do:
+The operator CLI controls where the bot runs and what standing instructions it receives:
 
 ```bash
-npm run admin -- show                                            # pretty-print DATA_DIR/admin.json
-npm run admin -- set-policy allowlist                            # scope the bot to allowed channels/teams
-npm run admin -- allow-channel <channelId>
-npm run admin -- set-global-instructions "<text>"                # org-wide system-prompt addendum
-npm run admin -- set-channel-instructions <channelId> "<text>"   # per-channel, outranks channel memory
-npm run admin -- audit                                           # channels + full memory/routines dump
-npm run admin -- --help                                          # everything else
+yarn admin show
+yarn admin set-policy allowlist
+yarn admin allow-channel <channelId>
+yarn admin set-global-instructions "<text>"
+yarn admin set-channel-instructions <channelId> "<text>"
+yarn admin audit
+yarn admin --help
 ```
 
-Locked-out channels get a one-time explicit notice instead of silence; DMs are always exempt.
-`CHANNEL_POLICY` / `ALLOWED_CHANNELS` / `ALLOWED_TEAMS` / `GLOBAL_INSTRUCTIONS` env vars seed
-`admin.json` on the very first run only — after that the CLI (or hand-editing the JSON) is the
-sole source of truth.
+Locked-out channels receive one explicit notice instead of silence; DMs are exempt. The
+`CHANNEL_POLICY`, `ALLOWED_CHANNELS`, `ALLOWED_TEAMS`, and `GLOBAL_INSTRUCTIONS` environment
+variables seed `admin.json` only on first run. After that, the CLI or a direct file edit is the
+source of truth.
 
-## Workspaces: turn a channel into a coding agent
+Durable state is stored under `DATA_DIR`:
 
-By default every channel runs the safe, tool-less mode. An operator can opt a channel into **real
-Claude Code capabilities** — file access, `Bash`, MCP servers — bound to one specific,
-pre-approved directory:
+- JSON for thread state, channel memory, routines, sessions, workspace grants, and admin config
+- `stakeholders.db` for team roles, project tasks, questions, and decisions
+- per-thread downloaded files under `attachments/`
 
-```bash
-# 1. The operator declares the ceiling (env-only, restart required):
-WORKSPACE_ROOTS=app-a:/srv/repos/app-a
-WORKSPACE_ALLOWED_TOOLS=Read,Grep,Glob,Bash
-
-# 2. A Mattermost system admin binds a channel to it — in chat:
-"@claude set this channel's workspace to app-a with tools Read and Bash"
-#    …or via CLI:
-npm run admin -- set-channel-workspace <channelId> app-a Read,Bash
-```
-
-From then on the whole channel talks to a coding agent that lives in that repo — ask it to read
-code, run tests, or investigate a bug, together, in-thread. The guardrails:
-
-- **The ceiling is a hard wall.** Roots, tools, and the MCP catalog are env/file-only. No chat
-  message — not even from a real admin — can bind a channel outside the pre-declared list.
-- **The admin check is live.** Enactment re-fetches the triggering user's actual Mattermost roles
-  (cache-bypassing, so a demotion takes effect immediately) and requires `system_admin`; the
-  model's claims about who asked are never trusted.
-- **Shrinking is safe.** If the operator later narrows the ceiling, affected channels silently
-  revert to the tool-less default instead of erroring.
-- **The host's own Claude config never leaks in.** Workspace calls run with
-  `--setting-sources project --permission-mode dontAsk`: only the target repo's checked-in
-  `.claude/` applies, and any tool outside the grant is denied without prompting or hanging.
+The Claude Code CLI also stores resumable session transcripts under the daemon user's
+`~/.claude/projects/`. Keep `DATA_DIR` and the daemon account's home directory on storage that
+matches your retention requirements.
 
 ## Backends
 
-| Backend | Command | Auth | Workspaces |
+| Backend | Authentication | Sessions and attachments | Coding workspaces |
 |---|---|---|---|
-| `claude` (default) | `claude -p --output-format json` | Claude Code subscription (OAuth) | ✅ |
-| `opencode` | `opencode run --format json` | ChatGPT subscription | ❌ declines explicitly |
+| `claude` (default) | Claude Code subscription OAuth | Yes | Yes |
+| `opencode` | ChatGPT subscription | No; stateless turns | No; declined explicitly |
 
-Backend subprocesses are spawned with `BOT_TOKEN` **and every value loaded from `.env`** scrubbed
-from their environment, so even a Bash-granted workspace can't read your secrets out of the process
-environment. Variables you exported in your own shell before starting the daemon are left intact
-(the CLI needs `HOME`/`PATH`), so keep provider secrets in `.env`, not your shell profile.
+The `opencode` backend expects a `provider/model` identifier. Model availability is never faked or
+substituted: if the configured backend cannot serve the request, the bot reports the error.
 
 ## FAQ
 
-**Do I need an API key?** No. The `claude` backend uses the Claude Code subscription's own OAuth
-login; the `opencode` backend uses a ChatGPT subscription.
+### Do I need an API key?
 
-**Where does my data live?** Durable state (memory, routines, thread state, admin config) is plain
-JSON files under `DATA_DIR` on your machine. Conversations go from your Mattermost server to the
-daemon to the model backend — nowhere else.
+No. The default backend uses the Claude Code CLI's subscription login. The optional `opencode`
+backend can use a ChatGPT subscription.
 
-**Can it answer in a channel it wasn't invited to?** No. Mattermost only delivers events for the
-bot's own channels, and cross-channel reads additionally require the *requester* to be a member of
-the target channel — one open channel can't be leveraged to read a private one.
+### Does self-hosted mean conversation content never reaches a model provider?
 
-**How is this different from Claude Tag?** Same working model — thread sessions, memory, routines,
-the model-emits-intent/daemon-enacts trust boundary — but self-hosted, for Mattermost, with
-extensions Claude Tag doesn't have (workspaces, cross-channel reads). The feature-by-feature
-mapping is in [docs/DESIGN.md](docs/DESIGN.md).
+No. Mattermost, the daemon, permissions, and durable state are self-hosted, but the selected model
+backend must receive the prompt and any attachment content it is asked to read. Stakeholders Tag
+removes the extra hosted bot vendor and keeps the control plane on your infrastructure; it does
+not make the model itself local.
+
+### Can it read a private channel just because the bot is a member?
+
+No. A cross-channel read requires both the bot and the real requester to be members of the target
+channel. DMs and group messages are excluded entirely.
+
+### What happens when the model is wrong about permissions or identity?
+
+Its proposed operation is rejected. The daemon resolves live users, roles, memberships, task
+owners, allowlists, and workspace ceilings itself. Security decisions do not trust model-authored
+claims.
+
+### How is this different from Claude Tag?
+
+It brings the thread-session, memory, routines, attachments, and trusted-operation model to
+Mattermost as a self-hosted project. It also adds team-wide stakeholder routing, a durable project
+task and decision layer, approved coding workspaces, and owner-confirmed task closing. The
+feature-by-feature comparison is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Development
 
 ```bash
-npm test            # unit tests (node --test, zero deps, colocated with sources)
-npm run typecheck   # strict tsc --noEmit (fetches typescript + @types/node without saving them)
-e2e/README.md       # E2E scenarios via playwright-cli against the Docker stack
+yarn test            # node:test unit suite, colocated with source files
+yarn typecheck       # strict tsc --noEmit
 ```
 
-There is no build step and no lint config. `tsconfig.json` (strict, `noEmit`) is enforced by
-`npm run typecheck`, which installs `typescript` and `@types/node` with `--no-save` — the
-committed dependency count stays at zero. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, code
-style, and the hard constraints (zero dependencies is a feature, not an accident).
+There is no build step and no lint script. Node runs the TypeScript files directly with erasable
+syntax, and the repository deliberately has zero runtime and development dependencies. Manual E2E
+scenarios against the real Docker stack are documented in [e2e/README.md](e2e/README.md), with
+dated results in [e2e/RESULTS.md](e2e/RESULTS.md).
+
+Before contributing, read [CONTRIBUTING.md](CONTRIBUTING.md). The zero-dependency rule, strict
+TypeScript checks, explicit `.ts` imports, and explicit error behavior are project constraints—not
+cleanup items.
 
 Security issues: see [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT—see [LICENSE](LICENSE).
 
 ## Trademarks & affiliation
 
 This is an independent, community-built project. It is **not affiliated with, endorsed by, or
-supported by Anthropic PBC or Mattermost, Inc.** "Claude" and "Mattermost" are trademarks of their
+supported by Anthropic PBC or Mattermost, Inc.** “Claude” and “Mattermost” are trademarks of their
 respective owners. Running it requires your own Claude Code subscription (or a ChatGPT/OpenAI
-subscription via the `opencode` backend); it does not redistribute or repackage either company's
-software or credentials.
+subscription through the `opencode` backend); it does not redistribute or repackage either
+company's software or credentials.
 
 **You are responsible for complying with your model provider's terms of use.** Consumer
-subscriptions (Claude, ChatGPT) are individual accounts with usage policies that may restrict
-sharing an account's output with a team or driving it through automation. Review the terms that
-apply to your plan before pointing this bot at a shared channel; nothing in this project changes
-what your subscription permits.
+subscriptions are individual accounts with usage policies that may restrict sharing output with a
+team or driving the account through automation. Review the terms that apply to your plan before
+pointing the bot at a shared channel; this project does not change what your subscription permits.
