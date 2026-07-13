@@ -25,10 +25,11 @@
 //   Commits the model makes in the worktree share the repo's ref store (refs/heads is shared), so
 //   the auto-close branch-tip peek on the repo root still sees new branches/commits.
 //
-//   Fail-closed everywhere: a repo that is not a real git repository, a tool the operator granted
-//   that opencode can't express safely (Skill / scoped Bash / MCP), or a worktree we cannot verify
-//   stripped-and-isolated all DECLINE explicitly (a thrown BackendError → an error reply), never a
-//   silent tool-less downgrade.
+//   Fail-closed everywhere: a repo that is not a real git repository, a grant opencode can't
+//   express safely (scoped Bash / MCP / Skill without an explicit skills allowlist), or a worktree
+//   we cannot verify stripped-and-isolated all DECLINE explicitly (a thrown BackendError → an
+//   error reply), never a silent tool-less downgrade. Per-channel skills ARE supported: an
+//   explicit allowlist becomes an agent-level `permission.skill` rule map (see OpencodeToolConfig).
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -57,19 +58,37 @@ export interface OpencodeToolConfig {
    * otherwise — so a granted tool never PROMPTS (which would hang headless) and an ungranted one is
    * denied even if some other layer offered it. */
   permission: Record<string, "allow" | "deny">;
+  /** Per-skill rule map ({"*": "deny", <granted>: "allow"}) enforcing the channel's skills
+   * allowlist; present ONLY when skills are granted. Two load-bearing placement facts (both
+   * verified live 1.17.18 — resolved-rule dumps + a blocked forced invocation):
+   *   - It MUST be emitted at AGENT level (`agent.<name>.permission.skill`), never top-level: the
+   *     compiled permission list is evaluated LAST-match-wins and a top-level skill map gets a
+   *     system-appended trailing `skill/*​/allow` rule AFTER it — it validates but silently does
+   *     not enforce. Agent-level rules land last and win.
+   *   - Key INSERTION ORDER is rule order: `"*": "deny"` must be the FIRST key or it would
+   *     override the named allows.
+   * A denied skill is both hidden from <available_skills> and rejected on invocation (clean tool
+   * error, no hang) — the same gate shape as claude's skillOverrides "off". */
+  skillPermission?: Record<string, "allow" | "deny">;
 }
 
 /**
  * Map an operator-validated workspace grant to an opencode tool/permission config, or DECLINE.
  * Pure/exported so the trust logic is unit-testable. Declines (never silently narrows) when the
  * grant contains anything opencode can't express within the ceiling:
- *   - `Skill` — per-channel skill gating is a claude-only `skillOverrides` mechanism; opencode has
- *     no equivalent, so a Skill grant here would be unenforceable.
  *   - a scoped pattern like `Bash(git *)` — opencode's tools map is bare on/off; honoring only the
  *     bare name would silently WIDEN `Bash(git *)` to full bash, so decline instead.
- *   - MCP servers or a NON-EMPTY per-channel skills allowlist — out of scope on opencode (another
- *     config merge / discovery surface); decline rather than ignore.
+ *   - MCP servers — out of scope on opencode (another config merge / discovery surface).
+ *   - `Skill` WITHOUT an explicit skills allowlist — on claude an omitted allowlist means "all
+ *     project skills" enforced by a superset catalog walk + denylist; opencode's gate is an
+ *     ALLOWLIST rule map, and expressing "all" as `{"*": "allow"}` would also expose opencode's
+ *     BUILT-IN skills (customize-opencode) and anything else discovery finds — past the
+ *     repo-scoped operator intent. Only an explicit list is provably fail-closed here.
+ *   - a granted skill name containing `*` — opencode matches rule keys as PATTERNS, so a literal
+ *     "*" (or "foo-*") grant would silently widen the allowlist.
  *   - any unknown/unmapped tool name.
+ * Skills (`Skill` tool + non-empty allowlist) ARE supported: the skill tool is enabled and the
+ * allowlist becomes `skillPermission` — see OpencodeToolConfig for the two placement invariants.
  */
 export function mapWorkspaceTools(workspace: {
   tools: string[];
@@ -82,14 +101,26 @@ export function mapWorkspaceTools(workspace: {
       reason: `MCP servers are not supported on the opencode backend (granted: ${workspace.mcpServerNames?.join(", ")})`,
     };
   }
-  // A NON-EMPTY skills allowlist is a claude-only feature. An empty array (or undefined) means "no
-  // skills granted" — resolveWorkspace defaults an omitted grant to the operator ceiling, which is
-  // `[]` when WORKSPACE_ALLOWED_SKILLS is unset — and must NOT be mistaken for a skills request.
-  if ((workspace.skills ?? []).length > 0) {
+  const skillToolGranted = workspace.tools.some((t) => t === "Skill");
+  // skills === undefined means "no per-channel allowlist" (resolveWorkspace under a "*" ceiling:
+  // ALL project skills). Declined here when Skill is granted — see the doc comment above. An empty
+  // array (the resolved shape under an empty ceiling) is "no skills granted", not a skills request.
+  if (skillToolGranted && workspace.skills === undefined) {
     return {
       ok: false,
-      reason: `per-channel skill allowlists are a claude-only feature (granted: ${workspace.skills?.join(", ")}); grant a workspace without skills on the opencode backend`,
+      reason:
+        'the opencode backend needs an EXPLICIT per-channel skills allowlist to grant "Skill" ' +
+        '(rebind with workspace_set including "skills": [...]); an unrestricted skill grant is not enforceable fail-closed here',
     };
+  }
+  const grantedSkills = skillToolGranted ? (workspace.skills ?? []) : [];
+  for (const name of grantedSkills) {
+    if (name.includes("*")) {
+      return {
+        ok: false,
+        reason: `skill name "${name}" contains "*", which opencode's permission rules treat as a pattern — grant exact skill names on the opencode backend`,
+      };
+    }
   }
   const toolMap: Record<string, boolean> = { "*": false };
   let bash = false;
@@ -102,15 +133,14 @@ export function mapWorkspaceTools(workspace: {
         reason: `scoped tool patterns like "${tool}" are not supported on the opencode backend (grant the bare tool name, or use the claude backend for scoped grants)`,
       };
     }
-    if (tool === "Skill") {
-      return {
-        ok: false,
-        reason: 'the "Skill" tool is a claude-only feature; grant a workspace without Skill on the opencode backend',
-      };
-    }
+    // `Skill` never goes through OPENCODE_TOOL_MAP: the skill tool is only enabled TOGETHER with
+    // its skillPermission allowlist below — a bare `skill: true` would offer EVERY discovered
+    // skill. With an empty allowlist the tool simply stays off (claude parity: Skill granted with
+    // all catalog skills overridden "off" is equally uninvocable).
+    if (tool === "Skill") continue;
     const id = OPENCODE_TOOL_MAP[tool];
     if (id === undefined) {
-      return { ok: false, reason: `tool "${tool}" has no opencode equivalent (supported: ${Object.keys(OPENCODE_TOOL_MAP).join(", ")})` };
+      return { ok: false, reason: `tool "${tool}" has no opencode equivalent (supported: ${Object.keys(OPENCODE_TOOL_MAP).join(", ")}, Skill)` };
     }
     toolMap[id] = true;
     if (id === "bash") bash = true;
@@ -120,17 +150,26 @@ export function mapWorkspaceTools(workspace: {
     // adding a `WebFetch → webfetch` map entry later also flips its permission, not just its tool.
     if (id === "webfetch") webfetch = true;
   }
-  return {
-    ok: true,
-    config: {
-      toolMap,
-      permission: {
-        bash: bash ? "allow" : "deny",
-        edit: edit ? "allow" : "deny",
-        webfetch: webfetch ? "allow" : "deny",
-      },
+  let skillPermission: Record<string, "allow" | "deny"> | undefined;
+  if (grantedSkills.length > 0) {
+    toolMap.skill = true;
+    // `"*": "deny"` FIRST — key insertion order is rule order, last match wins (see
+    // OpencodeToolConfig). The names are admin-granted and ceiling-validated; they must match the
+    // skill's frontmatter `name` (what opencode keys skills by — for well-formed skills identical
+    // to the directory name). A mismatch stays DENIED, never widened.
+    skillPermission = { "*": "deny" };
+    for (const name of grantedSkills) skillPermission[name] = "allow";
+  }
+  const config: OpencodeToolConfig = {
+    toolMap,
+    permission: {
+      bash: bash ? "allow" : "deny",
+      edit: edit ? "allow" : "deny",
+      webfetch: webfetch ? "allow" : "deny",
     },
   };
+  if (skillPermission !== undefined) config.skillPermission = skillPermission;
+  return { ok: true, config };
 }
 
 /**
@@ -153,6 +192,10 @@ export function buildWorkspaceConfigJson(args: {
         mode: "primary",
         prompt: args.neutralize(args.system),
         tools: args.config.toolMap,
+        // AGENT-level is load-bearing: a top-level permission.skill map validates but is
+        // neutralized by a system-appended trailing `skill/*/allow` rule (last match wins) —
+        // verified live 1.17.18. Omitted entirely for skill-less grants (byte-identical config).
+        ...(args.config.skillPermission !== undefined ? { permission: { skill: args.config.skillPermission } } : {}),
       },
     },
   });

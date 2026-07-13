@@ -209,14 +209,19 @@ behaviors are graded through these analogues:
   each call runs in a stripped git worktree of the bound repo with `env.PWD` pinned to it (see
   `src/backend/opencode-workspace.ts`). The workspace root must be a **git repo** (opencode needs one
   to isolate; a non-git root declines with an explicit hint). Grants opencode can't express safely —
-  `Skill`, scoped `Bash(git *)`, MCP servers, a non-empty per-channel skills allowlist — DECLINE at
-  call time, so set `WORKSPACE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep` (no `Skill`). Adversarial
+  scoped `Bash(git *)`, MCP servers, `Skill` WITHOUT an explicit skills allowlist — DECLINE at
+  call time. Adversarial
   checks (a bound repo that commits a pwning `opencode.json` + `.opencode/plugin`): the worktree is
   stripped, the plugin never executes, tools stay ceiling-bound, and — critically — the tools operate
   in the worktree (`pwd` proves it), NOT the daemon's own repo. Spawn log: `workspace cwd=…/opencode-worktrees/<hash>, tools=read,write,…`.
-- **Per-channel skills** (51–56): **claude-only** — opencode has no `skillOverrides` equivalent, so a
-  workspace grant with skills declines on opencode. Making this work on opencode is tracked in
-  `docs/BACKLOG.md` (likely path: physically prune non-granted skills from the worktree).
+- **Per-channel skills** (51–56): **both backends** since 2026-07-13 — claude via `skillOverrides`
+  in `--settings`, opencode via an agent-level `permission.skill` rule map (`{"*": "deny",
+  <granted>: "allow"}`; see `docs/DESIGN.md` "Per-channel skills" for the placement landmines).
+  On opencode the grant must carry an EXPLICIT skills allowlist — `Skill` with the allowlist
+  omitted declines. Scenario 54's direct probe uses `opencode run` with the daemon-computed config
+  instead of `claude` stream-json; scenario 55's opencode translation plants a skill in an
+  alternate discovery dir (`.agents/skills/`) and expects the wildcard deny to block it while
+  `opencode debug skill` still discovers it.
 
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

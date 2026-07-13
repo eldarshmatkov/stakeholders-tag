@@ -7,42 +7,24 @@ re-derive the analysis.
 
 ---
 
-## Per-channel skills on the opencode backend (scenarios 51–56)
+## ~~Per-channel skills on the opencode backend (scenarios 51–56)~~ — RESOLVED 2026-07-13
 
-**Status:** claude-only today; the opencode backend **declines** any workspace grant that includes
-the `Skill` tool or a non-empty per-channel skills allowlist (`mapWorkspaceTools` in
-`src/backend/opencode-workspace.ts`). Confirmed live: a channel bound with `Skill` in its tools
-declines every opencode turn.
+**Shipped**, but NOT via the physical-prune path this entry originally sketched: opencode
+(≤ the pinned 1.17.18) turned out to have a native per-skill gate — a `permission.skill` rule map.
+`mapWorkspaceTools` now accepts `Skill` + a NON-EMPTY skills allowlist and emits the `skill` tool
+plus an **agent-level** `{"*": "deny", <granted>: "allow"}` map; a denied skill is hidden from
+`<available_skills>` and cleanly rejected on invocation. Because the wildcard deny is the default,
+it's a fail-closed **allowlist** (no catalog enumeration, no superset caveat — the inverse of
+claude's `skillOverrides` denylist). `Skill` WITHOUT an explicit allowlist, and granted names
+containing `*`, still decline. Design + landmines (top-level placement silently doesn't enforce;
+key order is rule order): `docs/DESIGN.md` "Per-channel skills"; live proof: `e2e/RESULTS.md`
+run 2026-07-13 part 3 (scenarios 51–56 re-run on opencode + OpenAI).
 
-**What's missing.** The claude backend narrows *which* of a repo's skills a channel may invoke via
-Claude Code's `skillOverrides` setting — the daemon computes the repo's full skill catalog
-(`listWorkspaceSkills` in `src/workspace.ts`) and passes `skillOverrides: { <name>: "off" }` in
-`--settings` for every catalog skill **not** in the channel's allowlist, plus
-`disableBundledSkills: true` (see `buildClaudeArgv` / `computeSkillOverrides`). It's a hard
-tool-layer gate — a disabled skill returns `<tool_use_error>Skill … is disabled …>` (verified live,
-e2e scenarios 51–56). opencode has a skills concept (`opencode debug skill` lists them) but **no
-verified per-call "disable these specific skills" knob** equivalent to `skillOverrides`. Silently
-ignoring the allowlist would hand a channel *more* skills than the operator granted — a ceiling
-escape — so the daemon fails closed and declines instead.
+One residual idea kept from the original entry: for hard, config-independent isolation on an
+untrusted repo, binding the channel to a physically skill-pruned worktree
+(`scripts/skill-worktree.sh`) still works on both backends.
 
-**Why deferred.** No blocker on the daemon side; the gap is entirely "opencode has no config-level
-per-skill gate we can compute and pass." Investigating opencode's skill model (and getting it wrong)
-is security-sensitive, and per-channel skills are a niche capability relative to the core workspace
-feature, so it was scoped out of the first opencode-workspace cut.
-
-**Most promising path.** opencode workspaces already run in a **stripped git worktree** of the bound
-repo (`prepareWorktree`). Rather than a config knob, enforce skills by **physically pruning** the
-non-granted skills out of that worktree before the call — keep only the allowlisted skills' files,
-remove the rest — analogous to `scripts/skill-worktree.sh`, which already builds a skill-pruned
-worktree for claude *hard* isolation. This composes cleanly with the existing worktree strip and
-needs no opencode-specific config support. Open questions to resolve first:
-  - How/where does opencode discover and load project skills (dir layout, precedence)? Confirm the
-    physical-prune actually removes them from what opencode offers the model (verify with a forced
-    invocation returning "unknown/disabled", the same bar as e2e scenario 54).
-  - Does a pruned skill leave a dangling reference (a command that names it) that still resolves?
-    Mirror `listWorkspaceSkills`'s superset/fail-open concern.
-  - The `Skill`/skills decline in `mapWorkspaceTools` would relax to "prune + allow"; keep the
-    fail-closed default for anything the prune can't verify.
-
-Until then, per-channel skills remain a **`BACKEND=claude`-only** feature, and the opencode decline
-(explicit, never a silent tool-less downgrade) is the correct interim behavior.
+**Possible future refinement:** support the omitted-allowlist ("all project skills") shape on
+opencode by enumerating frontmatter `name`s from the worktree's skill dirs into explicit allows —
+today that shape declines (fail-closed) because `{"*": "allow"}` would also expose opencode's
+built-in skills.

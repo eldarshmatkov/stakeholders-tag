@@ -28,20 +28,27 @@ A channel can be opted into **real Claude Code capabilities** (a workspace grant
 Mattermost `system_admin` check and a hard, env-only operator ceiling
 (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog). Skills add two
 gates on top: the `Skill` tool must be granted for a channel to invoke any skill at all, and a
-per-channel skill allowlist (bounded by `WORKSPACE_ALLOWED_SKILLS`, enforced via Claude Code's
-`skillOverrides`) restricts *which* skills. Two boundary facts, verified live and worth knowing:
+per-channel skill allowlist (bounded by `WORKSPACE_ALLOWED_SKILLS`) restricts *which* skills —
+enforced via Claude Code's `skillOverrides` on the claude backend and via an agent-level
+`permission.skill` rule map (`{"*": "deny", <granted>: "allow"}`) on the opencode backend. Boundary
+facts, verified live and worth knowing:
 
 - **Host bundled skills are disabled on every workspace call** (`disableBundledSkills: true`).
   Before this, `--setting-sources project` did *not* exclude the daemon host's bundled skills
   (`/code-review`, `/debug`, …) — once `Skill` was granted they were invocable. If your daemon host
   carries additional non-bundled plugin skills you don't want exposed, run it under a HOME without
   them.
-- **The skill allowlist is a denylist under the hood** (catalog − allowlist → "off"), so it is only
-  as complete as the on-disk skill enumeration. It over-includes deliberately (symlinks, nested
-  skills, namespaced commands). For hard, enumeration-independent isolation on an untrusted or
-  unusually-laid-out repo, bind the channel to a **worktree that physically carries only the granted
-  skills** (`scripts/skill-worktree.sh`) rather than relying on the allowlist. See the "Per-channel
-  skills" section of [docs/DESIGN.md](docs/DESIGN.md).
+- **On claude, the skill allowlist is a denylist under the hood** (catalog − allowlist → "off"), so
+  it is only as complete as the on-disk skill enumeration. It over-includes deliberately (symlinks,
+  nested skills, namespaced commands). For hard, enumeration-independent isolation on an untrusted
+  or unusually-laid-out repo, bind the channel to a **worktree that physically carries only the
+  granted skills** (`scripts/skill-worktree.sh`) rather than relying on the allowlist. See the
+  "Per-channel skills" section of [docs/DESIGN.md](docs/DESIGN.md).
+- **On opencode, the allowlist is fail-closed by construction** (default-deny wildcard — anything
+  not explicitly allowed is hidden and rejected, including skills found via alternate discovery
+  dirs, planted mid-session, or built into opencode), but the rule map must sit at AGENT level and
+  the `"*": "deny"` key must come first (top-level placement silently does not enforce — verified
+  live). `Skill` without an explicit per-channel allowlist declines on opencode.
 
 Backend subprocesses do not receive `BOT_TOKEN` or variables that the daemon loaded from `.env`.
 Variables already exported in the daemon's parent environment remain available because the CLI

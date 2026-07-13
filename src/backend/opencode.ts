@@ -293,9 +293,11 @@ export class OpencodeBackend implements Backend {
   // Workspace (tool-using) channels ARE supported, via physical repo isolation: every workspace
   // call runs in a stripped git worktree of the bound repo (config discovery) with env.PWD set to
   // that worktree (tool file operations), so opencode's project-config walk-up, plugin auto-exec,
-  // and PWD-based tool cwd all stay confined to the worktree (see backend/opencode-workspace.ts). A
-  // grant opencode can't express safely (Skill / scoped Bash / MCP) or a non-git root DECLINES the
-  // call explicitly at runtime — never a silent tool-less downgrade.
+  // and PWD-based tool cwd all stay confined to the worktree (see backend/opencode-workspace.ts).
+  // Per-channel skills are supported too: an EXPLICIT skills allowlist + the Skill tool become the
+  // skill tool plus an agent-level permission.skill rule map. A grant opencode can't express safely
+  // (scoped Bash / MCP / Skill without an explicit allowlist) or a non-git root DECLINES the call
+  // explicitly at runtime — never a silent tool-less downgrade.
   supportsWorkspaces = true;
   /** Attachments are PUSHED as message files (-f), not offered via a Read grant — the hint the
    * prompt builders append must not promise a Read tool this backend never grants. */
@@ -405,10 +407,11 @@ export class OpencodeBackend implements Backend {
     session?: SessionSpec;
     attachmentsDir?: string;
   }): Promise<BackendResult> {
-    // Workspace (tool-using) turn: map the operator-validated grant to opencode tools (declining
-    // anything opencode can't express safely — Skill/scoped-Bash/MCP), then run in a stripped,
-    // isolated git worktree of the bound repo so no project config/plugin escapes the ceiling. Both
-    // failures throw an explicit BackendError (→ error reply), never a silent tool-less run.
+    // Workspace (tool-using) turn: map the operator-validated grant to opencode tools + skill
+    // permissions (declining anything opencode can't express safely — scoped Bash / MCP / Skill
+    // without an explicit skills allowlist), then run in a stripped, isolated git worktree of the
+    // bound repo so no project config/plugin escapes the ceiling. Both failures throw an explicit
+    // BackendError (→ error reply), never a silent tool-less run.
     let configJson: string;
     let runCwd: string;
     let workspaceNote = "";
@@ -424,7 +427,13 @@ export class OpencodeBackend implements Backend {
         config: mapped.config,
         neutralize: neutralizeConfigInterpolation,
       });
-      workspaceNote = `, workspace cwd=${runCwd}, tools=${Object.keys(mapped.config.toolMap).filter((t) => t !== "*").join(",") || "none"}`;
+      const skillNote =
+        mapped.config.skillPermission !== undefined
+          ? `, skills=${Object.keys(mapped.config.skillPermission)
+              .filter((k) => k !== "*")
+              .join(",")}`
+          : "";
+      workspaceNote = `, workspace cwd=${runCwd}, tools=${Object.keys(mapped.config.toolMap).filter((t) => t !== "*").join(",") || "none"}${skillNote}`;
     } else {
       runCwd = this.defaultCwd;
       // Strip the shared tool-less cwd on EVERY spawn, not just at construction: a Bash-granted

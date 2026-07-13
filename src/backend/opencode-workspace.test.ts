@@ -60,11 +60,7 @@ test("mapWorkspaceTools: an EMPTY skills array is not a skills request (resolveW
   assert.equal(r.ok, true);
 });
 
-test("mapWorkspaceTools: Skill / scoped Bash / MCP / non-empty skills / unknown tools all DECLINE", () => {
-  const skill = mapWorkspaceTools({ tools: ["Read", "Skill"] });
-  assert.equal(skill.ok, false);
-  if (!skill.ok) assert.match(skill.reason, /Skill/);
-
+test("mapWorkspaceTools: scoped Bash / MCP / unknown tools all DECLINE", () => {
   const scoped = mapWorkspaceTools({ tools: ["Bash(git *)"] });
   assert.equal(scoped.ok, false);
   if (!scoped.ok) assert.match(scoped.reason, /scoped/);
@@ -73,13 +69,55 @@ test("mapWorkspaceTools: Skill / scoped Bash / MCP / non-empty skills / unknown 
   assert.equal(mcp.ok, false);
   if (!mcp.ok) assert.match(mcp.reason, /MCP/);
 
-  const skills = mapWorkspaceTools({ tools: ["Read"], skills: ["analytics"] });
-  assert.equal(skills.ok, false);
-  if (!skills.ok) assert.match(skills.reason, /skill/i);
-
   const unknown = mapWorkspaceTools({ tools: ["Read", "NotATool"] });
   assert.equal(unknown.ok, false);
   if (!unknown.ok) assert.match(unknown.reason, /NotATool/);
+});
+
+// ---- per-channel skills (Skill tool + explicit allowlist -> agent-level permission.skill) -------
+
+test("mapWorkspaceTools: Skill + explicit allowlist enables the skill tool with a deny-wildcard rule map", () => {
+  const r = mapWorkspaceTools({ tools: ["Read", "Skill"], skills: ["alpha-report", "beta-report"] });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.config.toolMap.skill, true);
+  assert.deepEqual(r.config.skillPermission, { "*": "deny", "alpha-report": "allow", "beta-report": "allow" });
+  // Key INSERTION ORDER is rule order and rules are evaluated last-match-wins (verified live
+  // 1.17.18): the "*" deny MUST come first or it would override the named allows.
+  assert.deepEqual(Object.keys(r.config.skillPermission ?? {}), ["*", "alpha-report", "beta-report"]);
+});
+
+test("mapWorkspaceTools: Skill WITHOUT an explicit allowlist (undefined = all project skills) DECLINES", () => {
+  // On claude, skills: undefined means "all project skills" via the superset-catalog denylist. The
+  // opencode gate is an allowlist rule map; "all" would need {"*": "allow"}, which also exposes
+  // opencode's BUILT-IN skills — not expressible fail-closed, so it must decline, never widen.
+  const r = mapWorkspaceTools({ tools: ["Read", "Skill"] });
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.match(r.reason, /allowlist/i);
+});
+
+test("mapWorkspaceTools: Skill + EMPTY allowlist runs with the skill tool OFF (nothing invocable, claude parity)", () => {
+  const r = mapWorkspaceTools({ tools: ["Read", "Skill"], skills: [] });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.config.toolMap.skill, undefined);
+  assert.equal(r.config.skillPermission, undefined);
+});
+
+test("mapWorkspaceTools: a skills allowlist WITHOUT the Skill tool leaves the skill tool off (claude parity: allowlist moot without the tool)", () => {
+  const r = mapWorkspaceTools({ tools: ["Read"], skills: ["analytics"] });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.config.toolMap.skill, undefined);
+  assert.equal(r.config.skillPermission, undefined);
+});
+
+test("mapWorkspaceTools: a granted skill name containing '*' DECLINES (opencode rule keys are patterns)", () => {
+  const r = mapWorkspaceTools({ tools: ["Skill"], skills: ["*"] });
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.match(r.reason, /pattern/);
+  const prefix = mapWorkspaceTools({ tools: ["Skill"], skills: ["internal-*"] });
+  assert.equal(prefix.ok, false);
 });
 
 test("OPENCODE_TOOL_MAP covers exactly the mappable built-ins", () => {
@@ -105,6 +143,29 @@ test("buildWorkspaceConfigJson: granted tools + neutralized prompt, no extra too
   assert.equal(cfg.permission.bash, "allow");
   assert.match(cfg.agent["stakeholders-tag"].prompt, /\{ file:/);
   assert.doesNotMatch(cfg.agent["stakeholders-tag"].prompt, /\{file:/);
+  // A skill-less grant must not emit an agent-level permission block at all (byte-shape guard:
+  // the pre-skills config stays identical, and no accidental default ever rides along).
+  assert.equal(cfg.agent["stakeholders-tag"].permission, undefined);
+});
+
+test("buildWorkspaceConfigJson: the skills allowlist lands at AGENT level with the '*' deny first", () => {
+  const mapped = mapWorkspaceTools({ tools: ["Read", "Skill"], skills: ["alpha-report"] });
+  assert.equal(mapped.ok, true);
+  if (!mapped.ok) return;
+  const json = buildWorkspaceConfigJson({
+    agent: "stakeholders-tag",
+    system: "sys",
+    config: mapped.config,
+    neutralize: (s) => s,
+  });
+  const cfg = JSON.parse(json);
+  // AGENT-level placement is load-bearing (verified live 1.17.18): a top-level permission.skill
+  // map is silently neutralized by a system-appended trailing skill/*/allow rule.
+  assert.deepEqual(cfg.agent["stakeholders-tag"].permission, { skill: { "*": "deny", "alpha-report": "allow" } });
+  assert.equal(cfg.permission.skill, undefined);
+  assert.equal(cfg.agent["stakeholders-tag"].tools.skill, true);
+  // Serialized key order carries the rule order: the wildcard deny must precede the named allow.
+  assert.ok(json.indexOf('"*":"deny"') < json.indexOf('"alpha-report":"allow"'));
 });
 
 // ---- stripAndVerifyWorktree ---------------------------------------------------------------------

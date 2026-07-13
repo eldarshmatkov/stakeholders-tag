@@ -58,7 +58,7 @@ public docs:
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `yarn admin` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
-| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"; claude backend only). Both backends run workspaces — the opencode backend via physical repo isolation (a stripped git worktree of the bound repo, `env.PWD` pinned to it), declining `Skill`/scoped-`Bash`/MCP grants it can't express safely | ➕ extension beyond Claude Tag parity |
+| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"; both backends — claude via `skillOverrides`, opencode via an agent-level `permission.skill` rule map). Both backends run workspaces — the opencode backend via physical repo isolation (a stripped git worktree of the bound repo, `env.PWD` pinned to it), declining scoped-`Bash`/MCP grants (and `Skill` without an explicit skills allowlist) it can't express safely | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
@@ -178,6 +178,24 @@ skill), and `--disallowedTools "Skill(name)"` **hangs** the CLI when that skill 
 failure class as the `Bash(git *)`-to-`--tools` hang already documented). The official per-skill
 mechanism is the settings-level `skillOverrides` map, which `--settings` accepts as inline JSON in
 headless `-p` mode and which blocks cleanly without hanging.
+
+**On the opencode backend** (verified live against opencode `1.17.18`, e2e scenarios 51–56 re-run
+2026-07-13): the same two gates exist with an inverted enforcement direction. The `Skill` tool grant
+enables opencode's `skill` tool, and the allowlist becomes an **agent-level `permission.skill` rule
+map** in the per-call config: `{"*": "deny", <granted>: "allow"}`. Because the wildcard deny is the
+default, this is a fail-closed **allowlist** — no catalog enumeration, no superset caveat: a skill
+missed by any walk (alternate discovery dirs like `.agents/skills/`, a skill a Write-granted model
+plants mid-session, opencode's built-in `customize-opencode`, host globals) is denied by default. A
+denied skill is hidden from `<available_skills>` AND rejected on invocation with a clean tool error.
+Three hard-won placement facts, all pinned in unit tests: the map must sit at **agent level**
+(top-level `permission.skill` validates but is neutralized by a system-appended trailing
+`skill/*/allow` rule — the compiled rule list is last-match-wins); the `"*": "deny"` key must be
+**inserted first** (key order is rule order); and rule keys match the skill's frontmatter `name`
+(identical to the dir name for well-formed skills — a mismatch stays denied, never widened). Two
+deliberate deviations from claude: `Skill` with an **omitted** allowlist (= "all project skills" on
+claude) DECLINES on opencode — "all" is inexpressible without also allowing built-ins past the
+repo-scoped intent — and a granted name containing `*` declines because opencode treats rule keys
+as patterns.
 
 **Host-skill caveat.** `--setting-sources project` does *not* by itself exclude the daemon host's
 **bundled** skills (`/code-review`, `/debug`, `/loop`, …) — before this change they remained
@@ -385,9 +403,11 @@ paths instead.
    (verified live — a bound channel's `git checkout -b`/commit escaped to the daemon's own repo
    before this was found), so every spawn pins `env.PWD` to the worktree (`buildOpencodeEnv`,
    unit-pinned). Commits share the repo's ref store, so the auto-close branch-tip peek still detects
-   them. Grants opencode can't express safely (`Skill`, scoped `Bash(git *)`, MCP, a non-empty
-   per-channel skills allowlist) DECLINE explicitly at call time — never a silent tool-less run.
-   (Making per-channel skills work on opencode is deferred — see `docs/BACKLOG.md`.)
+   them. Per-channel skills ARE supported: `Skill` + an explicit skills allowlist become the
+   `skill` tool plus an agent-level `permission.skill` rule map (see "Per-channel skills" for the
+   placement landmines). Grants opencode can't express safely (scoped `Bash(git *)`, MCP, `Skill`
+   WITHOUT an explicit allowlist, a granted skill name containing `*`) DECLINE explicitly at call
+   time — never a silent tool-less run.
 
    **Verified-live opencode landmines** (against opencode CLI `1.17.18`; same discipline as the
    claude list): (a) two concurrent processes on one data dir fail with exit 1 `database is
@@ -404,7 +424,15 @@ paths instead.
    (g) the default (agent-less) `opencode run` executes bash/read tools without prompting, and a
    project `opencode.json` in cwd overrides the per-call config — the daemon-authored
    `tools: {"*": false}` agent config PLUS the isolated git-repo cwd are together what hold the
-   tool-less trust boundary, verified live (no tool definitions offered, no tool events).
+   tool-less trust boundary, verified live (no tool definitions offered, no tool events); (h) a
+   TOP-LEVEL `permission.skill` map validates but does NOT enforce — the compiled permission list
+   is evaluated last-match-wins and a system-appended trailing `skill/*/allow` rule lands after
+   top-level config rules (a wildcard-denied skill ran anyway) — only AGENT-level placement
+   enforces, and within the map the `"*": "deny"` key must be inserted FIRST (key order is rule
+   order); (i) skills are discovered from `.opencode/skills/`, `.claude/skills/`, AND
+   `.agents/skills/` (project, walking up to the git root — the worktree `.git` stops it) plus
+   HOME/XDG globals (neutralized by the wiped-HOME pin) plus a BUILT-IN `customize-opencode`
+   skill, and are keyed by frontmatter `name`, not directory name.
 
 Both are subprocess adapters behind one `Backend` interface (`src/backend/types.ts`):
 `complete({system, prompt, model, timeoutSec, workspace?, session?, attachmentsDir?}) → {reply,
