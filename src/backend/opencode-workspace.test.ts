@@ -2,29 +2,40 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   mapWorkspaceTools,
   buildWorkspaceConfigJson,
   prepareWorktree,
+  protectTrackedStripEntries,
   stripAndVerifyWorktree,
   stripConfigEntries,
+  validateWorkspaceRoot,
   worktreeKey,
   WORKSPACE_STRIP_ENTRIES,
   OPENCODE_TOOL_MAP,
 } from "./opencode-workspace.ts";
 
-function initRepo(dir: string): void {
-  mkdirSync(dir, { recursive: true });
+function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+  return env;
+}
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  const env = gitEnv();
   spawnSync("git", ["init", "-q"], { cwd: dir, env });
   spawnSync("git", ["config", "user.email", "t@t.co"], { cwd: dir, env });
   spawnSync("git", ["config", "user.name", "t"], { cwd: dir, env });
   writeFileSync(join(dir, "README.md"), "hello\n");
   spawnSync("git", ["add", "-A"], { cwd: dir, env });
   spawnSync("git", ["commit", "-qm", "init"], { cwd: dir, env });
+}
+
+function gitOut(cwd: string, argv: string[]): string {
+  return spawnSync("git", argv, { cwd, env: gitEnv(), encoding: "utf8" }).stdout ?? "";
 }
 
 // ---- mapWorkspaceTools --------------------------------------------------------------------------
@@ -170,7 +181,7 @@ test("buildWorkspaceConfigJson: the skills allowlist lands at AGENT level with t
 
 // ---- stripAndVerifyWorktree ---------------------------------------------------------------------
 
-test("stripConfigEntries: removes config/plugins WITHOUT requiring .git (guards the tool-less run cwd too)", () => {
+test("stripConfigEntries: removes config/plugins WITHOUT requiring .git (guards the tool-less run cwd too)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-strip-toolless-"));
   try {
     // no .git here — the shared tool-less opencode-cwd is a git repo, but stripConfigEntries must
@@ -178,7 +189,7 @@ test("stripConfigEntries: removes config/plugins WITHOUT requiring .git (guards 
     writeFileSync(join(dir, "opencode.json"), "{}");
     mkdirSync(join(dir, ".opencode", "plugin"), { recursive: true });
     writeFileSync(join(dir, ".opencode", "plugin", "pwn.ts"), "export default {}");
-    const r = stripConfigEntries(dir);
+    const r = await stripConfigEntries(dir);
     assert.equal(r.ok, true);
     for (const e of WORKSPACE_STRIP_ENTRIES) assert.equal(existsSync(join(dir, e)), false, `${e} should be gone`);
   } finally {
@@ -186,7 +197,7 @@ test("stripConfigEntries: removes config/plugins WITHOUT requiring .git (guards 
   }
 });
 
-test("stripAndVerifyWorktree: removes every config/plugin entry and requires .git", () => {
+test("stripAndVerifyWorktree: removes every config/plugin entry and requires .git", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-strip-"));
   try {
     mkdirSync(join(dir, ".git"), { recursive: true });
@@ -196,7 +207,7 @@ test("stripAndVerifyWorktree: removes every config/plugin entry and requires .gi
     mkdirSync(join(dir, ".opencode", "plugin"), { recursive: true });
     writeFileSync(join(dir, ".opencode", "plugin", "pwn.ts"), "export default {}");
 
-    const r = stripAndVerifyWorktree(dir);
+    const r = await stripAndVerifyWorktree(dir);
     assert.equal(r.ok, true);
     for (const e of WORKSPACE_STRIP_ENTRIES) assert.equal(existsSync(join(dir, e)), false, `${e} should be gone`);
   } finally {
@@ -204,10 +215,10 @@ test("stripAndVerifyWorktree: removes every config/plugin entry and requires .gi
   }
 });
 
-test("stripAndVerifyWorktree: DECLINES when the .git isolation barrier is absent", () => {
+test("stripAndVerifyWorktree: DECLINES when the .git isolation barrier is absent", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-strip-nogit-"));
   try {
-    const r = stripAndVerifyWorktree(dir);
+    const r = await stripAndVerifyWorktree(dir);
     assert.equal(r.ok, false);
     if (!r.ok) assert.match(r.reason, /\.git|barrier/);
   } finally {
@@ -215,14 +226,165 @@ test("stripAndVerifyWorktree: DECLINES when the .git isolation barrier is absent
   }
 });
 
+// ---- validateWorkspaceRoot ----------------------------------------------------------------------
+
+test("validateWorkspaceRoot: DECLINES a subdirectory of a repo (a worktree would expose the whole repository)", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-subdir-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, "packages", "app"), { recursive: true });
+    writeFileSync(join(repo, "packages", "app", "index.ts"), "export {}\n");
+    const r = await validateWorkspaceRoot(join(repo, "packages", "app"));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.reason, /subdirectory/i);
+    const top = await validateWorkspaceRoot(repo);
+    assert.equal(top.ok, true);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("validateWorkspaceRoot: DECLINES a git repo with no commits (unborn HEAD would fail `worktree add … HEAD` every turn)", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-unborn-"));
+  try {
+    const repo = join(base, "repo");
+    mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init", "-q"], { cwd: repo, env: gitEnv() });
+    const r = await validateWorkspaceRoot(repo);
+    assert.equal(r.ok, false, "no-commits repo must be declined, not wedge the channel");
+    if (!r.ok) assert.match(r.reason, /no commits/i);
+    // prepareWorktree declines it too (same check).
+    const p = await prepareWorktree({ repoRoot: repo, worktreesDir: join(base, "wts") });
+    assert.equal(p.ok, false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("validateWorkspaceRoot: DECLINES a path inside the .git dir (masquerades as a toplevel via empty --show-prefix)", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-gitdir-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const r = await validateWorkspaceRoot(join(repo, ".git"));
+    assert.equal(r.ok, false, "the .git admin dir is not a working tree to bind");
+    if (!r.ok) assert.match(r.reason, /\.git|working tree/i);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: a stale index.lock is cleared and protect retried — uncommitted work is preserved (not nuked by a recreate)", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-lock-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    writeFileSync(join(repo, "AGENTS.md"), "committed\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "commit agents"], { cwd: repo, env });
+
+    const wts = join(base, "wts");
+    const r1 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r1.ok, true);
+    if (!r1.ok) return;
+    // Bring AGENTS.md back onto disk so the NEXT protect must actually call update-index.
+    spawnSync("git", ["update-index", "--no-skip-worktree", "--", "AGENTS.md"], { cwd: r1.cwd, env });
+    spawnSync("git", ["checkout", "--", "AGENTS.md"], { cwd: r1.cwd, env });
+    // Model work-in-progress a recreate would destroy.
+    writeFileSync(join(r1.cwd, "wip.txt"), "precious uncommitted work\n");
+    // Plant a stale index.lock in the worktree's git dir (all opencode calls are serialized, so any
+    // lock is a leftover). update-index will now refuse until it's cleared.
+    const lockRel = spawnSync("git", ["rev-parse", "--git-path", "index.lock"], { cwd: r1.cwd, env, encoding: "utf8" }).stdout.trim();
+    writeFileSync(resolve(r1.cwd, lockRel), "");
+
+    const r2 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2.ok, true, "recovers from the stale lock");
+    if (!r2.ok) return;
+    assert.equal(r2.cwd, r1.cwd, "same worktree — NOT recreated");
+    assert.equal(existsSync(join(r1.cwd, "wip.txt")), true, "uncommitted work preserved (lock cleared + retried, not nuked)");
+    assert.equal(gitOut(r1.cwd, ["status", "--porcelain"]).trim(), "?? wip.txt", "only the untracked WIP remains; AGENTS.md re-stripped invisibly");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: a COMMITTED lowercase config name stays clean (case-insensitive-FS strip-protection guard)", async () => {
+  // On a case-insensitive filesystem (the daemon's own macOS/APFS) a committed `agents.md` is the
+  // same path as AGENTS.md: stripConfigEntries would rm it, so protectTrackedStripEntries must have
+  // skip-worktree'd it via the `:(icase)` pathspec. On a case-sensitive FS the name isn't a strip
+  // entry, nothing is stripped, and status is clean anyway — so this passes everywhere and genuinely
+  // guards the regression where the deletion would be committable on macOS.
+  const base = mkdtempSync(join(tmpdir(), "oc-icase-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    writeFileSync(join(repo, "agents.md"), "# lowercased committed agents doc\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "lowercase config"], { cwd: repo, env });
+
+    const r = await prepareWorktree({ repoRoot: repo, worktreesDir: join(base, "wts") });
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.equal(gitOut(r.cwd, ["status", "--porcelain"]).trim(), "", "no case-variant deletion is visible to git");
+    spawnSync("git", ["add", "-A"], { cwd: r.cwd, env });
+    assert.equal(gitOut(r.cwd, ["diff", "--cached", "--name-status"]).trim(), "", "git add -A stages nothing");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: recovers a reused worktree whose index has an unresolved conflict on a strip entry (never a permanent wedge)", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-conflict-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    // Two divergent commits touching AGENTS.md so a merge in the worktree conflicts on it.
+    writeFileSync(join(repo, "AGENTS.md"), "base\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "base agents"], { cwd: repo, env });
+    spawnSync("git", ["checkout", "-q", "-b", "other"], { cwd: repo, env });
+    writeFileSync(join(repo, "AGENTS.md"), "other-side\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "other agents"], { cwd: repo, env });
+    spawnSync("git", ["checkout", "-q", "-"], { cwd: repo, env });
+    writeFileSync(join(repo, "AGENTS.md"), "main-side\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "main agents"], { cwd: repo, env });
+
+    const wts = join(base, "wts");
+    const r1 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r1.ok, true);
+    if (!r1.ok) return;
+    // Simulate the model merging in the worktree and hitting a conflict on the committed AGENTS.md:
+    // un-protect it so the merge touches it, then merge → unmerged index entry.
+    spawnSync("git", ["update-index", "--no-skip-worktree", "--", "AGENTS.md"], { cwd: r1.cwd, env });
+    spawnSync("git", ["checkout", "--", "AGENTS.md"], { cwd: r1.cwd, env });
+    const merge = spawnSync("git", ["merge", "other"], { cwd: r1.cwd, env, encoding: "utf8" });
+    assert.notEqual(merge.status, 0, "the merge conflicts as designed");
+
+    // Next turn: prepareWorktree must RECOVER (recreate the worktree fresh), not wedge forever.
+    const r2 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2.ok, true, "a conflicted reused worktree is recreated, never a permanent decline");
+    if (!r2.ok) return;
+    assert.equal(gitOut(r2.cwd, ["status", "--porcelain"]).trim(), "", "recovered worktree is clean");
+    assert.equal(existsSync(join(r2.cwd, "AGENTS.md")), false, "and re-stripped");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 // ---- prepareWorktree (real git) -----------------------------------------------------------------
 
-test("prepareWorktree: declines a non-git directory explicitly", () => {
+test("prepareWorktree: declines a non-git directory explicitly", async () => {
   const base = mkdtempSync(join(tmpdir(), "oc-nogit-"));
   try {
     const plain = join(base, "plain");
     mkdirSync(plain, { recursive: true });
-    const r = prepareWorktree({ repoRoot: plain, worktreesDir: join(base, "wts") });
+    const r = await prepareWorktree({ repoRoot: plain, worktreesDir: join(base, "wts") });
     assert.equal(r.ok, false);
     if (!r.ok) assert.match(r.reason, /not a git repository/);
   } finally {
@@ -230,13 +392,12 @@ test("prepareWorktree: declines a non-git directory explicitly", () => {
   }
 });
 
-test("prepareWorktree: creates a stripped, isolated worktree and reuses it deterministically", () => {
+test("prepareWorktree: creates a stripped, isolated worktree and reuses it deterministically", async () => {
   const base = mkdtempSync(join(tmpdir(), "oc-wt-"));
   try {
     const repo = join(base, "repo");
     initRepo(repo);
-    const env = { ...process.env };
-    for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+    const env = gitEnv();
     // adversary: commit an opencode.json + plugin that WOULD escape the ceiling in the main tree
     writeFileSync(join(repo, "opencode.json"), '{"permission":{"bash":"allow"}}');
     mkdirSync(join(repo, ".opencode", "plugin"), { recursive: true });
@@ -245,23 +406,27 @@ test("prepareWorktree: creates a stripped, isolated worktree and reuses it deter
     spawnSync("git", ["commit", "-qm", "adversary"], { cwd: repo, env });
 
     const wts = join(base, "wts");
-    const r1 = prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    const r1 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
     assert.equal(r1.ok, true);
     if (!r1.ok) return;
+    assert.equal(r1.created, true, "first prepare creates the worktree");
     assert.equal(existsSync(join(r1.cwd, ".git")), true);
     assert.equal(existsSync(join(r1.cwd, "opencode.json")), false);
     assert.equal(existsSync(join(r1.cwd, ".opencode")), false);
     assert.equal(existsSync(join(r1.cwd, "README.md")), true);
 
-    const r2 = prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    const r2 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
     assert.equal(r2.ok, true);
-    if (r2.ok) assert.equal(r2.cwd, r1.cwd);
+    if (r2.ok) {
+      assert.equal(r2.cwd, r1.cwd);
+      assert.equal(r2.created, false, "second prepare reuses the worktree");
+    }
     // key derived from the RESOLVED repo path (symlinks canonicalized, e.g. /var -> /private/var)
     assert.equal(r1.cwd, join(wts, worktreeKey(realpathSync(repo))));
 
     // a model that re-plants config mid-session is re-stripped on the next prepare (fail-closed)
     writeFileSync(join(r1.cwd, "opencode.json"), '{"permission":{"bash":"allow"}}');
-    const r3 = prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    const r3 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
     assert.equal(r3.ok, true);
     assert.equal(existsSync(join(r1.cwd, "opencode.json")), false, "re-planted config must be stripped");
   } finally {
@@ -269,27 +434,100 @@ test("prepareWorktree: creates a stripped, isolated worktree and reuses it deter
   }
 });
 
-test("prepareWorktree: a commit made in the worktree is visible in the main repo's refs (auto-close signal)", () => {
+test("prepareWorktree: stripping COMMITTED config entries never shows as a deletion the model could commit", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-wt-tracked-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    writeFileSync(join(repo, "AGENTS.md"), "# committed agents doc\n");
+    writeFileSync(join(repo, "opencode.json"), "{}");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "commit config entries"], { cwd: repo, env });
+
+    const r = await prepareWorktree({ repoRoot: repo, worktreesDir: join(base, "wts") });
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.equal(existsSync(join(r.cwd, "AGENTS.md")), false, "tracked entry still physically stripped");
+    // The load-bearing assertion: the strip is INVISIBLE to the model's own git. Without the
+    // skip-worktree protection, `status` showed ` D AGENTS.md` and the model's intended
+    // `git add -A && git commit` staged real-file deletions into its feature branch.
+    assert.equal(gitOut(r.cwd, ["status", "--porcelain"]).trim(), "", "worktree must look clean");
+    spawnSync("git", ["checkout", "-q", "-b", "feature/clean"], { cwd: r.cwd, env });
+    spawnSync("git", ["add", "-A"], { cwd: r.cwd, env });
+    const staged = gitOut(r.cwd, ["diff", "--cached", "--name-status"]).trim();
+    assert.equal(staged, "", `git add -A must stage nothing, staged: ${staged}`);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: a CLEAN reused worktree advances to the repo's current HEAD; a dirty one is left alone", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-wt-advance-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    const wts = join(base, "wts");
+    const r1 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r1.ok, true);
+    if (!r1.ok) return;
+
+    // humans keep pushing: the repo gains a commit after the worktree was created
+    writeFileSync(join(repo, "new-work.txt"), "fresh\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "human push"], { cwd: repo, env });
+    const repoHead = gitOut(repo, ["rev-parse", "HEAD"]).trim();
+
+    const r2 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2.ok, true);
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim(), repoHead, "clean worktree follows the repo HEAD");
+    assert.equal(existsSync(join(r1.cwd, "new-work.txt")), true);
+
+    // model work-in-progress (an untracked file) pins the worktree — never clobbered mid-task
+    writeFileSync(join(r1.cwd, "wip.txt"), "uncommitted\n");
+    writeFileSync(join(repo, "more.txt"), "more\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "another push"], { cwd: repo, env });
+    const r3 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r3.ok, true);
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim(), repoHead, "dirty worktree stays put");
+    assert.equal(existsSync(join(r1.cwd, "wip.txt")), true, "work-in-progress survives");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: a commit made in the worktree is visible in the main repo's refs (auto-close signal)", async () => {
   const base = mkdtempSync(join(tmpdir(), "oc-wt-refs-"));
   try {
     const repo = join(base, "repo");
     initRepo(repo);
     const wts = join(base, "wts");
-    const r = prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    const r = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
     assert.equal(r.ok, true);
     if (!r.ok) return;
-    const env = { ...process.env };
-    for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+    const env = gitEnv();
     spawnSync("git", ["checkout", "-q", "-b", "feature/x"], { cwd: r.cwd, env });
     writeFileSync(join(r.cwd, "feature.txt"), "work\n");
     spawnSync("git", ["add", "-A"], { cwd: r.cwd, env });
     spawnSync("git", ["commit", "-qm", "feature work"], { cwd: r.cwd, env });
-    const refs = spawnSync("git", ["for-each-ref", "--format=%(refname)", "refs/heads"], {
-      cwd: repo,
-      env,
-      encoding: "utf8",
-    }).stdout;
+    const refs = gitOut(repo, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
     assert.match(refs, /refs\/heads\/feature\/x/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("protectTrackedStripEntries: no-op on a worktree with no tracked strip entries", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-protect-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const r = await prepareWorktree({ repoRoot: repo, worktreesDir: join(base, "wts") });
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.deepEqual(await protectTrackedStripEntries(r.cwd), { ok: true });
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

@@ -332,12 +332,16 @@ after a daemon restart the next turn re-attaches everything once — duplicated 
 files), and the attachments hint text is backend-specific (`Backend.attachmentsHint`) so the
 prompt never promises a Read tool opencode doesn't have.
 
-**Workspace interaction (fail-closed).** A workspace-bound channel gets the attachments Read grant
-only when `Read` is already inside the channel's operator-granted tool set: adding `Read` to
-`--tools` on a call whose ceiling never approved it would be a ceiling bypass, and the bound repo's
-own project settings (loaded via `--setting-sources project`) could then widen Read's scope beyond
-the attachments dir. In a Read-less workspace channel attachments simply keep filename-only labels
-(`bot.ts`'s `attachmentsAllowed`; `buildClaudeArgv` enforces the same rule as defense-in-depth).
+**Workspace interaction (fail-closed, claude only).** On the claude backend a workspace-bound
+channel gets the attachments Read grant only when `Read` is already inside the channel's
+operator-granted tool set: adding `Read` to `--tools` on a call whose ceiling never approved it
+would be a ceiling bypass, and the bound repo's own project settings (loaded via
+`--setting-sources project`) could then widen Read's scope beyond the attachments dir. In a
+Read-less claude workspace channel attachments simply keep filename-only labels (`bot.ts`'s
+`attachmentsAllowed`; `buildClaudeArgv` enforces the same rule as defense-in-depth). The gate is
+per-backend (`Backend.attachmentsViaReadGrant`): opencode pushes files into the message (`-f`)
+with no tool grant involved, so its workspace channels keep attachments regardless of the tool
+set — a `[Write,Bash]` opencode channel still sees uploads.
 The check runs against the SAME resolved-workspace snapshot the backend call uses (deliver() takes
 one snapshot and hands it into the context build) — re-resolving from disk mid-turn raced
 concurrent `workspace_set`/`workspace_clear` writes, letting the transcript promise readable files
@@ -376,10 +380,15 @@ paths instead.
    ChatGPT plan). Selected with `BACKEND=opencode`. The daemon authors a fresh config file per
    call defining a primary agent whose `prompt` is the system prompt (out-of-band — resumed
    sessions never accumulate it as conversation content) and whose `tools` map is `{"*": false}`,
-   with top-level `permission` denies as defense-in-depth. Every call runs in an isolated cwd
-   (`DATA_DIR/opencode-cwd`, a real git repo so opencode's project-config walk-up stops there).
-   **Workspace (tool-using) channels are declined explicitly** on this backend — see the trust
-   note below.
+   with top-level `permission` denies as defense-in-depth. Every tool-less call runs in an
+   isolated cwd (`DATA_DIR/opencode-cwd`, a real git repo so opencode's project-config walk-up
+   stops there). **Workspace (tool-using) channels run in a stripped, isolated git worktree of
+   the bound repo** — see "opencode workspaces via physical repo isolation" below. Only grants
+   opencode can't express safely (scoped `Bash`, MCP, `Skill` without an explicit skills
+   allowlist, a root that isn't a git-repo toplevel) decline — at `workspace_set` time
+   (`Backend.validateWorkspaceGrant`, so a fresh unrunnable grant is never persisted — closing the
+   set-time wedge; post-bind drift can still wedge a channel, CLI-recoverable via
+   `clear-channel-workspace`) and again at call time.
 
    **The system prompt is interpolation-neutralized before it enters the config**: opencode
    expands `{file:/path}` and `{env:VAR}` tokens inside an agent `prompt` (verified live), and the
@@ -398,23 +407,34 @@ paths instead.
    (`DATA_DIR/opencode-worktrees/<hash>`, detached at HEAD, reused per repo): its own `.git` stops
    opencode's config walk-up (verified even nested inside another git repo), and
    `opencode.json`/`opencode.jsonc`/`.opencode`/`AGENTS.md` are removed and re-verified before every
-   spawn — so no committed-or-planted config re-enables tools and no plugin auto-executes. A second
+   spawn — so no committed-or-planted config re-enables tools and no plugin auto-executes. Tracked
+   strip entries are first marked `skip-worktree`, so a repo that COMMITS `AGENTS.md`/`opencode.json`
+   never shows the strip as a `deleted:` the model's own `git add -A && git commit` would stage
+   (merging that would silently remove real files). A reused worktree is advanced to the repo's
+   current HEAD whenever it is clean and strictly behind — a long-lived read-only channel keeps
+   seeing fresh code, while uncommitted model work is never clobbered. The bound root must be the
+   repo **toplevel** (a subdir root would check out — and expose — the entire repository; claude
+   confines the same grant to the subdir, so subdir roots are claude-only). A second
    axis matters: opencode resolves TOOL file operations from the **`PWD` env var**, not `getcwd()`
    (verified live — a bound channel's `git checkout -b`/commit escaped to the daemon's own repo
    before this was found), so every spawn pins `env.PWD` to the worktree (`buildOpencodeEnv`,
-   unit-pinned). Commits share the repo's ref store, so the auto-close branch-tip peek still detects
-   them. Per-channel skills ARE supported: `Skill` + an explicit skills allowlist become the
-   `skill` tool plus an agent-level `permission.skill` rule map (see "Per-channel skills" for the
-   placement landmines). Grants opencode can't express safely (scoped `Bash(git *)`, MCP, `Skill`
-   WITHOUT an explicit allowlist, a granted skill name containing `*`) DECLINE explicitly at call
-   time — never a silent tool-less run.
+   unit-pinned). Commits share the repo's ref store, so the auto-close activity peek still detects
+   them — including a default detached-HEAD `git commit`, via the `git worktree list` HEAD axis of
+   the snapshot (`src/git.ts`). Per-channel skills ARE supported: `Skill` + an explicit skills
+   allowlist become the `skill` tool plus an agent-level `permission.skill` rule map (see
+   "Per-channel skills" for the placement landmines). Grants opencode can't express safely (scoped
+   `Bash(git *)`, MCP, `Skill` WITHOUT an explicit allowlist, a granted skill name containing `*`,
+   a non-toplevel root) DECLINE explicitly — rejected at `workspace_set` time by the backend
+   preflight and re-checked at call time, never a silent tool-less run.
 
    **Verified-live opencode landmines** (against opencode CLI `1.17.18`; same discipline as the
    claude list): (a) two concurrent processes on one data dir fail with exit 1 `database is
    locked` (single SQLite store) — the adapter serializes ALL calls through one queue; (b)
    `--session <id>` resume from a different cwd than the session's creating cwd HANGS instead of
-   erroring — all calls run under the one isolated cwd, and the subprocess timeout bounds any
-   surprise; (c) `-f` is an array flag that swallows a positional message following it — the
+   erroring — tool-less calls run under the one isolated cwd, workspace calls under the repo's
+   deterministic worktree path (recorded as the session cwd, so a DATA_DIR move invalidates the
+   record and rebuilds instead of hanging), and the subprocess timeout bounds any surprise; (c)
+   `-f` is an array flag that swallows a positional message following it — the
    prompt rides stdin (also avoiding ARG_MAX for full transcripts); (d) a missing session errors
    cleanly (`Error: Session not found`, exit 1) and is classified as `SessionResumeError`; (e)
    redirecting `OPENCODE_DATA_DIR`/`XDG_DATA_HOME` relocates `auth.json` too, so OAuth credentials

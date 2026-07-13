@@ -194,6 +194,9 @@ export class ClaudeBackend implements Backend {
   supportsSessions = true;
   supportsAttachments = true;
   supportsWorkspaces = true;
+  /** Attachments arrive via a scoped Read GRANT, so workspace channels only get them when the
+   * operator grant already includes bare Read (see Backend.attachmentsViaReadGrant). */
+  attachmentsViaReadGrant = true;
   /** Also the session cwd for non-workspace calls — resume is cwd-scoped (see types.ts). */
   defaultCwd: string;
   private bin: string;

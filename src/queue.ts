@@ -9,10 +9,10 @@ export class KeyedQueue {
 
   /**
    * Enqueue `task` after everything already queued for `key`. Returns the
-   * task's own completion (including its rejection); a rejected task never
-   * poisons the chain — later tasks still run.
+   * task's own result/completion (including its rejection); a rejected task
+   * never poisons the chain — later tasks still run.
    */
-  run(key: string, task: () => Promise<void>): Promise<void> {
+  run<T>(key: string, task: () => Promise<T>): Promise<T> {
     const prev = this.chains.get(key) ?? Promise.resolve();
     const result = prev.then(task);
     const tail = result.then(
@@ -26,6 +26,31 @@ export class KeyedQueue {
       if (this.chains.get(key) === tail) this.chains.delete(key);
     });
     return result;
+  }
+
+  /**
+   * Take the key's lock directly: resolves once everything queued before it has
+   * finished, yielding an idempotent release callback the holder MUST call (in
+   * a finally block) so later tasks/holders can run. For critical sections that
+   * span a scope rather than fit in one closed task — the same FIFO chain as
+   * run(), so tasks and holders interleave in order and never overlap.
+   */
+  acquire(key: string): Promise<() => void> {
+    return new Promise<() => void>((resolveAcquired) => {
+      void this.run(key, () => {
+        let releaseHeld = (): void => {};
+        const held = new Promise<void>((resolveHeld) => {
+          releaseHeld = resolveHeld;
+        });
+        let released = false;
+        resolveAcquired(() => {
+          if (released) return;
+          released = true;
+          releaseHeld();
+        });
+        return held;
+      });
+    });
   }
 
   /** Number of keys with an unsettled chain (for tests/diagnostics). */

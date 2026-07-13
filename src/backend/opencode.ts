@@ -56,9 +56,11 @@
 //     event stream (every event carries `sessionID`), returned to bot.ts via
 //     BackendResult.sessionId. SessionSpec.createId is deliberately unused.
 
-import { mkdirSync, readdirSync, writeFileSync, unlinkSync, statSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync, unlinkSync, statSync, existsSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { dotenvKeys } from "../config.ts";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { BackendError, SessionResumeError, sanitizeOps } from "./types.ts";
@@ -67,7 +69,14 @@ import { runCli } from "./subprocess.ts";
 import { KeyedQueue } from "../queue.ts";
 import { isWriteLeftover } from "../attachments.ts";
 import { ATTACHED_FILES_HINT } from "../prompt.ts";
-import { buildWorkspaceConfigJson, mapWorkspaceTools, prepareWorktree, stripConfigEntries } from "./opencode-workspace.ts";
+import {
+  buildWorkspaceConfigJson,
+  mapWorkspaceTools,
+  prepareWorktree,
+  stripConfigEntries,
+  validateWorkspaceRoot,
+  worktreeKey,
+} from "./opencode-workspace.ts";
 import type { Logger } from "../log.ts";
 
 /** The primary agent every call runs as; defined fresh in each per-call config file. */
@@ -244,8 +253,10 @@ export function buildOpencodeArgv(args: { model: string; resumeId?: string; file
  *     workspace turn could otherwise plant one in the daemon's real home and get PERSISTENT,
  *     cross-channel code execution / tool re-enablement on every later call). Auth/cache/state stay
  *     at the REAL locations (opencode does NOT read plugins from the data dir — verified), so auth
- *     keeps working: XDG_DATA_HOME = the operator's data dir if set, else `<realHome>/.local/share`;
- *     cache/state come off `realHome`.
+ *     keeps working: XDG_DATA_HOME = OPENCODE_DATA_DIR if set, else the daemon's real exported
+ *     XDG_DATA_HOME, else `<realHome>/.local/share` — and likewise cache/state prefer the real
+ *     exported values over the realHome defaults (the HOME pin must never move auth.json out from
+ *     under an operator who logged in beneath an XDG redirect).
  *   - `GIT_*` identity: the pinned empty HOME has no `~/.gitconfig`, so a workspace repo lacking
  *     local git config couldn't commit; supply a daemon identity via env (git precedence: env >
  *     config) so the model's commits succeed. (opencode-workspace.ts's own git() strips GIT_* for
@@ -257,16 +268,25 @@ export function buildOpencodeEnv(args: {
   homeIso: string;
   realHome: string;
   opencodeDataDir?: string;
+  /** The daemon's REAL XDG_DATA_HOME/XDG_CACHE_HOME/XDG_STATE_HOME at construction. An operator
+   * who logged in under an exported XDG_DATA_HOME (auth.json lives there) must keep pointing at
+   * it — pinning HOME must never clobber a data/cache/state redirect the shell already carried,
+   * or every call loses its credentials. Only unset/empty values fall back to realHome defaults. */
+  realXdgDataHome?: string;
+  realXdgCacheHome?: string;
+  realXdgStateHome?: string;
 }): NodeJS.ProcessEnv {
-  const dataHome = args.opencodeDataDir !== undefined && args.opencodeDataDir !== "" ? args.opencodeDataDir : join(args.realHome, ".local", "share");
+  const pick = (...candidates: Array<string | undefined>): string | undefined =>
+    candidates.find((v) => v !== undefined && v !== "");
+  const dataHome = pick(args.opencodeDataDir, args.realXdgDataHome) ?? join(args.realHome, ".local", "share");
   const env: NodeJS.ProcessEnv = {
     OPENCODE_CONFIG: args.configPath,
     PWD: args.runCwd,
     HOME: args.homeIso,
     XDG_CONFIG_HOME: args.homeIso,
     XDG_DATA_HOME: dataHome,
-    XDG_CACHE_HOME: join(args.realHome, ".cache"),
-    XDG_STATE_HOME: join(args.realHome, ".local", "state"),
+    XDG_CACHE_HOME: pick(args.realXdgCacheHome) ?? join(args.realHome, ".cache"),
+    XDG_STATE_HOME: pick(args.realXdgStateHome) ?? join(args.realHome, ".local", "state"),
     GIT_AUTHOR_NAME: "Stakeholders Tag",
     GIT_AUTHOR_EMAIL: "stakeholders-tag@localhost",
     GIT_COMMITTER_NAME: "Stakeholders Tag",
@@ -302,6 +322,9 @@ export class OpencodeBackend implements Backend {
   /** Attachments are PUSHED as message files (-f), not offered via a Read grant — the hint the
    * prompt builders append must not promise a Read tool this backend never grants. */
   attachmentsHint = ATTACHED_FILES_HINT;
+  /** -f delivery involves no tool grant, so workspace channels keep attachments regardless of
+   * whether the grant includes Read (bot.ts's Read-grant gate is claude-specific). */
+  attachmentsViaReadGrant = false;
   /** The cwd for every call. An isolated git repo (see constructor) so opencode's project-config
    * walk-up STOPS here — no ancestor opencode.json/AGENTS.md/plugins can leak in. Also the session
    * cwd: resume is cwd-scoped and a foreign-cwd resume HANGS, so this must be stable across restarts. */
@@ -321,6 +344,12 @@ export class OpencodeBackend implements Backend {
   /** The daemon's real HOME at construction — auth/cache/state are resolved off it (opencode does
    * NOT read plugins from the data dir, verified, so keeping auth there is safe). */
   private realHome: string;
+  /** The daemon's real XDG_DATA_HOME/XDG_CACHE_HOME/XDG_STATE_HOME at construction — preferred
+   * over realHome defaults so pinning HOME never relocates auth.json for an operator who logged
+   * in under an exported XDG redirect (see buildOpencodeEnv). */
+  private realXdgDataHome?: string;
+  private realXdgCacheHome?: string;
+  private realXdgStateHome?: string;
   private log: Logger;
   /** Serializes EVERY call: concurrent opencode processes fail on the shared SQLite store
    * ("database is locked", verified live). One key = one global chain. */
@@ -361,6 +390,16 @@ export class OpencodeBackend implements Backend {
     this.worktreesDir = resolve(join(args.dataDir, "opencode-worktrees"));
     this.homeIso = resolve(join(args.dataDir, "opencode-home"));
     this.realHome = process.env.HOME !== undefined && process.env.HOME !== "" ? process.env.HOME : homedir();
+    // Only honor a REAL (shell-exported) XDG redirect. A value that came FROM .env is in
+    // dotenvKeys and is scrubbed from every subprocess env (subprocess.ts) — re-injecting it would
+    // contradict the scrub AND flip behavior versus `main`, where a .env-sourced XDG_DATA_HOME was
+    // dropped so opencode found auth at the real `~/.local/share`. Finding #7 was about a
+    // shell-exported redirect surviving; keep that scope exact.
+    const realXdg = (key: "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XDG_STATE_HOME"): string | undefined =>
+      dotenvKeys.has(key) ? undefined : process.env[key];
+    this.realXdgDataHome = realXdg("XDG_DATA_HOME");
+    this.realXdgCacheHome = realXdg("XDG_CACHE_HOME");
+    this.realXdgStateHome = realXdg("XDG_STATE_HOME");
     this.configDir = resolve(join(args.dataDir, "opencode-configs"));
     mkdirSync(this.configDir, { recursive: true });
     for (const name of readdirSync(this.configDir)) {
@@ -390,12 +429,44 @@ export class OpencodeBackend implements Backend {
           `(it expects provider/model ids like "openai/gpt-5.5")`,
       );
     }
-    let out: BackendResult | undefined;
-    await this.queue.run("opencode", async () => {
-      out = await this.runOne(args);
-    });
-    if (out === undefined) throw new BackendError("opencode call produced no result");
-    return out;
+    return this.queue.run("opencode", () => this.runOne(args));
+  }
+
+  /**
+   * The cwd the CLI session for a workspace turn is actually created under: the deterministic
+   * isolation WORKTREE path, not the bound repo root. bot.ts records this as the session's cwd so
+   * that a DATA_DIR relocation (which changes `worktreesDir`, hence this path, while the bound repo
+   * root is unchanged) invalidates the record up front — otherwise a `--session` resume against the
+   * new worktree path HANGS (foreign-cwd, verified live) with no self-heal, on EVERY thread whose
+   * session predates the move. Mirrors worktreeKey/prepareWorktree so the two never diverge; falls
+   * back to `undefined` (bot.ts then uses the bound root) when the root can't be realpath'd. */
+  workspaceSessionCwd(workspace: { cwd: string }): string | undefined {
+    try {
+      // `.native` matches prepareWorktree's canonical (case-folded) realRoot, so the derived
+      // worktree path — and thus the recorded session cwd — is identical to where the call runs.
+      return join(this.worktreesDir, worktreeKey(realpathSync.native(workspace.cwd)));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Grant preflight for workspace_set (see Backend.validateWorkspaceGrant): the exact
+   * expressibility + root checks runOne applies at call time, so a grant this adapter would
+   * decline on every turn is rejected BEFORE it is persisted (an accepted-then-undeclinable
+   * binding wedges the channel — the workspace_clear op only enacts after a successful call).
+   */
+  async validateWorkspaceGrant(request: {
+    cwd: string;
+    tools: string[];
+    mcpServerNames: string[];
+    skills?: string[];
+  }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const mapped = mapWorkspaceTools(request);
+    if (!mapped.ok) return { ok: false, reason: mapped.reason };
+    const root = await validateWorkspaceRoot(request.cwd);
+    if (!root.ok) return { ok: false, reason: root.reason };
+    return { ok: true };
   }
 
   private async runOne(args: {
@@ -416,10 +487,29 @@ export class OpencodeBackend implements Backend {
     let runCwd: string;
     let workspaceNote = "";
     if (args.workspace !== undefined) {
+      // A grant that isn't runnable here fails EVERY turn including the chat `workspace_clear` that
+      // would undo it (ops enact only after a successful call). `workspace_set` runs this same check
+      // as a preflight so a fresh binding can't reach this state — but post-bind drift can (an
+      // operator widening/shrinking the ceiling, or deleting the bound repo), so name the CLI escape
+      // in the error rather than leave a wedged channel looking mysterious.
+      const wedgeHint = "— if the channel is stuck, clear it with `yarn admin clear-channel-workspace <channelId>` or rebind";
       const mapped = mapWorkspaceTools(args.workspace);
-      if (!mapped.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${mapped.reason}`);
-      const wt = prepareWorktree({ repoRoot: args.workspace.cwd, worktreesDir: this.worktreesDir });
-      if (!wt.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${wt.reason}`);
+      if (!mapped.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${mapped.reason} ${wedgeHint}`);
+      const wt = await prepareWorktree({ repoRoot: args.workspace.cwd, worktreesDir: this.worktreesDir });
+      if (!wt.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${wt.reason} ${wedgeHint}`);
+      // A freshly (re)created worktree cannot be the cwd any existing session was created under,
+      // and a foreign-cwd `--session` resume HANGS (verified live) rather than erroring. This
+      // bites when DATA_DIR moved (the worktree path is derived from it, but the session record's
+      // cwd is the bound repo root, which didn't change — so bot.ts's own cwd check passes).
+      // Classify preemptively as session-shaped so bot.ts does its one-shot fresh-session rebuild
+      // instead of hanging out the whole timeout. A recreate at the SAME path (stale-worktree
+      // repair) also lands here — that resume might have worked, but one cheap rebuild beats
+      // risking a hang.
+      if (wt.created && args.session?.resumeId !== undefined) {
+        throw new SessionResumeError(
+          `workspace worktree was recreated at ${wt.cwd}; session ${args.session.resumeId} predates it`,
+        );
+      }
       runCwd = wt.cwd;
       configJson = buildWorkspaceConfigJson({
         agent: OPENCODE_AGENT,
@@ -440,7 +530,7 @@ export class OpencodeBackend implements Backend {
       // workspace turn (running in a sibling worktree under DATA_DIR) is arbitrary shell and can
       // plant an opencode.json / .opencode/plugin here that would OUTRANK our tools:{"*":false} or
       // auto-execute on this and every future tool-less call across all channels. Fail-closed.
-      const stripped = stripConfigEntries(runCwd);
+      const stripped = await stripConfigEntries(runCwd);
       if (!stripped.ok) throw new BackendError(`opencode run cwd could not be isolated: ${stripped.reason}`);
       configJson = buildOpencodeConfigJson({ system: args.system });
     }
@@ -476,7 +566,7 @@ export class OpencodeBackend implements Backend {
     // homeIso holds nothing legitimate (git identity is via GIT_* env, auth/cache/state via XDG →
     // realHome), so wiping is safe and TOCTOU-free (calls are serialized; the wipe precedes spawn).
     try {
-      rmSync(this.homeIso, { recursive: true, force: true });
+      await rm(this.homeIso, { recursive: true, force: true });
     } catch {
       /* recreated below; a spawn into a stale homeIso is still config-stripped by the wipe attempt */
     }
@@ -492,6 +582,9 @@ export class OpencodeBackend implements Backend {
       homeIso: this.homeIso,
       realHome: this.realHome,
       opencodeDataDir: this.opencodeDataDir,
+      realXdgDataHome: this.realXdgDataHome,
+      realXdgCacheHome: this.realXdgCacheHome,
+      realXdgStateHome: this.realXdgStateHome,
     });
 
     const sessionNote =
@@ -562,8 +655,13 @@ export class OpencodeBackend implements Backend {
   private noteAttached(sessionId: string, files: string[]): void {
     let set = this.attached.get(sessionId);
     if (set === undefined) {
-      // Bounded: this is a cost optimization, not correctness — clearing merely re-attaches once.
-      if (this.attached.size >= 500) this.attached.clear();
+      // Bounded: this is a cost optimization, not correctness — eviction merely re-attaches once.
+      // Evict only the single OLDEST-inserted session (Map preserves insertion order) rather than
+      // clearing wholesale, which made EVERY live session re-attach its whole dir on its next turn.
+      if (this.attached.size >= 500) {
+        const oldest = this.attached.keys().next().value;
+        if (oldest !== undefined) this.attached.delete(oldest);
+      }
       set = new Set();
       this.attached.set(sessionId, set);
     }

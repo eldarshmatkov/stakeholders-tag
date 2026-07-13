@@ -263,6 +263,46 @@ test("workspace_set: rejected up front on a backend that can't run workspaces, n
   }
 });
 
+test("workspace_set: a ceiling-valid grant the BACKEND can't run is rejected before persisting (no wedged channel)", async () => {
+  // Both shipped backends set supportsWorkspaces=true, but opencode declines some ceiling-valid
+  // grants at call time (scoped patterns, MCP, non-toplevel roots). Persisting one would make
+  // EVERY later turn throw at the backend — including the workspace_clear needed to undo it — so
+  // the op runs the backend's own preflight (Backend.validateWorkspaceGrant) before the write.
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+  });
+  try {
+    const requests: unknown[] = [];
+    ctx.validateWorkspaceGrant = async (request) => {
+      requests.push(request);
+      return { ok: false, reason: "scoped tool patterns are not supported on the opencode backend" };
+    };
+    const rejected = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(rejected[0].ok, false);
+    assert.match(rejected[0].detail, /cannot run this grant.*scoped tool patterns/);
+    assert.equal(ctx.workspace.get("chan1"), undefined, "nothing persisted");
+    // The preflight sees the RESOLVED grant (what the backend will actually run) — resolved cwd,
+    // catalog-filtered MCP, and ceiling-defaulted skills ([] under this empty-skills ceiling), not
+    // the raw op — so a set-time verdict can't drift from the call-time one.
+    assert.deepEqual(requests, [{ cwd: "/srv/repos/app-a", tools: ["Read"], mcpServerNames: [], skills: [] }]);
+
+    ctx.validateWorkspaceGrant = async () => ({ ok: true });
+    const accepted = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(accepted[0].ok, true);
+    assert.notEqual(ctx.workspace.get("chan1"), undefined, "a runnable grant persists");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("workspace_set: non-admin requester is rejected, nothing persisted", async () => {
   const { ctx, dir } = makeCtx({
     requesterId: "user1",
@@ -1028,11 +1068,19 @@ test("task_update: closing (done/cancelled) is owner-only; progress/reopen are n
     );
     assert.equal(progress[0].ok, true);
 
-    // The owner closes it, and the success outcome carries the structured task id (for auto-close).
+    // The owner closes it; the success outcome carries the structured task id AND the status this
+    // turn set (bot.ts's auto-close step keys its primary signal on statusSet === "in_progress").
     const ownerDone = await enactOps([{ op: "task_update", id: t.id, status: "done" }], ctx);
     assert.equal(ownerDone[0].ok, true);
-    assert.deepEqual(ownerDone[0].data, { taskId: t.id });
+    assert.deepEqual(ownerDone[0].data, { taskId: t.id, statusSet: "done" });
     assert.equal(ctx.project.getTask("team1", t.id)?.status, "done");
+
+    // A detail-only update reports NO statusSet — a cosmetic edit must never read as a closure signal.
+    const reopened = await enactOps([{ op: "task_update", id: t.id, status: "todo" }], ctx);
+    assert.equal(reopened[0].ok, true);
+    const detailOnly = await enactOps([{ op: "task_update", id: t.id, detail: "notes" }], ctx);
+    assert.equal(detailOnly[0].ok, true);
+    assert.deepEqual(detailOnly[0].data, { taskId: t.id });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

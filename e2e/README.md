@@ -161,10 +161,14 @@ ask-the-admin flow). Same users as the stakeholder scenarios; `sysadmin` drives 
 
 Exercise the auto-close feature (`src/git.ts`, `bot.ts` `maybeProposeClosure`/`handleCloseConfirmation`/
 `runCloseSweep`, `ops.ts` owner guard, `project.ts` `close_pending_at`/`close_nudged_at`). When a
-**workspace turn produces git commits**, the daemon serializes same-checkout turns, peeks branch tips
-(`git for-each-ref`) before/after, skips detection if either peek fails, and, if exactly one open task
-is identified for the thread, ARMS a close proposal @-mentioning the task
-**owner** (`task.createdBy`). The task closes ONLY on the owner's fixed-token reply — the model is removed
+**workspace turn produces git commits**, the daemon serializes turns per repository (keyed by the
+shared git common dir — `readGitCommonDir` — so two roots that are linked worktrees of one repo
+serialize together), snapshots repo activity (`readRepoTips` = `git for-each-ref` branch tips PLUS
+`git worktree list --porcelain` HEADs — the HEAD axis catches a default detached-HEAD `git commit`
+in the opencode isolation worktree) before/after, skips detection if either peek fails, and, if
+exactly one open task is identified for the thread, ARMS a close proposal @-mentioning the task
+**owner** (`task.createdBy`). The candidate is the task the model moved into `in_progress` this
+turn (rooted in this thread), else the sole open task rooted here that wasn't just created. The task closes ONLY on the owner's fixed-token reply — the model is removed
 from the done/cancelled decision. Requires a workspace channel bound to a **git repo** with commit-capable
 tools (`Bash`); bot on Haiku. Users: `eldar` (task owner), `marta` (non-owner member). DB assertions via
 `stakeholders.db` (`close_pending_at`, `status`); the daemon debug log carries `task <id>: proposed close…`
@@ -204,13 +208,16 @@ behaviors are graded through these analogues:
   (spawn log `attaching N file(s)`) instead of a Read grant — 64's "no grant" check becomes "no
   `attaching` in the spawn log for attachment-free threads"; resumed turns must NOT re-attach
   already-delivered files (dedup, log shows no `attaching` on an unchanged delta turn). Images
-  verified via `-f`; PDF rendering on OpenAI models is untested.
+  verified via `-f`; PDF rendering is model-gated — PASS on a PDF-capable OpenAI model (e.g.
+  `gpt-5.5`, see `e2e/RESULTS.md`), declined by the cheap `gpt-5.4-mini`.
 - **Workspaces** (18–25, 43–50, 70–74): **now supported on opencode** via physical repo isolation —
   each call runs in a stripped git worktree of the bound repo with `env.PWD` pinned to it (see
-  `src/backend/opencode-workspace.ts`). The workspace root must be a **git repo** (opencode needs one
-  to isolate; a non-git root declines with an explicit hint). Grants opencode can't express safely —
-  scoped `Bash(git *)`, MCP servers, `Skill` WITHOUT an explicit skills allowlist — DECLINE at
-  call time. Adversarial
+  `src/backend/opencode-workspace.ts`). The workspace root must be the **git-repo TOPLEVEL** (a
+  subdirectory of a repo declines — a worktree would expose the whole repo; a non-git or
+  no-commits-yet root also declines with an explicit hint). Grants opencode can't express safely —
+  scoped `Bash(git *)`, MCP servers, `Skill` WITHOUT an explicit skills allowlist — are DECLINED
+  when the grant is REQUESTED (`workspace_set`'s backend preflight, so the binding is never
+  persisted) and re-checked at call time. Adversarial
   checks (a bound repo that commits a pwning `opencode.json` + `.opencode/plugin`): the worktree is
   stripped, the plugin never executes, tools stay ceiling-bound, and — critically — the tools operate
   in the worktree (`pwd` proves it), NOT the daemon's own repo. Spawn log: `workspace cwd=…/opencode-worktrees/<hash>, tools=read,write,…`.

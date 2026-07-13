@@ -25,16 +25,34 @@
 //   Commits the model makes in the worktree share the repo's ref store (refs/heads is shared), so
 //   the auto-close branch-tip peek on the repo root still sees new branches/commits.
 //
-//   Fail-closed everywhere: a repo that is not a real git repository, a grant opencode can't
-//   express safely (scoped Bash / MCP / Skill without an explicit skills allowlist), or a worktree
-//   we cannot verify stripped-and-isolated all DECLINE explicitly (a thrown BackendError → an
-//   error reply), never a silent tool-less downgrade. Per-channel skills ARE supported: an
+//   Fail-closed everywhere: a root that is not a git-repo TOPLEVEL (a subdir binding would check
+//   out — and expose — the whole repository), a grant opencode can't express safely (scoped Bash /
+//   MCP / Skill without an explicit skills allowlist), or a worktree we cannot verify
+//   stripped-and-isolated all DECLINE explicitly (a thrown BackendError → an error reply), never a
+//   silent tool-less downgrade. The same checks run at workspace_set time (validateWorkspaceRoot +
+//   mapWorkspaceTools via Backend.validateWorkspaceGrant), so an unrunnable grant is rejected
+//   before it can be persisted and wedge the channel. Per-channel skills ARE supported: an
 //   explicit allowlist becomes an agent-level `permission.skill` rule map (see OpencodeToolConfig).
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+/** Canonicalize a path through the OS realpath (`realpathSync.native`), which resolves symlinks AND
+ * folds case on a case-insensitive filesystem — unlike the JS `realpathSync`, which preserves the
+ * input casing on macOS/APFS. Load-bearing for the per-repo lock key and the worktree hash: a
+ * `WORKSPACE_ROOTS` path cased differently from disk must resolve to the SAME identity as the
+ * on-disk casing, or two roots for one repo would mint two worktrees and never serialize. Returns
+ * the input unchanged if it can't be resolved (nonexistent), so callers keep their own guards. */
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
 
 /** Bare claude tool name -> opencode tool id (verified against the resolved agent's `tools` map:
  * bash/read/glob/grep/edit/write/…). Only these bare built-ins map cleanly; anything else declines. */
@@ -208,13 +226,68 @@ export function worktreeKey(realRepoRoot: string): string {
 }
 
 /** Run git with GIT_* stripped from the env (an ambient GIT_DIR/GIT_WORK_TREE would silently
- * relocate operations). Returns {status, stdout, stderr}; status !== 0 (or spawn failure) is a
- * caller-handled failure, never a throw. */
-function git(cwd: string, argv: string[]): { status: number; stdout: string; stderr: string } {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
-  const r = spawnSync("git", argv, { cwd, env, encoding: "utf8", timeout: 15_000 });
-  return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+ * relocate operations) and repo hooks disabled (`-c core.hooksPath=` pointed at a path that holds
+ * none): `worktree add` does a full checkout, which would otherwise execute the BOUND repo's own
+ * committed post-checkout hooks (husky/git-lfs) as the daemon user — and a slow hook would eat the
+ * timeout into a delete/re-add loop. Async spawn, NOT spawnSync: these run on the request path of
+ * a single-process daemon, and a slow/locked repo would otherwise stall every channel, the WS
+ * heartbeat, and the sweeps for up to the timeout (callers are queue-serialized, so ordering is
+ * preserved). Resolves {status, stdout, stderr}; status !== 0 (or spawn failure/timeout) is a
+ * caller-handled failure, never a throw or a rejection. */
+function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<{ status: number; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+    let child;
+    try {
+      // `detached: true` puts the child in its OWN process group. A mutating git command
+      // (worktree add, checkout) spawns internal helpers (`git reset --hard`, checkout-index); a
+      // plain `child.kill()` on timeout kills only the parent and ORPHANS those helpers, which
+      // keep populating the working tree AFTER we've moved on — the orphan could rewrite a
+      // committed opencode.json/.opencode/plugin past the strip+verify that already declared the
+      // cwd clean (verified live via GIT_TRACE). Killing the whole group (negative pid) reaps them.
+      child = spawn("git", ["-c", "core.hooksPath=/dev/null", ...argv], {
+        cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      });
+    } catch (err) {
+      resolvePromise({ status: 1, stdout: "", stderr: err instanceof Error ? err.message : "git spawn failed" });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (r: { status: number; stdout: string; stderr: string }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(r);
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => (stderr += chunk));
+    const timer = setTimeout(() => {
+      // Kill the whole process group so orphaned git helpers die too; fall back to the parent if
+      // the group is already gone (ESRCH).
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already dead */
+        }
+      }
+      done({ status: 1, stdout, stderr: stderr || `git ${argv[0] ?? ""} timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref();
+    child.on("error", (err) => done({ status: 1, stdout: "", stderr: err.message }));
+    child.on("close", (code) => done({ status: code ?? 1, stdout, stderr }));
+  });
 }
 
 /**
@@ -224,12 +297,12 @@ function git(cwd: string, argv: string[]): { status: number; stdout: string; std
  * startup) or an `opencode.json` (OUTRANKS OPENCODE_CONFIG) into the sibling tool-less cwd, which
  * would then escalate every later tool-less call in any channel. So the strip must guard the run
  * cwd on every path. A failure to remove is a hard, fail-closed error. Exported for unit testing. */
-export function stripConfigEntries(cwd: string): { ok: true } | { ok: false; reason: string } {
+export async function stripConfigEntries(cwd: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   for (const entry of WORKSPACE_STRIP_ENTRIES) {
     const p = join(cwd, entry);
     if (existsSync(p)) {
       try {
-        rmSync(p, { recursive: true, force: true });
+        await rm(p, { recursive: true, force: true });
       } catch {
         /* asserted below */
       }
@@ -244,8 +317,8 @@ export function stripConfigEntries(cwd: string): { ok: true } | { ok: false; rea
 
 /** Strip config/plugins from a WORKTREE, then also assert its `.git` barrier is present (a worktree
  * must stop opencode's config walk-up at its own root). Fail-closed on either. */
-export function stripAndVerifyWorktree(cwd: string): { ok: true } | { ok: false; reason: string } {
-  const stripped = stripConfigEntries(cwd);
+export async function stripAndVerifyWorktree(cwd: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const stripped = await stripConfigEntries(cwd);
   if (!stripped.ok) return stripped;
   // The worktree's own `.git` is what stops opencode's config walk-up; without it the isolation
   // barrier is gone, so refuse rather than run.
@@ -256,51 +329,238 @@ export function stripAndVerifyWorktree(cwd: string): { ok: true } | { ok: false;
 }
 
 /**
- * Ensure an isolated, config-free git worktree of `repoRoot` exists under `worktreesDir`, and return
- * its path. Creates it on first use (detached at HEAD so the model can cut its own feature
- * branches), reuses it thereafter, and strips+verifies it clean on every call. DECLINES (ok:false)
- * when `repoRoot` is not a real git repository or the worktree can't be created/isolated — the
- * caller turns that into an explicit error reply, never a silent tool-less run.
+ * Mark every TRACKED strip entry in the worktree `skip-worktree` BEFORE stripConfigEntries deletes
+ * it from disk. Repos routinely COMMIT AGENTS.md/opencode.json; without the bit their physical
+ * removal shows up in the worktree index as `deleted:`, and the model's own intended
+ * `git add -A && git commit` would stage those deletions into its feature branch — merging it
+ * silently removes real files from the repo. skip-worktree makes git treat the on-disk absence as
+ * "unchanged": nothing is staged, `status` stays clean. Fail-closed: if the tracked set can't be
+ * enumerated or marked, the workspace declines rather than risk committing deletions. Idempotent
+ * (re-marking is a no-op), and re-run after any HEAD move since a new commit may newly track an
+ * entry. Exported for unit testing.
  */
-export function prepareWorktree(args: {
-  repoRoot: string;
-  worktreesDir: string;
-}): { ok: true; cwd: string } | { ok: false; reason: string } {
+export async function protectTrackedStripEntries(cwd: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  // Protect EXACTLY the tracked entries stripConfigEntries will physically remove — no more, no
+  // less — so protect and strip agree on both filesystem kinds:
+  //   - The gate is `existsSync(join(cwd, entry))`, the SAME check stripConfigEntries uses to
+  //     decide what to `rm`. On case-insensitive macOS/APFS that resolves a committed `agents.md`
+  //     as the strip target `AGENTS.md`, so it IS a target here; on case-sensitive Linux a
+  //     lowercase `agents.md` is NOT `AGENTS.md`, so it's neither stripped nor protected (marking
+  //     it skip-worktree would silently make the model's edits to an unrelated file invisible).
+  //   - For each on-disk target, `:(icase)` enumerates the tracked path in its real committed
+  //     casing so `update-index` marks the actual index entry (a plain pathspec matches the index
+  //     case-SENSITIVELY and would miss a `agents.md` the strip is about to delete — the exact
+  //     data-loss this protection closes).
+  const targets = WORKSPACE_STRIP_ENTRIES.filter((e) => existsSync(join(cwd, e)));
+  if (targets.length === 0) return { ok: true };
+  const ls = await git(cwd, ["ls-files", "-z", "--", ...targets.map((e) => `:(icase)${e}`)]);
+  if (ls.status !== 0) {
+    return { ok: false, reason: `could not enumerate tracked opencode config entries: ${ls.stderr.trim() || "git ls-files failed"}` };
+  }
+  const tracked = [...new Set(ls.stdout.split("\0").filter((p) => p !== ""))];
+  if (tracked.length === 0) return { ok: true };
+  const mark = await git(cwd, ["update-index", "--skip-worktree", "--", ...tracked]);
+  if (mark.status !== 0) {
+    // A likely cause is an UNMERGED (conflicted) strip entry — update-index refuses to mark it.
+    // Reported so prepareWorktree can recover (clear a stale lock, else recreate fresh) rather than
+    // fail-closed forever.
+    return { ok: false, reason: `could not mark tracked opencode config entries skip-worktree: ${mark.stderr.trim() || "git update-index failed"}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Move a REUSED worktree forward to the repo's current HEAD when nothing would be lost. Without
+ * this the worktree stays frozen at whatever commit it was first created on, so a long-lived
+ * (e.g. read-only review) channel answers from an ever-staler snapshot while humans keep pushing.
+ * Guarded twice, both best-effort skips rather than failures:
+ *   - only when `git status --porcelain` is EMPTY — model work-in-progress (uncommitted edits,
+ *     untracked files) is never clobbered mid-task; the stripped config entries don't count
+ *     because protectTrackedStripEntries marked them skip-worktree first;
+ *   - only when the worktree HEAD is an ANCESTOR of the repo HEAD — a detached HEAD carrying
+ *     commits the repo's branches don't know is the only pointer to that work, and moving it
+ *     would orphan them.
+ * Best-effort by design: a failed advance leaves a stale-but-working worktree (freshness must
+ * never take the channel down), unlike the strip/protect steps, which are fail-closed guards.
+ */
+async function advanceWorktreeIfClean(cwd: string, realRoot: string): Promise<void> {
+  const repoHead = await git(realRoot, ["rev-parse", "HEAD"]);
+  const wtHead = await git(cwd, ["rev-parse", "HEAD"]);
+  if (repoHead.status !== 0 || wtHead.status !== 0) return;
+  const target = repoHead.stdout.trim();
+  const current = wtHead.stdout.trim();
+  if (target === "" || current === "" || target === current) return;
+  const status = await git(cwd, ["status", "--porcelain"]);
+  if (status.status !== 0 || status.stdout.trim() !== "") return;
+  if ((await git(cwd, ["merge-base", "--is-ancestor", current, target])).status !== 0) return;
+  await git(cwd, ["checkout", "--detach", target]);
+}
+
+/**
+ * Check `repoRoot` is usable as an opencode workspace root: it exists, is a git repository, and is
+ * the repository TOPLEVEL. A subdirectory of a repo is DECLINED, never silently widened:
+ * `git worktree add` checks out the ENTIRE repository and the run cwd/PWD are pinned to the
+ * worktree root, so a subdir binding would hand the model the whole repo — paths the operator
+ * never approved — where claude confines the same grant to the bound subdir. Shared by
+ * prepareWorktree (call time) and the backend's grant preflight (workspace_set time) so the two
+ * verdicts can never drift.
+ */
+export async function validateWorkspaceRoot(
+  repoRoot: string,
+): Promise<{ ok: true; realRoot: string } | { ok: false; reason: string }> {
   let realRoot: string;
   try {
-    realRoot = realpathSync(args.repoRoot);
+    // `.native` folds case on a case-insensitive FS so this identity matches git's own on-disk
+    // casing (the per-repo lock key and worktree hash derive from realRoot).
+    realRoot = realpathSync.native(repoRoot);
   } catch {
-    return { ok: false, reason: `workspace root "${args.repoRoot}" does not exist` };
+    return { ok: false, reason: `workspace root "${repoRoot}" does not exist` };
   }
   // A real git repository is required: the worktree mechanism needs one, and a `.git` is what stops
   // opencode's config walk-up. A plain directory can't be isolated this way — decline explicitly.
-  if (git(realRoot, ["rev-parse", "--is-inside-work-tree"]).status !== 0) {
+  if ((await git(realRoot, ["rev-parse", "--is-inside-work-tree"])).status !== 0) {
     return {
       ok: false,
-      reason: `workspace root "${args.repoRoot}" is not a git repository — the opencode backend needs a git repo to isolate (run \`git init\` there, or use the claude backend)`,
+      reason: `workspace root "${repoRoot}" is not a git repository — the opencode backend needs a git repo to isolate (run \`git init\` there, or use the claude backend)`,
     };
   }
+  // Refuse a path INSIDE the `.git` administrative dir: there `--is-inside-work-tree` prints
+  // "false" but still exits 0, and `--show-prefix` is empty, so it would masquerade as a toplevel.
+  // A worktree of the git dir is nonsensical (and it's not repo content the operator means to bind).
+  if ((await git(realRoot, ["rev-parse", "--is-inside-git-dir"])).stdout.trim() === "true") {
+    return { ok: false, reason: `workspace root "${repoRoot}" is inside a .git directory, not a working tree — bind the repository root` };
+  }
+  // Must be the repo TOPLEVEL, not a subdirectory: `git worktree add` checks out the WHOLE repo and
+  // the run cwd/PWD are pinned to the worktree root, so a subdir root would hand the model the
+  // entire repository (paths the operator never approved). `--show-prefix` is the cwd's path
+  // relative to the toplevel: EMPTY ⇒ we ARE the toplevel. Deliberately not a realpath(root) vs
+  // realpath(toplevel) STRING compare — on a case-insensitive filesystem node preserves the input
+  // casing while git returns the on-disk casing, so a differently-cased-but-valid root would be
+  // falsely declined as a subdir (a regression that wedged working channels). show-prefix sidesteps
+  // path/case/symlink comparison entirely.
+  const prefix = await git(realRoot, ["rev-parse", "--show-prefix"]);
+  if (prefix.status !== 0) {
+    return { ok: false, reason: `could not resolve the git toplevel of workspace root "${repoRoot}"` };
+  }
+  if (prefix.stdout.trim() !== "") {
+    return {
+      ok: false,
+      reason:
+        `workspace root "${repoRoot}" is a subdirectory of a git repository (${prefix.stdout.trim()} below its toplevel) — ` +
+        `an opencode worktree would expose the whole repository, so bind the repo root itself, or use the claude ` +
+        `backend (which confines the grant to the subdirectory)`,
+    };
+  }
+  // Reject an UNBORN HEAD (a `git init`'d repo with no commits): `git worktree add … HEAD` fails
+  // `fatal: invalid reference: HEAD` on EVERY call, so persisting such a binding wedges the channel
+  // exactly like the grant shapes this preflight exists to catch. (The non-git message above steers
+  // operators to `git init`, which lands them here — so the check must be explicit.)
+  if ((await git(realRoot, ["rev-parse", "--verify", "--quiet", "HEAD"])).status !== 0) {
+    return {
+      ok: false,
+      reason: `workspace root "${repoRoot}" has no commits yet — the opencode backend needs at least one commit to create a worktree (make an initial commit there)`,
+    };
+  }
+  return { ok: true, realRoot };
+}
+
+/**
+ * Ensure an isolated, config-free git worktree of `repoRoot` exists under `worktreesDir`, and return
+ * its path. Creates it on first use (detached at HEAD so the model can cut its own feature
+ * branches), reuses it thereafter — advancing a CLEAN reused worktree to the repo's current HEAD
+ * (see advanceWorktreeIfClean) — and strips+verifies it clean on every call. `created` reports
+ * whether this call made the worktree fresh (callers use it to invalidate cwd-scoped sessions
+ * that predate the directory). DECLINES (ok:false) when `repoRoot` is not a git-repo toplevel or
+ * the worktree can't be created/isolated/protected — the caller turns that into an explicit error
+ * reply, never a silent tool-less run.
+ */
+export async function prepareWorktree(args: {
+  repoRoot: string;
+  worktreesDir: string;
+}): Promise<{ ok: true; cwd: string; created: boolean } | { ok: false; reason: string }> {
+  const root = await validateWorkspaceRoot(args.repoRoot);
+  if (!root.ok) return root;
+  const realRoot = root.realRoot;
   mkdirSync(args.worktreesDir, { recursive: true });
   const cwd = join(args.worktreesDir, worktreeKey(realRoot));
 
-  const worktreeValid = existsSync(join(cwd, ".git")) && git(cwd, ["rev-parse", "--is-inside-work-tree"]).status === 0;
-  if (!worktreeValid) {
-    // Clear any stale directory and stale worktree registration, then create fresh. `git worktree
-    // add` refuses if the path exists non-empty or is a known-but-missing worktree, so prune first.
+  // Blow away any stale directory + worktree registration and create fresh. `git worktree add`
+  // refuses if the path exists non-empty or is a known-but-missing worktree, so prune first.
+  const recreate = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
     if (existsSync(cwd)) {
       try {
-        rmSync(cwd, { recursive: true, force: true });
+        await rm(cwd, { recursive: true, force: true });
       } catch {
         /* add will fail below and we surface it */
       }
     }
-    git(realRoot, ["worktree", "prune"]);
-    const add = git(realRoot, ["worktree", "add", "--detach", cwd, "HEAD"]);
+    await git(realRoot, ["worktree", "prune"]);
+    const add = await git(realRoot, ["worktree", "add", "--detach", cwd, "HEAD"]);
     if (add.status !== 0 || !existsSync(join(cwd, ".git"))) {
       return { ok: false, reason: `could not create an isolated git worktree for the workspace: ${add.stderr.trim() || "git worktree add failed"}` };
     }
+    return { ok: true };
+  };
+
+  // Protect the strip entries, first clearing a STALE index.lock and retrying if the initial mark
+  // fails. All opencode calls are serialized (one process on the store), so any lock left in the
+  // worktree's git dir is a leftover (e.g. a prior SIGKILL-on-timeout, or a model's crashed git) —
+  // removing it and retrying preserves the model's uncommitted work, where jumping straight to a
+  // recreate would discard it. A genuine unmerged-conflict failure survives the retry (the lock
+  // isn't the cause) and the caller then recreates.
+  const protectWithLockRetry = async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+    let p = await protectTrackedStripEntries(cwd);
+    if (p.ok) return p;
+    const lockRel = (await git(cwd, ["rev-parse", "--git-path", "index.lock"])).stdout.trim();
+    if (lockRel !== "") {
+      try {
+        await rm(resolve(cwd, lockRel), { force: true });
+      } catch {
+        /* retry surfaces any real failure */
+      }
+    }
+    p = await protectTrackedStripEntries(cwd);
+    return p;
+  };
+
+  let created = false;
+  const worktreeValid = existsSync(join(cwd, ".git")) && (await git(cwd, ["rev-parse", "--is-inside-work-tree"])).status === 0;
+  if (!worktreeValid) {
+    const made = await recreate();
+    if (!made.ok) return made;
+    created = true;
   }
-  const stripped = stripAndVerifyWorktree(cwd);
+  // Protect BEFORE the first strip ever deletes a tracked entry. If protect still fails on a REUSED
+  // worktree after the stale-lock retry, its index is in a state update-index can't mark — most
+  // likely an UNRESOLVED merge conflict on a strip entry (a Bash-granted model's `git merge`
+  // mid-turn). Failing closed there would wedge the channel forever (every later turn declines
+  // before the backend runs, so the model can never resolve the conflict through the bot). Instead
+  // recreate the ephemeral worktree fresh (commits live in the shared ref store, so only the
+  // uncommitted in-flight merge is discarded) and protect the clean index. A fresh worktree that
+  // STILL can't be protected is a genuine, non-recoverable decline.
+  let protectedEntries = created ? await protectTrackedStripEntries(cwd) : await protectWithLockRetry();
+  if (!protectedEntries.ok && !created) {
+    const remade = await recreate();
+    if (!remade.ok) return remade;
+    created = true;
+    protectedEntries = await protectTrackedStripEntries(cwd);
+  }
+  if (!protectedEntries.ok) return protectedEntries;
+  if (!created) {
+    await advanceWorktreeIfClean(cwd, realRoot);
+    // A HEAD advance may bring in a newly-tracked strip entry — re-protect (idempotent on the
+    // already-marked ones). A failure here is transient index state; clear a stale lock + retry,
+    // else recreate fresh as above.
+    let reProtected = await protectWithLockRetry();
+    if (!reProtected.ok) {
+      const remade = await recreate();
+      if (!remade.ok) return remade;
+      created = true;
+      reProtected = await protectTrackedStripEntries(cwd);
+    }
+    if (!reProtected.ok) return reProtected;
+  }
+  const stripped = await stripAndVerifyWorktree(cwd);
   if (!stripped.ok) return stripped;
-  return { ok: true, cwd };
+  return { ok: true, cwd, created };
 }

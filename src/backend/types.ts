@@ -31,8 +31,9 @@ export interface BackendResult extends BackendReply {
 /**
  * A ceiling-validated, resolved workspace grant (see workspace.ts's resolveWorkspace) — never
  * built from raw chat input. Omitting this arg from Backend.complete() must be byte-identical to
- * today's tool-less behavior. Only ClaudeBackend acts on it; OpencodeBackend declines a workspace
- * call explicitly (its config model can't isolate the bound repo's own opencode config/plugins).
+ * today's tool-less behavior. ClaudeBackend runs it in the bound checkout via CLI flags;
+ * OpencodeBackend runs it in a stripped, isolated git worktree of the bound repo (see
+ * backend/opencode-workspace.ts) and declines grants it can't express safely there.
  */
 export interface WorkspaceInvocation {
   cwd: string;
@@ -67,10 +68,38 @@ export interface Backend {
   supportsSessions: boolean;
   /** True when the adapter can Read local attachment files; bot.ts never downloads them otherwise. */
   supportsAttachments: boolean;
-  /** True when the adapter runs workspace (tool-using) calls. False (opencode) makes the daemon
+  /** True when the adapter runs workspace (tool-using) calls at all. False makes the daemon
    * reject `workspace_set` at the op layer, so a channel is never bound to a backend that would
-   * decline every one of its turns (and could no longer be chat-cleared). */
+   * decline every one of its turns (and could no longer be chat-cleared). Adapters that support
+   * workspaces but not every ceiling-valid grant refine this via validateWorkspaceGrant. */
   supportsWorkspaces: boolean;
+  /**
+   * Optional adapter-specific preflight for a workspace grant about to be PERSISTED (ops.ts's
+   * workspace_set). The operator ceiling says what is ALLOWED; this says whether THIS adapter can
+   * actually RUN it (opencode: bare tool names only, no MCP, an explicit skills allowlist, and a
+   * git-repo toplevel as the root). It closes the SET-TIME window: a grant the adapter would
+   * decline at call time can't be bound in the first place — which matters because such a grant
+   * throws on EVERY later turn including the `workspace_clear` that would undo it (ops enact only
+   * after the backend call), so chat can't recover it (CLI `clear-channel-workspace` can). It does
+   * NOT close POST-BIND drift — a later ceiling change or a deleted bound repo can still make a
+   * once-runnable grant undeclinable; that residual is CLI-recoverable and the call-time error
+   * names the escape. Omitted (claude) = every ceiling-valid grant is runnable.
+   */
+  validateWorkspaceGrant?(request: {
+    cwd: string;
+    tools: string[];
+    mcpServerNames: string[];
+    skills?: string[];
+  }): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /**
+   * How the adapter delivers `attachmentsDir` files. True/omitted = via a scoped Read GRANT
+   * (claude): bot.ts then withholds attachments in workspace channels whose grant lacks bare
+   * `Read`, because the grant would add a tool the operator ceiling never approved (and the bound
+   * repo's project settings could widen its scope past the attachments dir). False = pushed into
+   * the message itself (opencode `-f`): no tool grant is involved, so workspace channels keep
+   * their attachments regardless of the tool set. Omitted defaults to the fail-closed grant rule.
+   */
+  attachmentsViaReadGrant?: boolean;
   /** Attachment-usage wording for the user prompt when this adapter's delivery mechanism differs
    * from the claude Read-grant default (prompt.ts's ATTACHMENTS_HINT) — e.g. opencode pushes files
    * onto the message with `-f`. Omitted = the default hint. */
@@ -81,6 +110,15 @@ export interface Backend {
    * record and invalidates the record when the effective cwd changes (e.g. a workspace rebind).
    */
   defaultCwd?: string;
+  /**
+   * The cwd a WORKSPACE turn's CLI session is actually created under, when it differs from the
+   * bound root. opencode runs workspace calls in an isolation worktree whose path is derived from
+   * DATA_DIR, so a DATA_DIR move changes it while the bound root does not — bot.ts records THIS as
+   * the session cwd so its own cwd-change check invalidates a pre-move session (else the resume
+   * hangs, foreign-cwd, on every affected thread). Omitted (claude) = the session cwd IS the bound
+   * root, so bot.ts uses `workspace.cwd`.
+   */
+  workspaceSessionCwd?(workspace: WorkspaceInvocation): string | undefined;
   complete(args: {
     system: string;
     prompt: string;

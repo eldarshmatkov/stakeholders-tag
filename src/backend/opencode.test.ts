@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   OPENCODE_AGENT,
+  OpencodeBackend,
   neutralizeConfigInterpolation,
   findLastJsonObject,
   accumulateOpencodeText,
@@ -15,6 +16,8 @@ import {
   buildOpencodeEnv,
   listAttachmentFiles,
 } from "./opencode.ts";
+import { worktreeKey } from "./opencode-workspace.ts";
+import { Logger } from "../log.ts";
 
 /** Read the value that follows `flag` in an argv, or undefined if the flag is absent. */
 function valueAfter(argv: string[], flag: string): string | undefined {
@@ -71,6 +74,60 @@ test("buildOpencodeEnv: operator data dir overrides XDG_DATA_HOME, still pins HO
   assert.equal(env.XDG_DATA_HOME, "/opt/oc");
   // cache/state still off realHome even when the data dir is redirected
   assert.equal(env.XDG_CACHE_HOME, "/Users/bot/.cache");
+});
+
+test("buildOpencodeEnv: a real exported XDG redirect survives the HOME pin (auth.json must not move)", () => {
+  // An operator who ran `opencode auth login` under an exported XDG_DATA_HOME (no
+  // OPENCODE_DATA_DIR) keeps their credentials: the HOME pin must not clobber the data axis back
+  // to <realHome>/.local/share, or every call fails auth.
+  const env = buildOpencodeEnv({
+    runCwd: "/cwd",
+    configPath: "/c.json",
+    homeIso: "/data/opencode-home",
+    realHome: "/Users/bot",
+    realXdgDataHome: "/srv/xdg/data",
+    realXdgCacheHome: "/srv/xdg/cache",
+    realXdgStateHome: "/srv/xdg/state",
+  });
+  assert.equal(env.XDG_DATA_HOME, "/srv/xdg/data");
+  assert.equal(env.XDG_CACHE_HOME, "/srv/xdg/cache");
+  assert.equal(env.XDG_STATE_HOME, "/srv/xdg/state");
+  // OPENCODE_DATA_DIR still outranks the exported redirect (the more specific operator intent)…
+  const withDataDir = buildOpencodeEnv({
+    runCwd: "/cwd",
+    configPath: "/c.json",
+    homeIso: "/data/opencode-home",
+    realHome: "/Users/bot",
+    opencodeDataDir: "/opt/oc",
+    realXdgDataHome: "/srv/xdg/data",
+  });
+  assert.equal(withDataDir.XDG_DATA_HOME, "/opt/oc");
+  // …and an EMPTY exported value counts as unset, falling back to realHome.
+  const emptyValue = buildOpencodeEnv({
+    runCwd: "/cwd",
+    configPath: "/c.json",
+    homeIso: "/data/opencode-home",
+    realHome: "/Users/bot",
+    realXdgDataHome: "",
+  });
+  assert.equal(emptyValue.XDG_DATA_HOME, "/Users/bot/.local/share");
+});
+
+test("workspaceSessionCwd: returns the isolation-worktree path (so a DATA_DIR move invalidates the session record)", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-sesscwd-"));
+  const repo = mkdtempSync(join(tmpdir(), "oc-sessrepo-"));
+  try {
+    const backend = new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+    const cwd = backend.workspaceSessionCwd({ cwd: repo });
+    // The session cwd is the worktree path derived from DATA_DIR (not the bound repo root), so a
+    // relocation of DATA_DIR yields a different path and bot.ts's own cwd-change check rebuilds.
+    assert.equal(cwd, join(resolve(dataDir, "opencode-worktrees"), worktreeKey(realpathSync(repo))));
+    // A nonexistent root can't be realpath'd → undefined (bot.ts then falls back to the bound root).
+    assert.equal(backend.workspaceSessionCwd({ cwd: "/definitely/not/here/xyzzy" }), undefined);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

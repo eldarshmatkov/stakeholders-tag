@@ -271,7 +271,9 @@ Important guardrails:
 - User-level Claude settings and personal skills are excluded, and bundled skills are disabled.
   Non-bundled host plugin skills are a documented caveat; use a dedicated HOME or the pruned
   worktree workflow when hard skill isolation is required.
-- Attachments are readable in a workspace only when its existing grant already includes `Read`.
+- On the claude backend, attachments are readable in a workspace only when its existing grant
+  already includes `Read` (opencode pushes files onto the message with `-f`, so its workspace
+  channels always receive them).
 - Narrowing the operator ceiling makes an incompatible channel revert to the safe, tool-less mode.
 - New commits can trigger a task-closing proposal, but only the task owner can confirm it.
 
@@ -313,21 +315,29 @@ matches your retention requirements.
 | Backend | Authentication | Sessions and attachments | Coding workspaces |
 |---|---|---|---|
 | `claude` (default) | Claude Code subscription OAuth | Yes | Yes |
-| `opencode` | OpenAI OAuth (`opencode auth login --provider openai`) or any opencode-supported provider | Yes | No — declined explicitly |
+| `opencode` | OpenAI OAuth (`opencode auth login --provider openai`) or any opencode-supported provider | Yes | Yes — via isolated git worktrees |
 
 The `opencode` backend expects a `provider/model` identifier (e.g. `openai/gpt-5.5`) — set
 `ALLOWED_MODELS` to matching ids. Model availability is never faked or substituted: if the
-configured backend cannot serve the request, the bot reports the error. Every opencode call runs
-as a daemon-defined agent with all tools disabled, and calls are serialized (the opencode CLI's
-shared SQLite store rejects concurrent processes). If you set `OPENCODE_DATA_DIR`, note it
-relocates `auth.json` too — log in under that same data dir.
+configured backend cannot serve the request, the bot reports the error. Every tool-less opencode
+call runs as a daemon-defined agent with all tools disabled, and calls are serialized (the
+opencode CLI's shared SQLite store rejects concurrent processes). If you set `OPENCODE_DATA_DIR`,
+note it relocates `auth.json` too — log in under that same data dir.
 
-Workspace (tool-using) channels are **declined explicitly** on opencode, not silently run
-tool-less: opencode discovers and merges a project `opencode.json`/`.opencode/` (and auto-runs
+Workspace (tool-using) channels run on opencode via **physical repo isolation**: opencode
+discovers and merges a project `opencode.json`/`.opencode/` (and auto-runs
 `.opencode/plugin/*.ts`) from the run directory, and that project config **outranks** the
-daemon's per-call config — so a tool ceiling can't be enforced inside a channel-bound repo whose
-contents a granted model could modify. A channel with a workspace grant therefore errors on
-opencode until the grant is cleared or `BACKEND=claude`.
+daemon's per-call config — so each workspace call runs inside a dedicated **git worktree** of the
+bound repo that is stripped of every config/plugin file and re-verified before every spawn, with
+the subprocess `HOME` and `PWD` pinned to it (a granted `Bash` tool can still `cd` out — the same
+inherent power a Bash-granted claude workspace has; the operator ceiling gates whether `Bash` is
+granted at all). A reused worktree is fast-forwarded to the repo's latest commit whenever it is
+clean and strictly behind, and commits the model makes are visible in the repo's shared ref store.
+A few grant shapes opencode cannot
+express safely — scoped tool patterns like `Bash(git *)`, MCP servers, `Skill` without an
+explicit skills allowlist, or a root that is not a git-repo toplevel — are **declined explicitly**
+when the grant is requested (and re-checked per call), never silently narrowed; use the claude
+backend for those.
 
 ## FAQ
 

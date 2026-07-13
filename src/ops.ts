@@ -18,13 +18,14 @@ import { isSystemAdmin } from "./mattermost.ts";
 import type { AdminStore } from "./admin.ts";
 import { resolveChannelAllowed } from "./admin.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
-import { validateWorkspaceRequest } from "./workspace.ts";
+import { validateWorkspaceRequest, resolveWorkspace } from "./workspace.ts";
 import type { ProjectStore } from "./project.ts";
 import {
   normalizeRole,
   collapseStakeholderText,
   defangGroupMentions,
   isTaskStatus,
+  isTerminalStatus,
   TASK_STATUSES,
   MAX_PENDING_PER_THREAD,
   MAX_PENDING_PER_ROLE_IN_THREAD,
@@ -68,9 +69,21 @@ export interface OpContext {
   admin: AdminStore;
   workspace: WorkspaceStore;
   workspaceCeiling: WorkspaceCeiling;
-  /** Whether the active backend can run workspace calls (claude yes, opencode no). When false,
-   * workspace_set is rejected so a channel is never bound to a backend that declines every turn. */
+  /** Whether the active backend can run workspace calls at all. When false, workspace_set is
+   * rejected so a channel is never bound to a backend that declines every turn. */
   backendSupportsWorkspaces: boolean;
+  /** Backend-specific grant preflight (Backend.validateWorkspaceGrant, bound by bot.ts); undefined
+   * when the backend runs every ceiling-valid grant (claude). Rejecting an unrunnable grant HERE —
+   * before it is persisted — closes the SET-TIME wedge: once bound, an undeclinable grant throws on
+   * every turn including the workspace_clear needed to undo it. (Post-bind drift — a later ceiling
+   * change or deleted repo — can still wedge; that residual is CLI-recoverable, see
+   * Backend.validateWorkspaceGrant.) */
+  validateWorkspaceGrant?: (request: {
+    cwd: string;
+    tools: string[];
+    mcpServerNames: string[];
+    skills?: string[];
+  }) => Promise<{ ok: true } | { ok: false; reason: string }>;
   project: ProjectStore;
 }
 
@@ -200,7 +213,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       if (typeof op.rootName !== "string" || op.rootName.trim() === "") {
         return { op: op.op, ok: false, detail: "rootName must be a non-empty string" };
       }
-      // Reject up front on a backend that can't run workspaces (opencode): binding would make every
+      // Reject up front on a backend that can't run workspaces AT ALL: binding would make every
       // later turn in this channel decline at the backend — including the workspace_clear op needed
       // to undo it (the backend throws before ops enact), wedging the channel until CLI intervention.
       if (!ctx.backendSupportsWorkspaces) {
@@ -228,6 +241,27 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       const validated = validateWorkspaceRequest({ rootName, tools, mcpServers, skills }, ctx.workspaceCeiling);
       if (!validated.ok) {
         return { op: op.op, ok: false, detail: validated.reason };
+      }
+      // The ceiling said the OPERATOR allows this grant; the backend must also confirm it can RUN
+      // it (opencode declines scoped patterns / MCP / an unlisted-skills Skill grant / a
+      // non-toplevel root at call time — persisting such a grant would fail every later turn in
+      // this channel, including the workspace_clear needed to undo it). Feed the preflight the
+      // RESOLVED grant (ceiling-defaulted skills, catalog-filtered MCP) — exactly what the backend
+      // sees at call time — so a runnable shape (e.g. Skill with omitted skills under a non-"*"
+      // ceiling, which resolveWorkspace fills from the ceiling) isn't falsely rejected on a
+      // raw-vs-resolved mismatch.
+      if (ctx.validateWorkspaceGrant !== undefined) {
+        const resolved = resolveWorkspace({ rootName, tools, mcpServers, skills }, ctx.workspaceCeiling);
+        // resolveWorkspace re-validates against the same ceiling that just passed, so this is
+        // defined; the fallback keeps the raw shape rather than silently skipping the preflight.
+        const runnable = await ctx.validateWorkspaceGrant(
+          resolved !== undefined
+            ? { cwd: resolved.cwd, tools: resolved.tools, mcpServerNames: resolved.mcpServerNames, skills: resolved.skills }
+            : { cwd: validated.cwd, tools, mcpServerNames: mcpServers, skills },
+        );
+        if (!runnable.ok) {
+          return { op: op.op, ok: false, detail: `the active backend cannot run this grant: ${runnable.reason}` };
+        }
       }
       ctx.workspace.set(ctx.channelId, { rootName, tools, mcpServers, skills });
       const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
@@ -470,7 +504,8 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // token-confirmed close and the operator CLI are the only other paths. Mirrors questions_override's
       // captured-id guard (requesterId === "" also rejects routine/intro deliveries, which have no human).
       if (
-        (nextStatus === "done" || nextStatus === "cancelled") &&
+        nextStatus !== undefined &&
+        isTerminalStatus(nextStatus) &&
         (ctx.requesterId === "" || ctx.requesterId !== current.createdBy)
       ) {
         return {
@@ -482,17 +517,13 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // Position = rank among IN-FLIGHT tasks; a task that is (or is becoming) done/cancelled
       // has no rank to move to — decline explicitly rather than pretending to reorder history.
       const statusAfter = nextStatus ?? current.status;
-      if (op.position !== undefined && (statusAfter === "done" || statusAfter === "cancelled")) {
+      if (op.position !== undefined && isTerminalStatus(statusAfter)) {
         return { op: op.op, ok: false, detail: `cannot re-position a ${statusAfter} task — only open tasks have an order` };
       }
       // Reopening a done/cancelled task re-activates it, so it must clear the SAME anti-bloat gates
       // task_create enforces — otherwise task_update is a backdoor around MAX_ACTIVE_TASKS and the
       // unique-open-title rule (the injection defense project.ts documents on those caps).
-      const reactivating =
-        nextStatus !== undefined &&
-        (current.status === "done" || current.status === "cancelled") &&
-        nextStatus !== "done" &&
-        nextStatus !== "cancelled";
+      const reactivating = nextStatus !== undefined && isTerminalStatus(current.status) && !isTerminalStatus(nextStatus);
       if (reactivating) {
         if (ctx.project.countActiveTasks(ctx.teamId) >= MAX_ACTIVE_TASKS) {
           return {
@@ -515,11 +546,14 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         return { op: op.op, ok: false, detail: `no task with id "${id}" in this project` };
       }
       const positionNote = op.position !== undefined ? `, position ${updated.position}` : "";
+      // statusSet tells bot.ts's auto-close step WHICH status this turn set (when it set one):
+      // taskId alone can't distinguish "started working on it" (in_progress — the one shape that
+      // ties this turn's commits to the task) from a cosmetic detail/position edit.
       return {
         op: op.op,
         ok: true,
         detail: `task [${updated.id}] "${updated.title}" updated (status: ${updated.status}${positionNote})`,
-        data: { taskId: updated.id },
+        data: nextStatus !== undefined ? { taskId: updated.id, statusSet: nextStatus } : { taskId: updated.id },
       };
     }
     case "ask_stakeholders": {

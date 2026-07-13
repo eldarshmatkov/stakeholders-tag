@@ -211,7 +211,12 @@ interface FakeBackendArgs {
 
 function makeBot(
   dataDir: string,
-  opts: { supportsSessions?: boolean; supportsAttachments?: boolean; supportsWorkspaces?: boolean } = {},
+  opts: {
+    supportsSessions?: boolean;
+    supportsAttachments?: boolean;
+    supportsWorkspaces?: boolean;
+    attachmentsViaReadGrant?: boolean;
+  } = {},
 ): {
   bot: Bot;
   mm: FakeMattermost;
@@ -238,6 +243,7 @@ function makeBot(
     supportsSessions: opts.supportsSessions ?? false,
     supportsAttachments: opts.supportsAttachments ?? false,
     supportsWorkspaces: opts.supportsWorkspaces ?? true,
+    attachmentsViaReadGrant: opts.attachmentsViaReadGrant,
     defaultCwd: opts.supportsSessions === true ? "/fake/claude-cwd" : undefined,
     calls: 0,
     allArgs: [],
@@ -1389,21 +1395,58 @@ test("attachments: a workspace WITHOUT Read in its grant disables attachment dow
   }
 });
 
+test("attachments: a PUSH-delivery backend (attachmentsViaReadGrant=false) keeps attachments in a workspace WITHOUT Read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    // opencode-shaped: files ride the message via -f, no Read grant is ever involved — so the
+    // claude-specific "grant must include Read" gate must not silently drop every upload in a
+    // [Write,Bash]-style workspace channel.
+    const { bot, mm, backend, workspace, cfg } = makeBot(dir, { supportsAttachments: true, attachmentsViaReadGrant: false });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.files.set("filea1", new TextEncoder().encode("data"));
+    cfg.workspaceRoots = { "app-a": "/srv/repos/app-a" };
+    cfg.workspaceAllowedTools = ["Bash", "Write"];
+    workspace.set("chanO", { rootName: "app-a", tools: ["Bash", "Write"], mcpServers: [] });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({
+        id: "root1",
+        user_id: "user1",
+        channel_id: "chanO",
+        message: "@claude read this",
+        metadata: { files: [{ id: "filea1", name: "notes.txt", size: 4, extension: "txt" }] },
+      }),
+    );
+
+    assert.notEqual(backend.lastArgs?.attachmentsDir, undefined, "push delivery ignores the Read-grant gate");
+    assert.equal(existsSync(join(dir, "attachments")), true, "file downloaded for -f delivery");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Task auto-close (owner-confirmed): propose after a workspace turn's commits,
 // deterministic owner-token confirm/dismiss short-circuit, wake-in-quiet, sweep.
 // ---------------------------------------------------------------------------
 
+type FakeRepoTips = { branches: Map<string, string>; worktreeHeads: Map<string, string> };
+
+function repoTips(branches: Map<string, string>): FakeRepoTips {
+  return { branches, worktreeHeads: new Map() };
+}
+
 /** Give a channel a resolvable workspace grant (so proposeClosure gates on) + a fake git peek that
- * reports a NEW branch on its 2nd call (pre=empty, post=commit) → diffTips true. */
+ * reports a NEW branch on its 2nd call (pre=empty, post=commit) → diffRepoTips true. */
 function armWorkspace(ctx: ReturnType<typeof makeBot>, channelId: string): void {
   ctx.cfg.workspaceRoots = { demo: "/srv/repos/demo" };
   ctx.cfg.workspaceAllowedTools = ["Read", "Write", "Edit", "Bash"];
   ctx.workspace.set(channelId, { rootName: "demo", tools: ["Read", "Write", "Edit", "Bash"], mcpServers: [] });
   let call = 0;
-  (ctx.bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string> | undefined> }).gitBranchTips = async () => {
+  (ctx.bot as unknown as { gitRepoTips: (cwd: string) => Promise<FakeRepoTips | undefined> }).gitRepoTips = async () => {
     call++;
-    return call % 2 === 1 ? new Map() : new Map([["refs/heads/feature/x", `sha${call}`]]);
+    return call % 2 === 1 ? repoTips(new Map()) : repoTips(new Map([["refs/heads/feature/x", `sha${call}`]]));
   };
 }
 
@@ -1415,7 +1458,7 @@ test("auto-close: a failed Git snapshot skips detection instead of treating ever
     mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
     await bot.init();
     armWorkspace(ctx, "chanO");
-    (bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string> | undefined> }).gitBranchTips = async () => undefined;
+    (bot as unknown as { gitRepoTips: (cwd: string) => Promise<FakeRepoTips | undefined> }).gitRepoTips = async () => undefined;
     const task = project.createTask({
       teamId: "team1", title: "Do not false-arm", detail: "", dependsOn: [],
       channelId: "chanO", rootId: "root1", createdBy: "user1", createdByUsername: "someone",
@@ -1448,7 +1491,7 @@ test("auto-close: workspace turns sharing one checkout serialize their commit-ob
     }
     await bot.init();
     const tips = new Map<string, string>();
-    (bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string>> }).gitBranchTips = async () => new Map(tips);
+    (bot as unknown as { gitRepoTips: (cwd: string) => Promise<FakeRepoTips> }).gitRepoTips = async () => repoTips(new Map(tips));
     project.createTask({
       teamId: "team1", title: "Task A", detail: "", dependsOn: [],
       channelId: "chanA", rootId: "rootA", createdBy: "user1", createdByUsername: "someone",
@@ -1554,6 +1597,140 @@ test("auto-close: a completed workspace turn proposes closure to the owner, arms
     const proposals = mm.posts.filter((p) => /looks done/.test(p.message));
     assert.equal(proposals.length, 1, "still exactly one proposal (arm is atomic-once)");
     assert.ok(mm.posts.length >= before, "the reply still posted");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: task_create alone never proposes closing the brand-new task (planned work is not finished work)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    // "fix the typo AND add a task to refactor the parser": the fix produces commits, the model
+    // task_creates the refactor — which must NOT come back as "✅ refactor looks done".
+    backend.complete = async () => ({
+      reply: "typo fixed, task added",
+      ops: [{ op: "task_create", title: "Refactor the parser" }],
+      modelUsed: "claude-haiku-4-5-20251001",
+    });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "trigger1", user_id: "u-eldar", channel_id: "chanO", message: "@claude fix typo, add refactor task" }),
+    );
+
+    const created = project.listActiveTasks("team1").find((t) => t.title === "Refactor the parser");
+    assert.ok(created, "the task was created");
+    assert.equal(created?.closePendingAt, undefined, "never armed");
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false, "no proposal for freshly-planned work");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: a task rooted in ANOTHER thread never arms from this one (proposal/confirm/reminder stay consistent)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    // Created in thread A; the model marks it in_progress from thread B. Arming it would post the
+    // proposal in B while the token handler, reminder, and wake gate all key on A — the owner's
+    // confirm-close in B could never find it.
+    const task = project.createTask({
+      teamId: "team1", title: "Cross-thread task", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "threadA", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    backend.complete = async () => ({
+      reply: "worked on it",
+      ops: [{ op: "task_update", id: task.id, status: "in_progress" }],
+      modelUsed: "claude-haiku-4-5-20251001",
+    });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "threadB", user_id: "u-eldar", channel_id: "chanO", message: "@claude continue that task here" }),
+    );
+
+    assert.equal(project.getTask("team1", task.id)?.closePendingAt, undefined, "not armed from a foreign thread");
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: a foreign-thread in_progress signal never falls through to arm an UNRELATED local task", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    // T is rooted in thread A; U is the sole OPEN task rooted in THIS thread (B). The model marks
+    // T (foreign) in_progress. The fix must fail closed — NOT fall through and arm U, which the
+    // model never touched (the pre-fix fallback did exactly that).
+    const foreign = project.createTask({
+      teamId: "team1", title: "Foreign task T", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "threadA", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    const localUnrelated = project.createTask({
+      teamId: "team1", title: "Unrelated local task U", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "threadB", createdBy: "u-eldar", createdByUsername: "eldar",
+    });
+    backend.complete = async () => ({
+      reply: "worked on the foreign task",
+      ops: [{ op: "task_update", id: foreign.id, status: "in_progress" }],
+      modelUsed: "claude-haiku-4-5-20251001",
+    });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "threadB", user_id: "u-eldar", channel_id: "chanO", message: "@claude continue T here" }),
+    );
+
+    assert.equal(project.getTask("team1", localUnrelated.id)?.closePendingAt, undefined, "unrelated local task never armed");
+    assert.equal(project.getTask("team1", foreign.id)?.closePendingAt, undefined, "foreign task not armed either");
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false, "no proposal at all");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: while one task is armed in a thread, a second is never armed (bare token stays unambiguous)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    const armed = project.createTask({
+      teamId: "team1", title: "Already proposed", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "trigger1", createdBy: "u-marta", createdByUsername: "marta",
+    });
+    project.setClosePending("team1", armed.id);
+    const second = project.createTask({
+      teamId: "team1", title: "Second task", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "trigger1", createdBy: "u-eldar", createdByUsername: "eldar",
+    });
+    backend.complete = async () => ({
+      reply: "started the second one",
+      ops: [{ op: "task_update", id: second.id, status: "in_progress" }],
+      modelUsed: "claude-haiku-4-5-20251001",
+    });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "trigger1", user_id: "u-eldar", channel_id: "chanO", message: "@claude next task" }),
+    );
+
+    assert.equal(project.getTask("team1", second.id)?.closePendingAt, undefined, "second task never armed");
+    assert.equal(mm.posts.some((p) => /Second task.*looks done/.test(p.message)), false);
+    // closePendingTaskForThread still resolves the ORIGINAL armed task — the bare token stays safe.
+    assert.equal(project.closePendingTaskForThread("trigger1")?.id, armed.id);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
