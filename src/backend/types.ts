@@ -17,12 +17,22 @@ export interface BackendResult extends BackendReply {
    * practice both backends either serve the requested model or throw.
    */
   modelUsed: string;
+  /**
+   * The persistent CLI session id that served this call, when the adapter learned it from the CLI
+   * itself. opencode mints its own ids (`ses_...` — there is no create-with-chosen-id flag), so
+   * the adapter reads the id back off the event stream and bot.ts persists THIS over the
+   * daemon-minted SessionSpec.createId. claude leaves it unset (the daemon-minted id IS the id).
+   * Only ever set when the call requested a session — a stateless call's implicit session must
+   * never reach the registry.
+   */
+  sessionId?: string;
 }
 
 /**
  * A ceiling-validated, resolved workspace grant (see workspace.ts's resolveWorkspace) — never
  * built from raw chat input. Omitting this arg from Backend.complete() must be byte-identical to
- * today's tool-less behavior; only ClaudeBackend acts on it (opencode has no equivalent yet).
+ * today's tool-less behavior. Only ClaudeBackend acts on it; OpencodeBackend declines a workspace
+ * call explicitly (its config model can't isolate the bound repo's own opencode config/plugins).
  */
 export interface WorkspaceInvocation {
   cwd: string;
@@ -38,11 +48,13 @@ export interface WorkspaceInvocation {
 }
 
 /**
- * Per-call CLI session directive (claude backend only — see src/sessions.ts). A union so the
+ * Per-call CLI session directive (see src/sessions.ts; consumed by BOTH backends). A union so the
  * type itself forbids both-set: `createId` starts a NEW persistent session under a daemon-minted
- * UUID, `resumeId` continues an existing one (the two adapters used to disagree on which won when
- * both were present). Omitting the whole object = the original stateless call
- * (`--no-session-persistence`), byte-identical to pre-session behavior.
+ * UUID (claude uses it as `--session-id`; opencode ignores it and mints its own id, reported back
+ * via BackendResult.sessionId), `resumeId` continues an existing one. Omitting the whole object =
+ * the original stateless call — claude passes `--no-session-persistence` (nothing persists);
+ * opencode has no such flag, so it leaves an orphan session in its store that the daemon never
+ * resumes (a storage residue, never durable context).
  */
 export type SessionSpec =
   | { createId: string; resumeId?: undefined }
@@ -55,6 +67,14 @@ export interface Backend {
   supportsSessions: boolean;
   /** True when the adapter can Read local attachment files; bot.ts never downloads them otherwise. */
   supportsAttachments: boolean;
+  /** True when the adapter runs workspace (tool-using) calls. False (opencode) makes the daemon
+   * reject `workspace_set` at the op layer, so a channel is never bound to a backend that would
+   * decline every one of its turns (and could no longer be chat-cleared). */
+  supportsWorkspaces: boolean;
+  /** Attachment-usage wording for the user prompt when this adapter's delivery mechanism differs
+   * from the claude Read-grant default (prompt.ts's ATTACHMENTS_HINT) — e.g. opencode pushes files
+   * onto the message with `-f`. Omitted = the default hint. */
+  attachmentsHint?: string;
   /**
    * The cwd non-workspace calls run under, when stable. Sessions are cwd-scoped (verified live:
    * `--resume` only finds sessions created under the same cwd), so bot.ts stores it per session
@@ -68,8 +88,9 @@ export interface Backend {
     timeoutSec: number;
     workspace?: WorkspaceInvocation;
     session?: SessionSpec;
-    /** Absolute daemon-curated dir with this thread's downloaded attachments; the adapter grants
-     * the model Read access scoped to exactly this directory (see backend/claude.ts). */
+    /** Absolute daemon-curated dir with this thread's downloaded attachments. Delivery is
+     * adapter-specific: claude grants Read scoped to exactly this dir (backend/claude.ts); opencode
+     * pushes the dir's files onto the message via `-f` with no tool (backend/opencode.ts). */
     attachmentsDir?: string;
   }): Promise<BackendResult>;
 }

@@ -49,7 +49,7 @@ async function main(): Promise<void> {
   const backend: Backend =
     cfg.backend === "claude"
       ? new ClaudeBackend({ bin: cfg.claudeBin, dataDir: cfg.dataDir, log })
-      : new OpencodeBackend({ bin: cfg.opencodeBin, dataDir: cfg.opencodeDataDir, log });
+      : new OpencodeBackend({ bin: cfg.opencodeBin, dataDir: cfg.dataDir, opencodeDataDir: cfg.opencodeDataDir, log });
 
   const bot = new Bot({ cfg, mm, state, memory, routines, admin, workspace, project, sessions, backend, log });
 

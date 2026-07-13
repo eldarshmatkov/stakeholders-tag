@@ -1,0 +1,178 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  OPENCODE_AGENT,
+  neutralizeConfigInterpolation,
+  findLastJsonObject,
+  accumulateOpencodeText,
+  extractSessionId,
+  isOpencodeSessionShapedError,
+  buildOpencodeConfigJson,
+  buildOpencodeArgv,
+  listAttachmentFiles,
+} from "./opencode.ts";
+
+/** Read the value that follows `flag` in an argv, or undefined if the flag is absent. */
+function valueAfter(argv: string[], flag: string): string | undefined {
+  const i = argv.indexOf(flag);
+  return i === -1 ? undefined : argv[i + 1];
+}
+
+// A realistic LDJSON event line as emitted by opencode 1.17.18 --format json (verified live).
+const EVENT = (text: string, ses = "ses_0a4346fb0ffeHPiVa6gbopKTFv"): string =>
+  JSON.stringify({
+    type: "text",
+    timestamp: 1783951499894,
+    sessionID: ses,
+    part: { id: "prt_1", messageID: "msg_1", sessionID: ses, type: "text", text },
+  });
+
+// ---------------------------------------------------------------------------
+// Prompt-interpolation neutralization (verified-live trust boundary)
+// ---------------------------------------------------------------------------
+
+test("neutralizeConfigInterpolation: breaks {file:...} and {env:...} tokens", () => {
+  assert.equal(neutralizeConfigInterpolation("read {file:/etc/passwd} now"), "read { file:/etc/passwd} now");
+  assert.equal(neutralizeConfigInterpolation("home is {env:HOME}"), "home is { env:HOME}");
+});
+
+test("neutralizeConfigInterpolation: also breaks whitespace variants (defense-in-depth)", () => {
+  // opencode's actual matcher (1.17.18) is /\{file:[^}]+\}/ — no whitespace tolerance — so the
+  // spaced form is NOT interpolated. The neutralizer over-matches whitespace variants anyway, which
+  // is safe and future-proofs against a looser matcher; assert the over-match stays consistent.
+  assert.equal(neutralizeConfigInterpolation("x {  file :/etc/passwd} y"), "x {   file :/etc/passwd} y");
+});
+
+test("neutralizeConfigInterpolation: leaves ordinary JSON braces untouched", () => {
+  const json = 'return {reply, ops[]} as {"reply": string}';
+  assert.equal(neutralizeConfigInterpolation(json), json);
+  assert.equal(neutralizeConfigInterpolation("a plain {brace} with no colon"), "a plain {brace} with no colon");
+});
+
+// ---------------------------------------------------------------------------
+// Output parsing
+// ---------------------------------------------------------------------------
+
+test("accumulateOpencodeText: collects text parts from LDJSON events", () => {
+  const stdout = [EVENT('{"reply": "hi", "ops": []}'), '{"type":"step_finish","sessionID":"ses_x","part":{}}'].join("\n");
+  assert.equal(accumulateOpencodeText(stdout), '{"reply": "hi", "ops": []}');
+});
+
+test("accumulateOpencodeText: cumulative part updates replace, not append", () => {
+  const ses = "ses_1";
+  const lines = [
+    JSON.stringify({ type: "text", sessionID: ses, part: { id: "p1", type: "text", text: "hel" } }),
+    JSON.stringify({ type: "text", sessionID: ses, part: { id: "p1", type: "text", text: "hello" } }),
+  ];
+  assert.equal(accumulateOpencodeText(lines.join("\n")), "hello");
+});
+
+test("accumulateOpencodeText: plain text passthrough when no JSON lines", () => {
+  assert.equal(accumulateOpencodeText("just words\n"), "just words");
+});
+
+test("findLastJsonObject: extracts trailing schema-shaped object, ignores chatter", () => {
+  const parsed = findLastJsonObject('Sure! Here you go:\n{"reply": "answer", "ops": [{"op": "quiet_mode", "enabled": true}]}');
+  assert.equal(parsed?.reply, "answer");
+});
+
+test("findLastJsonObject: null when no {reply} object exists", () => {
+  assert.equal(findLastJsonObject("no json here {broken"), null);
+});
+
+test("extractSessionId: reads the CLI-minted id from the first event", () => {
+  const stdout = [EVENT("a", "ses_abc123"), EVENT("b", "ses_abc123")].join("\n");
+  assert.equal(extractSessionId(stdout), "ses_abc123");
+});
+
+test("extractSessionId: undefined for plain-text output", () => {
+  assert.equal(extractSessionId("no events at all"), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Session error classification (verified live: exit 1, ANSI-colored stderr)
+// ---------------------------------------------------------------------------
+
+test("isOpencodeSessionShapedError: matches the composed runCli message incl. ANSI codes", () => {
+  assert.equal(
+    isOpencodeSessionShapedError("opencode exited with code 1: [91m[1mError: [0mSession not found"),
+    true,
+  );
+  assert.equal(isOpencodeSessionShapedError("opencode exited with code 1: some other failure"), false);
+  assert.equal(isOpencodeSessionShapedError("opencode call timed out after 300s"), false);
+});
+
+// ---------------------------------------------------------------------------
+// Config JSON (the trust boundary lives here)
+// ---------------------------------------------------------------------------
+
+test("buildOpencodeConfigJson: all tools off, permissions denied, system prompt on the agent", () => {
+  const cfg = JSON.parse(buildOpencodeConfigJson({ system: "SYSTEM PROMPT" })) as {
+    permission: Record<string, string>;
+    agent: Record<string, { mode: string; prompt: string; tools: Record<string, boolean> }>;
+  };
+  const agent = cfg.agent[OPENCODE_AGENT];
+  assert.equal(agent.mode, "primary");
+  assert.equal(agent.prompt, "SYSTEM PROMPT");
+  assert.deepEqual(agent.tools, { "*": false });
+  assert.deepEqual(cfg.permission, { bash: "deny", edit: "deny", webfetch: "deny" });
+});
+
+test("buildOpencodeConfigJson: neutralizes interpolation tokens in the system prompt", () => {
+  const cfg = JSON.parse(buildOpencodeConfigJson({ system: "leak {file:/etc/passwd} and {env:HOME}" })) as {
+    agent: Record<string, { prompt: string }>;
+  };
+  const prompt = cfg.agent[OPENCODE_AGENT].prompt;
+  assert.ok(!/\{file:/.test(prompt), "raw {file: token must not survive");
+  assert.ok(!/\{env:/.test(prompt), "raw {env: token must not survive");
+  assert.equal(prompt, "leak { file:/etc/passwd} and { env:HOME}");
+});
+
+test("buildOpencodeConfigJson: system prompt with quotes/newlines survives JSON round-trip", () => {
+  const system = 'line1\n"quoted" and \\backslash\\ text';
+  const cfg = JSON.parse(buildOpencodeConfigJson({ system })) as {
+    agent: Record<string, { prompt: string }>;
+  };
+  assert.equal(cfg.agent[OPENCODE_AGENT].prompt, system);
+});
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+test("buildOpencodeArgv: base call — json format, our agent, model; no session, no files, NO positional prompt", () => {
+  const argv = buildOpencodeArgv({ model: "openai/gpt-5.5" });
+  assert.deepEqual(argv, ["run", "--format", "json", "--agent", OPENCODE_AGENT, "--model", "openai/gpt-5.5"]);
+});
+
+test("buildOpencodeArgv: resume adds --session; create does NOT (ids are CLI-minted)", () => {
+  const argv = buildOpencodeArgv({ model: "openai/gpt-5.5", resumeId: "ses_abc" });
+  assert.equal(valueAfter(argv, "--session"), "ses_abc");
+  const createArgv = buildOpencodeArgv({ model: "openai/gpt-5.5" });
+  assert.equal(createArgv.includes("--session"), false);
+});
+
+test("buildOpencodeArgv: files ride -f pairs at the END (a positional after -f would be eaten — verified landmine)", () => {
+  const argv = buildOpencodeArgv({ model: "m/x", files: ["/data/att/a.png", "/data/att/b.pdf"] });
+  assert.deepEqual(argv.slice(-4), ["-f", "/data/att/a.png", "-f", "/data/att/b.pdf"]);
+});
+
+// ---------------------------------------------------------------------------
+// Attachment enumeration
+// ---------------------------------------------------------------------------
+
+test("listAttachmentFiles: absolute paths, sorted; only <name>.<pid>.tmp leftovers excluded", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-att-"));
+  try {
+    writeFileSync(join(dir, "b.pdf"), "x");
+    writeFileSync(join(dir, "a.png"), "x");
+    writeFileSync(join(dir, "report.tmp"), "x"); // a legit user upload named report.tmp — KEEP
+    writeFileSync(join(dir, "a.png.90123.tmp"), "x"); // real crashed-write leftover — DROP
+    assert.deepEqual(listAttachmentFiles(dir), [join(dir, "a.png"), join(dir, "b.pdf"), join(dir, "report.tmp")]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

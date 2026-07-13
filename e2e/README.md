@@ -184,5 +184,32 @@ proposal clears `close_pending_at` — never auto-closes) both tick on the 60s s
 operator escape hatch (bypasses the owner guard for the owner-left case). To exercise the sweep, set
 `NUDGE_AFTER_MINUTES=1` and/or hand-age `close_pending_at` in the DB.
 
+## Backend analogues: running the suites on `BACKEND=opencode`
+
+The scenarios above are written in claude-backend vocabulary; on opencode (OpenAI via
+`opencode auth login --provider openai` or an API key in opencode's `auth.json`) the same
+behaviors are graded through these analogues:
+
+- **Env**: `BACKEND=opencode`, `OPENCODE_MODEL=openai/<cheap model>` (e.g. `openai/gpt-5.4-mini`
+  — the Haiku-equivalent discipline), `ALLOWED_MODELS=openai/...` full provider/model ids. The
+  `opus/sonnet/haiku` aliases never resolve — model-switch scenarios (6/7) use full ids.
+- **Footer** (1): `_🤖 openai/<model> · opencode_`.
+- **Fault injection** (12): point `OPENCODE_BIN` (not `CLAUDE_BIN`) at `/usr/bin/false`.
+- **Sessions** (57–59): the spawn log shows `session=new:(cli-minted)` then a post-call
+  `session=new:ses_…` (the CLI-minted id), and `session=resume:ses_…`; `sessions.json` records
+  hold `ses_…` ids; session content lives in opencode's SQLite store (no jsonl to delete —
+  simulate a lost session by rewriting the record's `sessionId` to a bogus `ses_…`, which errors
+  "Session not found" and must trigger the one-shot full rebuild).
+- **Attachments** (60–65): same daemon downloads and caps; delivery is `-f` message-attach
+  (spawn log `attaching N file(s)`) instead of a Read grant — 64's "no grant" check becomes "no
+  `attaching` in the spawn log for attachment-free threads"; resumed turns must NOT re-attach
+  already-delivered files (dedup, log shows no `attaching` on an unchanged delta turn). Images
+  verified via `-f`; PDF rendering on OpenAI models is untested.
+- **Workspaces** (18–25, 43–50, 70–74) and **per-channel skills** (51–56): **claude-only** — the
+  opencode backend DECLINES every workspace (tool-using) call explicitly (a channel with a grant
+  errors on this backend), because opencode's project-config auto-merge can't be isolated from the
+  bound repo. The only opencode workspace assertion is that decline; the tool-execution scenarios
+  are out of scope on opencode.
+
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

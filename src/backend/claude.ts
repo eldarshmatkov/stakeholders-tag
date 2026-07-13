@@ -193,6 +193,7 @@ export class ClaudeBackend implements Backend {
   name = "claude";
   supportsSessions = true;
   supportsAttachments = true;
+  supportsWorkspaces = true;
   /** Also the session cwd for non-workspace calls — resume is cwd-scoped (see types.ts). */
   defaultCwd: string;
   private bin: string;

@@ -1,11 +1,13 @@
-// Mattermost post attachments → local files the model can Read.
+// Mattermost post attachments → local files the model can read.
 //
 // The daemon downloads attachments of prompt-visible posts into a PER-THREAD directory
-// (DATA_DIR/attachments/<threadKey>/) and the claude backend grants the model Read access
-// scoped to exactly that directory (see backend/claude.ts). The model never fetches anything
-// itself; file content enters its context the same way message text does — as semi-trusted
-// data. Files persist for the thread's lifetime so a resumed session can re-Read an older
-// attachment; pruneAttachments GCs idle thread dirs on the same 30-day TTL as sessions.
+// (DATA_DIR/attachments/<threadKey>/) and hands the directory to the backend; each backend
+// delivers its content differently — claude grants Read scoped to exactly that dir
+// (backend/claude.ts), opencode attaches the dir's files to the message via `-f`
+// (backend/opencode.ts, which shares this module's isWriteLeftover rule). The model never fetches
+// anything itself; file content enters its context the same way message text does — as
+// semi-trusted data. Files persist for the thread's lifetime so a resumed session can re-see an
+// older attachment; pruneAttachments GCs idle thread dirs on the same 30-day TTL as sessions.
 //
 // On-disk names are DAEMON-derived (<fileId><sanitized ext>), never the user-supplied filename —
 // a name like "../../etc/passwd" or "a/b.png" must not influence the path. The original name is
@@ -30,11 +32,11 @@ export interface AttachmentsClient {
 export type AttachmentNote = { path: string; note?: undefined } | { path?: undefined; note: string };
 
 export interface AttachmentsResult {
-  /** Absolute per-thread directory to scope the backend's Read grant to. */
+  /** Absolute per-thread directory the backend delivers from (claude: scoped Read grant; opencode: -f). */
   dir: string;
   /** file id -> outcome for every attachment on the given posts. */
   notes: Map<string, AttachmentNote>;
-  /** True when at least one file is on disk (only then is a Read grant worth issuing). */
+  /** True when at least one file is on disk (only then is the attachment delivery worth doing). */
   anyReadable: boolean;
 }
 
@@ -54,6 +56,16 @@ export function attachmentsDirFor(dataDir: string, threadKey: string): string {
 }
 
 /**
+ * True for a crashed-write leftover — the temp shape is `<path>.<pid>.tmp` (see the download
+ * below), so only a `.<digits>.tmp` SUFFIX is junk. A user file legitimately named `report.tmp`
+ * (stored as `<fileId>.tmp`) is NOT a leftover and must be kept. Shared with backend/opencode.ts's
+ * `-f` enumeration so the two never diverge (a bare `.tmp` test dropped real uploads).
+ */
+export function isWriteLeftover(name: string): boolean {
+  return /\.\d+\.tmp$/.test(name);
+}
+
+/**
  * The thread's attachments dir when it already holds files from earlier turns, else undefined.
  * Used by delta (resumed-session) turns whose new posts carry no files: the session transcript
  * still references the earlier paths, so the Read grant must persist. Touches the dir's mtime —
@@ -63,10 +75,10 @@ export function attachmentsDirFor(dataDir: string, threadKey: string): string {
 export function existingAttachmentsDir(dataDir: string, threadKey: string): string | undefined {
   const dir = attachmentsDirFor(dataDir, threadKey);
   try {
-    // Ignore .tmp leftovers (a write that crashed between writeFileSync and renameSync): they are
-    // not attachments, and counting them would re-grant Read over a dir holding only junk — and
-    // keep bumping its mtime so the prune could never collect it.
-    if (readdirSync(dir).filter((name) => !name.endsWith(".tmp")).length === 0) return undefined;
+    // Ignore crashed-write leftovers (a write that died between writeFileSync and renameSync): they
+    // are not attachments, and counting them would re-grant access over a dir holding only junk —
+    // and keep bumping its mtime so the prune could never collect it.
+    if (readdirSync(dir).filter((name) => !isWriteLeftover(name)).length === 0) return undefined;
     const now = new Date();
     utimesSync(dir, now, now);
     return dir;

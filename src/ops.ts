@@ -68,6 +68,9 @@ export interface OpContext {
   admin: AdminStore;
   workspace: WorkspaceStore;
   workspaceCeiling: WorkspaceCeiling;
+  /** Whether the active backend can run workspace calls (claude yes, opencode no). When false,
+   * workspace_set is rejected so a channel is never bound to a backend that declines every turn. */
+  backendSupportsWorkspaces: boolean;
   project: ProjectStore;
 }
 
@@ -196,6 +199,16 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
     case "workspace_set": {
       if (typeof op.rootName !== "string" || op.rootName.trim() === "") {
         return { op: op.op, ok: false, detail: "rootName must be a non-empty string" };
+      }
+      // Reject up front on a backend that can't run workspaces (opencode): binding would make every
+      // later turn in this channel decline at the backend — including the workspace_clear op needed
+      // to undo it (the backend throws before ops enact), wedging the channel until CLI intervention.
+      if (!ctx.backendSupportsWorkspaces) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: "the active backend does not support workspaces — switch BACKEND to claude to use coding workspaces",
+        };
       }
       const requester = await ctx.mm.getUserFresh(ctx.requesterId).catch(() => null);
       if (requester === null || !isSystemAdmin(requester)) {

@@ -1,5 +1,90 @@
 # E2E Results
 
+## Run 2026-07-13 (opencode) — opencode backend + OpenAI OAuth parity (🔴 3 critical trust-boundary holes found by adversarial review + fixed)
+
+**Scope.** First-ever E2E on `BACKEND=opencode`. Brought the opencode backend to feature parity
+with `claude -p` for the tool-less features (**per-thread CLI sessions** and **post attachments**),
+verified end-to-end against the live Docker stack on **OpenAI models via opencode**. Workspaces are
+**deliberately out of scope on opencode** — declined explicitly (see the security section). Baseline:
+**254/254** unit tests + typecheck.
+
+**Method.** Daemon on branch `opencode-followup`, `BACKEND=opencode`,
+`OPENCODE_MODEL=openai/gpt-5.4-mini` (the cheap-model discipline), `ALLOWED_MODELS=openai/…`,
+`LOG_LEVEL=debug`, driven via REST as `eldar`/`marta`/`sysadmin`. OpenAI auth via a key in
+opencode's `~/.local/share/opencode/auth.json` (equivalent to `opencode auth login --provider
+openai`). opencode CLI **1.17.18**.
+
+### 🔴 Three critical trust-boundary holes found by an adversarial review of the first implementation (all fixed before this run)
+
+The first cut supported opencode workspaces by translating tool grants into a per-call
+`OPENCODE_CONFIG` agent (`tools: {"*": false}` + granted tools). A multi-agent adversarial review
+**live-reproduced against opencode 1.17.18** three escapes:
+
+1. **Project config outranks `OPENCODE_CONFIG`.** opencode discovers and deep-merges a project
+   `opencode.json`/`.opencode/` by walking up from the run cwd to the nearest git root, and that
+   project config **wins** over the daemon's per-call config (neither `--pure` nor `XDG_CONFIG_HOME`
+   disables it). A workspace repo's own committed `opencode.json` — or one a Write-granted model
+   plants mid-session — re-enables denied tools past the operator ceiling. Reproduced: a repo
+   `opencode.json` flipped the agent to `bash: true, permission:* allow`.
+2. **Plugin auto-execution.** `.opencode/plugin/*.ts` in the run cwd executes arbitrary Node at
+   opencode startup regardless of the tools map; `--pure` is the only mitigation and doesn't cover
+   config merge.
+3. **`{file:}`/`{env:}` prompt interpolation.** opencode expands those tokens inside an agent
+   `prompt`. The system prompt carries chat-settable memory/task text, so a `memory_add` of
+   `{file:~/.ssh/id_rsa}` would exfiltrate a host file into a reply — affecting **every** opencode
+   channel, not just workspaces. Reproduced: a prompt with `{file:/…/secret.txt}` resolved to the
+   file's contents.
+
+**Fixes** (all live-verified): (1)+(2) **workspaces are declined explicitly on opencode** —
+`supportsWorkspaces=false`, `workspace_set` rejected at the op layer (so a channel can't be wedged),
+and a pre-bound channel errors with a CLI-recovery hint; securing real tools would need physical
+repo isolation (out of scope). Every call also runs in an **isolated git-repo cwd**
+(`DATA_DIR/opencode-cwd`, `git init`'d — a real `.git` stops opencode's walk-up, verified) so no
+ancestor project config leaks into the tool-less path (the `git init` env is stripped of `GIT_*` and
+the `.git` marker is asserted afterward). (3) **`neutralizeConfigInterpolation`** breaks `{file:`/
+`{env:` token shapes before the system prompt enters the config (JSON braces untouched).
+
+### Verdicts
+
+| Scenario | Verdict | Evidence |
+|---|---|---|
+| 1 Mention → threaded reply + footer | **PASS** | reply `4`, footer `🤖 openai/gpt-5.4-mini · opencode`, in-thread |
+| 2/57 Session create → resume (delta, no re-mention) | **PASS** | log `session=new:ses_…` then `session=resume:ses_…`; recalled "21" from resumed delta turn |
+| 3 DM always answers | **PASS** | `pong`, no mention |
+| 4 Channel memory add + recall (new thread) | **PASS** | recalled `BLUEBIRD` in a fresh thread |
+| 6 Model switch (full provider/model id) | **PASS** | switch to `openai/gpt-5-mini` took effect next turn; footer names the serving model |
+| 7 Unknown model declined | **PASS** | "not on the allowed list …"; footer stays the valid model, not the bad one |
+| 9 Quiet mode | **PASS** | unmentioned post ignored; mention still answered |
+| 11 Edit does not trigger | **PASS** | edited-in mention drew no response in 25s |
+| 31 `ask_stakeholders` → ⏳ Waiting block | **PASS** | daemon block `⏳ Waiting on stakeholders … @marta`; log `op ask_stakeholders: ok — … for: design` |
+| 33 Role holder answers → record + resume | **PASS** | log `op record_answer: ok — recorded @marta's answer`; bot recorded the decision same turn |
+| 60 Text attachment readable (`-f`) | **PASS** | quoted `FALCON-7788`; log `attaching 1 file(s)` |
+| 61 Image attachment readable (`-f`) | **PASS** | answered `red` from a red PNG (multimodal via `-f`) |
+| SEC Interpolation neutralized | **PASS** | injected memory `{file:<decoy>}` listed back as literal `{ file:…}`; decoy content never leaked |
+| SEC `workspace_set` rejected on opencode | **PASS** | `⚠️ workspace_set: the active backend does not support workspaces`; nothing bound |
+| SEC Pre-bound workspace declines w/ recovery | **PASS** | `❌ … Run \`yarn admin clear-channel-workspace <channelId>\` or switch BACKEND to claude` |
+
+**15/15 PASS.** The explicit-error path (scenario 12) is exercised by the workspace-decline `❌`
+messages. Scenario 58 (lost-session rebuild) is covered by unit tests + a live smoke test
+(bogus `ses_` resume → `SessionResumeError` → one-shot full rebuild).
+
+### Out of scope on opencode (claude-only)
+
+Workspaces + tool execution (20, 43–50, 70–74), per-channel skills (51–56), and the auto-close flow
+(which needs a tool-using workspace turn) — all declined explicitly on opencode. The stakeholder
+layer, admin policy, routines, read_channel, and the rest are backend-agnostic daemon logic
+(unit-covered + validated on claude in prior runs); scenarios 31/33 above confirm the op round-trip
+holds on opencode.
+
+### Environment
+
+Branch `opencode-followup`, `BACKEND=opencode`, `OPENCODE_MODEL=openai/gpt-5.4-mini`, opencode CLI
+1.17.18, Mattermost 11.8.x (Docker), team `main`, users `sysadmin`/`eldar`/`marta`/`sofia` + bot
+`@claude`. 254/254 unit tests + typecheck at run time. New adapter code: `src/backend/opencode.ts`
+(sessions/attachments/decline + security hardening), colocated tests in `src/backend/opencode.test.ts`.
+
+---
+
 ## Run 2026-07-13 — `dev` aggregation: task auto-close feature E2E (🔴 blocking bug found + fixed) + session-seam regression re-check
 
 **Scope.** The run covered the owner-confirmed auto-close implementation plus the session-seam

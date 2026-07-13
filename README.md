@@ -303,8 +303,9 @@ Durable state is stored under `DATA_DIR`:
 - `stakeholders.db` for team roles, project tasks, questions, and decisions
 - per-thread downloaded files under `attachments/`
 
-The Claude Code CLI also stores resumable session transcripts under the daemon user's
-`~/.claude/projects/`. Keep `DATA_DIR` and the daemon account's home directory on storage that
+The backend CLIs also store resumable session transcripts on the daemon host: `claude` under
+`~/.claude/projects/`, `opencode` in its SQLite store under `~/.local/share/opencode/` (or
+`OPENCODE_DATA_DIR`). Keep `DATA_DIR` and the daemon account's home directory on storage that
 matches your retention requirements.
 
 ## Backends
@@ -312,17 +313,28 @@ matches your retention requirements.
 | Backend | Authentication | Sessions and attachments | Coding workspaces |
 |---|---|---|---|
 | `claude` (default) | Claude Code subscription OAuth | Yes | Yes |
-| `opencode` | ChatGPT subscription | No; stateless turns | No; declined explicitly |
+| `opencode` | OpenAI OAuth (`opencode auth login --provider openai`) or any opencode-supported provider | Yes | No — declined explicitly |
 
-The `opencode` backend expects a `provider/model` identifier. Model availability is never faked or
-substituted: if the configured backend cannot serve the request, the bot reports the error.
+The `opencode` backend expects a `provider/model` identifier (e.g. `openai/gpt-5.5`) — set
+`ALLOWED_MODELS` to matching ids. Model availability is never faked or substituted: if the
+configured backend cannot serve the request, the bot reports the error. Every opencode call runs
+as a daemon-defined agent with all tools disabled, and calls are serialized (the opencode CLI's
+shared SQLite store rejects concurrent processes). If you set `OPENCODE_DATA_DIR`, note it
+relocates `auth.json` too — log in under that same data dir.
+
+Workspace (tool-using) channels are **declined explicitly** on opencode, not silently run
+tool-less: opencode discovers and merges a project `opencode.json`/`.opencode/` (and auto-runs
+`.opencode/plugin/*.ts`) from the run directory, and that project config **outranks** the
+daemon's per-call config — so a tool ceiling can't be enforced inside a channel-bound repo whose
+contents a granted model could modify. A channel with a workspace grant therefore errors on
+opencode until the grant is cleared or `BACKEND=claude`.
 
 ## FAQ
 
 ### Do I need an API key?
 
 No. The default backend uses the Claude Code CLI's subscription login. The optional `opencode`
-backend can use a ChatGPT subscription.
+backend can use OpenAI OAuth (a ChatGPT subscription) via `opencode auth login --provider openai`.
 
 ### Does self-hosted mean conversation content never reaches a model provider?
 

@@ -81,6 +81,7 @@ function makeCtx(
     rootId: string;
     mm: OpsMattermostClient;
     workspaceCeiling: WorkspaceCeiling;
+    backendSupportsWorkspaces: boolean;
   }> = {},
 ): { ctx: OpContext; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "ctm-ops-"));
@@ -98,6 +99,7 @@ function makeCtx(
     admin: new AdminStore(dir),
     workspace: new WorkspaceStore(dir),
     workspaceCeiling: overrides.workspaceCeiling ?? EMPTY_CEILING,
+    backendSupportsWorkspaces: overrides.backendSupportsWorkspaces ?? true,
     project: new ProjectStore(dir),
   };
   return { ctx, dir };
@@ -236,6 +238,28 @@ const FULL_CEILING: WorkspaceCeiling = {
   mcpCatalog: { github: { type: "stdio", command: "gh-mcp" } },
   allowedSkills: [],
 };
+
+test("workspace_set: rejected up front on a backend that can't run workspaces (opencode), nothing persisted", async () => {
+  // Even a real admin can't bind a workspace on opencode — it would wedge the channel (every later
+  // turn declines at the backend, including the workspace_clear op that would undo it).
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+    backendSupportsWorkspaces: false,
+  });
+  try {
+    const outcomes = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(outcomes[0].ok, false);
+    assert.match(outcomes[0].detail, /does not support workspaces/);
+    assert.equal(ctx.workspace.get("chan1"), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("workspace_set: non-admin requester is rejected, nothing persisted", async () => {
   const { ctx, dir } = makeCtx({

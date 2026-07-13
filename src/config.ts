@@ -52,12 +52,15 @@ export interface Config {
   /** Minutes before a pending stakeholder question gets its one reminder post; 0 disables nudges. */
   nudgeAfterMinutes: number;
   /**
-   * Per-thread CLI session resume (claude backend only — see sessions.ts). True (default): each
-   * thread keeps one persistent `claude` session and later turns send only the NEW posts; false:
-   * the original stateless-per-turn behavior (full transcript, --no-session-persistence).
+   * Per-thread CLI session resume (see sessions.ts). True (default): each thread keeps one
+   * persistent backend CLI session and later turns send only the NEW posts; false: the original
+   * stateless-per-turn behavior (full transcript every call). Both backends support it: claude
+   * via daemon-minted --session-id/--resume, opencode via CLI-minted ids returned through
+   * BackendResult.sessionId and resumed with --session.
    */
   sessionsEnabled: boolean;
-  /** Download Mattermost post attachments and grant the model scoped Read access to them. */
+  /** Download Mattermost post attachments and give the model their content (claude: a scoped Read
+   * grant; opencode: `-f` message attachment). */
   attachmentsEnabled: boolean;
   /** Per-file size cap for downloaded attachments, in bytes (ATTACHMENT_MAX_MB). */
   attachmentMaxBytes: number;
@@ -227,7 +230,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     claudeModel,
     opencodeBin: env.OPENCODE_BIN ?? "opencode",
     opencodeModel,
-    opencodeDataDir: env.OPENCODE_DATA_DIR,
+    // Resolve to absolute: the opencode subprocess runs under a per-backend cwd (DATA_DIR/opencode-cwd),
+    // so a relative OPENCODE_DATA_DIR would otherwise point at a different auth.json/session store than
+    // where the operator logged in. Empty/unset stays undefined (CLI uses its own default location).
+    opencodeDataDir:
+      env.OPENCODE_DATA_DIR !== undefined && env.OPENCODE_DATA_DIR.trim() !== ""
+        ? resolve(env.OPENCODE_DATA_DIR.trim())
+        : undefined,
     defaultModel: backend === "claude" ? claudeModel : opencodeModel,
     dataDir: env.DATA_DIR ?? "./data",
     allowedModels,

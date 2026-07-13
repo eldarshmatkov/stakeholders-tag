@@ -212,6 +212,7 @@ export class Bot {
       admin: this.admin,
       workspace: this.workspace,
       workspaceCeiling: this.ceiling(),
+      backendSupportsWorkspaces: this.backend.supportsWorkspaces,
       project: this.project,
     };
   }
@@ -634,7 +635,9 @@ export class Bot {
       // force-sent an old post (empty delta), and regressing the mark would re-send everything
       // after it on the next turn. Writing a fresh record here also CLEARS a consumed
       // pendingReplay (the delta this turn carried the replayed posts).
-      const sessionId = session?.resumeId ?? session?.createId;
+      // Prefer the id the backend itself reported (opencode mints its own — result.sessionId is
+      // the id that ACTUALLY served); claude never sets it, so the daemon-minted spec id stands.
+      const sessionId = result.sessionId ?? session?.resumeId ?? session?.createId;
       if (sessionsOn && sessionId !== undefined && callCwd !== undefined && built.watermark !== undefined) {
         const watermark =
           session?.resumeId !== undefined && record !== undefined
@@ -996,8 +999,19 @@ export class Bot {
           ...this.projectPromptContext(channel.team_id, rootId),
         });
         const prompt = useDelta
-          ? buildSessionDeltaPrompt({ deltaTranscript: transcript, botUsername: me.username, hasAttachments })
-          : buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext, hasAttachments });
+          ? buildSessionDeltaPrompt({
+              deltaTranscript: transcript,
+              botUsername: me.username,
+              hasAttachments,
+              attachmentsHint: this.backend.attachmentsHint,
+            })
+          : buildUserPrompt({
+              transcript,
+              botUsername: me.username,
+              recentChannelContext,
+              hasAttachments,
+              attachmentsHint: this.backend.attachmentsHint,
+            });
         return {
           system,
           prompt,

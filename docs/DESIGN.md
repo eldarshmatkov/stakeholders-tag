@@ -58,12 +58,12 @@ public docs:
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `yarn admin` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
-| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills") | ➕ extension beyond Claude Tag parity |
+| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"). **claude backend only** — the opencode backend declines workspace calls explicitly (its config model can't isolate a bound repo's own opencode config/plugins from the tool ceiling) | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
-| Claude "works in a session" per thread | Per-thread **CLI session resume** (`src/sessions.ts`): the first turn creates a persistent `claude` session (`--session-id <uuid>`), later turns `--resume` it and send only the posts the session hasn't seen; the Mattermost thread stays the source of truth (lost/GC'd sessions rebuild transparently from the full transcript). `SESSIONS_ENABLED=false` restores the stateless-per-turn mode | ✅ parity (claude backend only) |
-| Files shared in the thread are read | Post **attachments** (`src/attachments.ts`): files on prompt-visible posts are downloaded to a per-thread dir and the model gets a Read grant scoped to exactly that dir — text, images, and PDFs all work (verified live); per-file size + per-turn count caps, every skipped file named explicitly in the transcript. `ATTACHMENTS_ENABLED=false` restores filename-only labels | ✅ parity (claude backend only) |
+| Claude "works in a session" per thread | Per-thread **CLI session resume** (`src/sessions.ts`): the first turn creates a persistent `claude` session (`--session-id <uuid>`), later turns `--resume` it and send only the posts the session hasn't seen; the Mattermost thread stays the source of truth (lost/GC'd sessions rebuild transparently from the full transcript). On opencode the ids are CLI-minted (`ses_…`, returned via `BackendResult.sessionId`) and resumed with `--session`. `SESSIONS_ENABLED=false` restores the stateless-per-turn mode | ✅ parity (both backends) |
+| Files shared in the thread are read | Post **attachments** (`src/attachments.ts`): files on prompt-visible posts are downloaded to a per-thread dir and the model gets access to exactly those files — claude via a Read grant scoped to that dir, opencode by attaching them to the message (`-f`); text, images, and PDFs all work (verified live on claude); per-file size + per-turn count caps, every skipped file named explicitly in the transcript. `ATTACHMENTS_ENABLED=false` restores filename-only labels | ✅ parity (both backends) |
 
 ## Architecture
 
@@ -78,14 +78,14 @@ bot daemon (Node ≥22, TypeScript, ZERO runtime deps)
    ├─ prompt.ts      system prompt, transcript formatting, JSON output schema
    ├─ backend/
    │    claude.ts    spawn `claude -p` (tool-less, --output-format json, --json-schema)
-   │    opencode.ts  fallback: `opencode run --format json` (ChatGPT-subscription OAuth)
+   │    opencode.ts  `opencode run --format json` as a daemon-defined agent (OpenAI OAuth)
    ├─ memory.ts      per-channel memory store (JSON files under DATA_DIR)
    ├─ state.ts       thread/channel state (joined, model override, quiet, intro)
    ├─ routines.ts    routine store + minimal 5-field cron scheduler
    ├─ workspace.ts   chat-settable, admin-gated per-channel tool/MCP grants + operator ceiling
    ├─ project.ts     stakeholder roles + tasks + pending questions/decisions (node:sqlite, DATA_DIR/stakeholders.db)
    ├─ sessions.ts    per-thread CLI session registry (sessionId, cwd, delta watermark; DATA_DIR/sessions.json)
-   ├─ attachments.ts post attachments → per-thread local files for the scoped Read grant (DATA_DIR/attachments/)
+   ├─ attachments.ts post attachments → per-thread local files (claude Reads them; opencode -f-attaches) (DATA_DIR/attachments/)
    └─ config.ts      env config
 ```
 
@@ -138,9 +138,11 @@ never added to (a confused-deputy leak this project's own adversarial security r
 DMs are excluded entirely, even by raw id, so a DM's content can never be pulled into an unrelated
 channel's context. Once a channel has an active
 workspace grant, tool-enabled runs apply to **any member's message there**, not just the admin's —
-admins gate the setup, not each individual turn — and those calls run with `--setting-sources
-project` + `--permission-mode dontAsk`, so the bot host's own personal Claude config never leaks in
-and anything outside the granted tools is denied without ever prompting or hanging.
+admins gate the setup, not each individual turn. On the claude backend (the only one that runs
+workspaces) those calls run with `--setting-sources project` + `--permission-mode dontAsk`, so the
+bot host's own personal Claude config never leaks in and anything outside the granted tools is
+denied without ever prompting or hanging. (The opencode backend declines workspace calls — see
+"Backends".)
 
 ### Per-channel skills (`workspace_set` `skills` allowlist)
 
@@ -303,9 +305,13 @@ content is semi-trusted user data exactly like message text (the prompt says so)
 via a file lands in the same bounded op-validation ceiling as any channel message. Thread dirs age
 out on the same 30-day idle TTL as sessions/thread state (each turn that touches the dir bumps its
 mtime up front — before the awaited downloads — so the daily prune can never race a live fetch on
-a long-idle thread). The opencode backend has
-no attachment support: labels stay filename-only there (the pre-feature behavior), and the model
-says so if asked.
+a long-idle thread). On the opencode backend the same downloaded files are delivered by a
+different mechanism: the adapter attaches them to the message (`-f <path>`, prompt on stdin)
+instead of granting a Read tool — the model receives file content directly, with no tool at all.
+Resumed delta turns only attach files the session hasn't seen yet (an in-memory per-session set;
+after a daemon restart the next turn re-attaches everything once — duplicated context, never lost
+files), and the attachments hint text is backend-specific (`Backend.attachmentsHint`) so the
+prompt never promises a Read tool opencode doesn't have.
 
 **Workspace interaction (fail-closed).** A workspace-bound channel gets the attachments Read grant
 only when `Read` is already inside the channel's operator-granted tool set: adding `Read` to
@@ -345,14 +351,55 @@ paths instead.
    (against `claude` CLI `2.1.201`) that `dontAsk` pre-approves exactly the granted tools and denies
    everything else without ever prompting or hanging, and that `--json-schema` structured output
    survives a multi-turn tool-use loop.
-2. **`opencode`** (fallback): `opencode run --format json
-   --model openai/gpt-5.5`, authenticated once via `opencode auth login --provider openai`
-   (ChatGPT-subscription OAuth). Selected with `BACKEND=opencode`. Does not support workspace-enabled
-   channels yet — a channel with a grant declines explicitly on this backend rather than silently
-   running tool-less.
+2. **`opencode`**: `OPENCODE_CONFIG=<per-call config> opencode run --format json --agent
+   stakeholders-tag --model openai/gpt-5.5 [--session <ses_id>] [-f <attachment>]…` with the user
+   prompt on stdin, authenticated once via `opencode auth login --provider openai` (OpenAI OAuth /
+   ChatGPT plan). Selected with `BACKEND=opencode`. The daemon authors a fresh config file per
+   call defining a primary agent whose `prompt` is the system prompt (out-of-band — resumed
+   sessions never accumulate it as conversation content) and whose `tools` map is `{"*": false}`,
+   with top-level `permission` denies as defense-in-depth. Every call runs in an isolated cwd
+   (`DATA_DIR/opencode-cwd`, a real git repo so opencode's project-config walk-up stops there).
+   **Workspace (tool-using) channels are declined explicitly** on this backend — see the trust
+   note below.
 
-Both are subprocess adapters behind one `Backend` interface: `(system, prompt, model, timeoutSec)
-→ {reply, ops[], modelUsed}` — the footer shows `modelUsed`, so what's displayed is always what
+   **The system prompt is interpolation-neutralized before it enters the config**: opencode
+   expands `{file:/path}` and `{env:VAR}` tokens inside an agent `prompt` (verified live), and the
+   system prompt carries chat-settable memory/task/question text, so `neutralizeConfigInterpolation`
+   breaks those token shapes (`{file:` → `{ file:`) — otherwise a `memory_add` of
+   `{file:~/.ssh/id_rsa}` would exfiltrate a host file into a reply. Ordinary JSON braces in the
+   schema examples are untouched.
+
+   **Why no opencode workspaces**: opencode discovers and DEEP-MERGES a project `opencode.json` /
+   `.opencode/` (and auto-loads `.opencode/plugin/*.ts`) by walking up from the run cwd to the
+   nearest git root, and project config **outranks** the daemon's `OPENCODE_CONFIG` (verified live
+   1.17.18 — neither `--pure` nor `XDG_CONFIG_HOME` disables it). Running real tools in a
+   channel-bound repo would therefore let the repo's own committed config — or a file a
+   Write-granted model plants mid-session — re-enable denied tools or execute plugin code past the
+   operator ceiling. The claude backend's ceiling lives on the argv (`--tools`/`--allowedTools`,
+   which project settings can't widen); opencode has no argv-level equivalent, so securing
+   workspaces would need physical repo isolation (a config/plugin-free worktree) — out of scope.
+   The channel declines explicitly rather than silently running tool-less.
+
+   **Verified-live opencode landmines** (against opencode CLI `1.17.18`; same discipline as the
+   claude list): (a) two concurrent processes on one data dir fail with exit 1 `database is
+   locked` (single SQLite store) — the adapter serializes ALL calls through one queue; (b)
+   `--session <id>` resume from a different cwd than the session's creating cwd HANGS instead of
+   erroring — all calls run under the one isolated cwd, and the subprocess timeout bounds any
+   surprise; (c) `-f` is an array flag that swallows a positional message following it — the
+   prompt rides stdin (also avoiding ARG_MAX for full transcripts); (d) a missing session errors
+   cleanly (`Error: Session not found`, exit 1) and is classified as `SessionResumeError`; (e)
+   redirecting `OPENCODE_DATA_DIR`/`XDG_DATA_HOME` relocates `auth.json` too, so OAuth credentials
+   must be logged in under the same data dir the daemon uses (config resolves it absolute); (f)
+   there is no create-with-chosen-id flag — session ids are CLI-minted and read back from the
+   event stream (every LDJSON event carries `sessionID`), returned via `BackendResult.sessionId`;
+   (g) the default (agent-less) `opencode run` executes bash/read tools without prompting, and a
+   project `opencode.json` in cwd overrides the per-call config — the daemon-authored
+   `tools: {"*": false}` agent config PLUS the isolated git-repo cwd are together what hold the
+   tool-less trust boundary, verified live (no tool definitions offered, no tool events).
+
+Both are subprocess adapters behind one `Backend` interface (`src/backend/types.ts`):
+`complete({system, prompt, model, timeoutSec, workspace?, session?, attachmentsDir?}) → {reply,
+ops[], modelUsed, sessionId?}` — the footer shows `modelUsed`, so what's displayed is always what
 answered. The opencode backend requires `provider/model` ids; anything else (e.g. a bare Claude
 model id from a thread override) throws an explicit error instead of substituting the configured
 default. Children are spawned with `BOT_TOKEN` and every `.env`-sourced key scrubbed from the
@@ -362,16 +409,23 @@ exported in their own shell are preserved, since the CLI needs `HOME`/`PATH`.
 
 ### Session model: thread = resumable CLI session, thread transcript = source of truth
 
-Each thread keeps one persistent `claude` CLI session (`src/sessions.ts`, claude backend only,
+Each thread keeps one persistent backend CLI session (`src/sessions.ts`, both backends,
 `SESSIONS_ENABLED=true` by default). The registry `DATA_DIR/sessions.json` maps thread rootId →
-`{sessionId, cwd, watermark}`; the conversation itself lives in the CLI's own jsonl under
-`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl` on the daemon host (an operator privacy point:
-channel content persists there; wipe that dir or set `SESSIONS_ENABLED=false` to avoid it — the
-CLI's own `cleanupPeriodDays` GC also ages it out).
+`{sessionId, cwd, watermark}`; the conversation itself lives in the CLI's own storage on the
+daemon host — claude: jsonl under `~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`; opencode: its
+SQLite store under `~/.local/share/opencode/` or `OPENCODE_DATA_DIR` (an operator privacy point:
+channel content persists there. On claude, `SESSIONS_ENABLED=false` avoids it entirely
+(`--no-session-persistence`) and its own `cleanupPeriodDays` GC ages jsonl out. On opencode there
+is no such flag — even stateless calls write an orphan session into the store — so only wiping the
+store (or opencode's own retention) clears it). The registry is backend-neutral (`sessionId` is an
+opaque string); the id lifecycle differs per backend as described below.
 
 - **First turn in a thread**: full transcript (same shape as the stateless mode) into a NEW
-  session via `--session-id <daemon-minted uuid>`.
-- **Later turns**: `--resume <uuid>` + only the posts past the stored watermark (`create_at`
+  session — claude: via `--session-id <daemon-minted uuid>`; opencode: the CLI mints its own
+  `ses_…` id, which the adapter reads back off the event stream and returns via
+  `BackendResult.sessionId` (bot.ts persists the reported id over the daemon-minted one).
+- **Later turns**: `--resume <uuid>` (claude) / `--session <ses_id>` (opencode) + only the posts
+  past the stored watermark (`create_at`
   high-water mark + the post ids tied at that exact ms, so a same-millisecond post is neither
   dropped nor duplicated). The bot's own posts are excluded from deltas — its replies are already
   the session's assistant turns — with ONE exception: post ids queued in the record's
@@ -380,22 +434,26 @@ CLI's own `cleanupPeriodDays` GC also ages it out).
   queued-behind turn's trigger can be OLDER than other delta posts, and appending it unsorted
   presented it as the latest message. The system prompt is re-sent fresh every call
   (memory/instructions may have changed; flags are per-invocation on resume — verified live,
-  including a model switch mid-session and granting Read on a session created tool-less).
+  including a model switch mid-session and granting Read on a session created tool-less). On
+  opencode the fresh system prompt travels as the per-call agent config's `prompt`, never inside
+  the user message — prepending it there would accumulate a copy into the session's conversation
+  history on every resumed turn.
 - **Edited/deleted posts stay stale in the session — deliberately.** The reference semantics are
   Claude Tag's own: *"edits never change what Claude already saw"*. Session mode is the CANON for
   this behavior; the stateless mode's full re-read happening to pick up edits was the deviation,
   not the norm. Real edit detection (tracking `edit_at`, re-including edited posts, signaling
   deletions) would be a parity-breaking feature, not a fix, and is deliberately out of scope.
 - **The thread stays the source of truth.** Any session-shaped failure — the CLI GC'd the jsonl,
-  `DATA_DIR` moved, an id collision ("No conversation found with session ID …" / "Session ID …
-  is already in use", classified as `SessionResumeError` whether they arrive as exit-1 stderr OR
-  as an `is_error` JSON envelope on exit 0) — triggers exactly
-  ONE rebuild: full transcript into a fresh uuid, same turn, invisible to the user. Losing session
-  state costs one rebuild, never a failed turn and never lost thread data.
-- **Sessions are cwd-scoped** (verified live: `--resume` only finds sessions created under the
-  same cwd slug), so the record stores the effective cwd (`DATA_DIR/claude-cwd`, or the workspace
-  root for a workspace-bound channel) and a cwd change — e.g. a workspace rebind — invalidates the
-  record up front rather than wasting a doomed spawn.
+  `DATA_DIR` moved, an id collision (claude: "No conversation found with session ID …" / "Session
+  ID … is already in use", classified as `SessionResumeError` whether they arrive as exit-1 stderr
+  OR as an `is_error` JSON envelope on exit 0; opencode: "Session not found", exit 1) — triggers
+  exactly ONE rebuild: full transcript into a fresh session, same turn, invisible to the user.
+  Losing session state costs one rebuild, never a failed turn and never lost thread data.
+- **Sessions are cwd-scoped** (verified live: claude's `--resume` only finds sessions created
+  under the same cwd slug; opencode's `--session` from a foreign cwd HANGS rather than erroring),
+  so the record stores the effective cwd (`DATA_DIR/claude-cwd` / `DATA_DIR/opencode-cwd`, or the
+  workspace root for a workspace-bound channel) and a cwd change — e.g. a workspace rebind —
+  invalidates the record up front rather than wasting a doomed spawn.
 - The watermark is persisted immediately after the backend call succeeds (before op enactment and
   the placeholder patch) — at that point the delta already lives inside the session file. The
   flip side is the **undelivered-reply invalidation rule**: if anything AFTER that persist fails
@@ -421,9 +479,12 @@ CLI's own `cleanupPeriodDays` GC also ages it out).
   and the next delta force-includes that post (the bot's own public reply, labeled "(you)") so the
   session catches up with what the thread actually saw. Privacy holds: only the bot's delivered
   reply is replayed, never the fetched channel's transcript. Intros and routines have no thread
-  continuity and stay stateless (`--no-session-persistence`), as does everything when
-  `SESSIONS_ENABLED=false` or on the opencode backend — that mode re-reads the full thread every
-  turn, exactly the old behavior.
+  continuity and stay stateless, as does everything when `SESSIONS_ENABLED=false` — that mode
+  re-reads the full thread every turn, exactly the old behavior. On claude, stateless means
+  `--no-session-persistence` (nothing accumulates on disk); opencode has no such flag, so a
+  stateless call leaves an orphan session in opencode's own store — the daemon never resumes an id
+  it didn't record, so this is a storage residue (bounded by opencode's retention), not a
+  correctness or context-leak issue.
 - Delta caveat: a delta fetch is bounded to the newest `THREAD_WINDOW` posts (the server's
   `fromPost` pagination is broken — see "Mattermost specifics"), so if a thread accumulates more
   than that between two bot turns, the overflow never reaches the session. This mirrors the

@@ -211,7 +211,7 @@ interface FakeBackendArgs {
 
 function makeBot(
   dataDir: string,
-  opts: { supportsSessions?: boolean; supportsAttachments?: boolean } = {},
+  opts: { supportsSessions?: boolean; supportsAttachments?: boolean; supportsWorkspaces?: boolean } = {},
 ): {
   bot: Bot;
   mm: FakeMattermost;
@@ -237,6 +237,7 @@ function makeBot(
     name: "fake",
     supportsSessions: opts.supportsSessions ?? false,
     supportsAttachments: opts.supportsAttachments ?? false,
+    supportsWorkspaces: opts.supportsWorkspaces ?? true,
     defaultCwd: opts.supportsSessions === true ? "/fake/claude-cwd" : undefined,
     calls: 0,
     allArgs: [],
