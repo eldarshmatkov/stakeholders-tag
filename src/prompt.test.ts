@@ -365,4 +365,3 @@ test("buildUserPrompt/buildSessionDeltaPrompt: the Read-tool hint appears exactl
   assert.ok(delta.includes(ATTACHMENTS_HINT));
   assert.doesNotMatch(delta, /Thread transcript, oldest first/, "delta prompt never claims to be the full transcript");
 });
-

@@ -57,7 +57,7 @@ public docs:
 | Connectors / access bundles / GitHub App | Out of scope | ⚠️ out of scope v1 |
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
-| Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `npm run admin --` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
+| Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `yarn admin` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
 | Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills") | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
@@ -190,7 +190,7 @@ git worktrees of one repo carrying different `.claude/skills/` (`scripts/skill-w
 The stakeholder layer turns the bot from "an assistant you mention" into a coordination layer for
 a team's decision-making. It is backed by the one non-JSON store in the project:
 `DATA_DIR/stakeholders.db`, opened with Node's built-in `node:sqlite` (`DatabaseSync`, WAL mode,
-foreign keys on) — still zero npm dependencies. SQLite is used here *deliberately* where JSON
+foreign keys on) — still zero package dependencies. SQLite is used here *deliberately* where JSON
 files were used elsewhere: this store is written by both the daemon (ops) and the operator CLI,
 potentially concurrently, and WAL gives real cross-process transactions where
 `atomicWriteJson` cannot. Existing JSON stores are untouched. Node ≥ 22.13 ships `DatabaseSync`
@@ -210,7 +210,7 @@ never trusting the model's JSON about who asked. The target username is resolved
 `GET /users/username/{username}` (fresh, never cached), so a chat message can never invent a
 holder the server doesn't know. Roles determine *who the bot consults before acting on decisions
 it doesn't own* — precisely the thing prompt injection would want to reshape, hence the admin
-gate. `npm run admin -- set-role/remove-role/list-roles` covers the same operations
+gate. `yarn admin set-role/remove-role/list-roles` covers the same operations
 operator-side.
 
 **Every role carries an admin-supplied zone-of-responsibility description.** A role name alone

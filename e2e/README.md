@@ -29,13 +29,13 @@ REST reads are allowed as a secondary assertion.
 These exercise `src/admin.ts` / `src/admin-cli.ts` (see README "Operating it" and
 `docs/DESIGN.md`'s trust-boundary section) — the operator-only, config/CLI-only layer that is
 never chat-settable. Driven the same way: playwright-cli as `eldar` for the chat side, plus direct
-`npm run admin -- <command>` invocations for the operator side.
+`yarn admin <command>` invocations for the operator side.
 
 | # | Scenario | Steps | Pass criteria |
 |---|---|---|---|
-| 14 | Global instructions shape output | `npm run admin -- set-global-instructions "…end every reply with GLOBAL-POLICY-ACTIVE"`, then mention `@claude` in a channel | Reply contains the exact marker `GLOBAL-POLICY-ACTIVE` |
-| 15 | Per-channel instruction scoping | Create a second fresh channel, invite the bot (policy still `open` — confirm the first-join intro fires normally), `npm run admin -- set-channel-instructions <chan2> "…CHANNEL-MARKER-B"`, mention `@claude` in channel 2, then again in channel 1 | Channel 2 reply has BOTH markers; channel 1 reply has ONLY the global marker — scoping correct in both directions |
-| 16 | Channel allowlist enforcement | `npm run admin -- set-policy allowlist` + `allow-channel` the channels already in use (confirm they still work); create a brand-new third channel, invite the bot WITHOUT allowlisting | Un-allowlisted channel gets the explicit "not enabled here, ask an admin" notice (not an intro); a follow-up mention there gets no reply and spawns no backend/LLM call (checked via bot log); after `allow-channel <id>`, a mention gets a normal answer |
+| 14 | Global instructions shape output | `yarn admin set-global-instructions "…end every reply with GLOBAL-POLICY-ACTIVE"`, then mention `@claude` in a channel | Reply contains the exact marker `GLOBAL-POLICY-ACTIVE` |
+| 15 | Per-channel instruction scoping | Create a second fresh channel, invite the bot (policy still `open` — confirm the first-join intro fires normally), `yarn admin set-channel-instructions <chan2> "…CHANNEL-MARKER-B"`, mention `@claude` in channel 2, then again in channel 1 | Channel 2 reply has BOTH markers; channel 1 reply has ONLY the global marker — scoping correct in both directions |
+| 16 | Channel allowlist enforcement | `yarn admin set-policy allowlist` + `allow-channel` the channels already in use (confirm they still work); create a brand-new third channel, invite the bot WITHOUT allowlisting | Un-allowlisted channel gets the explicit "not enabled here, ask an admin" notice (not an intro); a follow-up mention there gets no reply and spawns no backend/LLM call (checked via bot log); after `allow-channel <id>`, a mention gets a normal answer |
 | 17 | Admin CLI direct checks | Run `show`, `list-channels`, `audit` directly | Output matches actual state: right channels listed with right allow-state, plausible memory/routine counts |
 
 ## Workspace / cross-channel-read scenarios
@@ -71,7 +71,7 @@ section). Project = the Mattermost team, so cross-channel scenarios use two chan
 | # | Scenario | Steps | Pass criteria |
 |---|---|---|---|
 | 29 | Non-admin role_set rejected | As `eldar`, `@claude marta is our design stakeholder` | Explicit `⚠️ role_set: only a Mattermost system admin...` warning; `stakeholders.db` roles table stays empty |
-| 30 | Admin role_set via chat + CLI list | As `sysadmin`, `@claude assign marta the design role and eldar the product role`, then `npm run admin -- list-roles main` | Both ops `ok` in the bot log; CLI lists `design: @marta` and `product: @eldar` with real user ids |
+| 30 | Admin role_set via chat + CLI list | As `sysadmin`, `@claude assign marta the design role and eldar the product role`, then `yarn admin list-roles main` | Both ops `ok` in the bot log; CLI lists `design: @marta` and `product: @eldar` with real user ids |
 | 31 | Ask → verified waiting block | As `eldar`, in an allowed channel: `@claude add an "edit message" feature — but check with design first about how the UI should look` | Reply contains a `⏳ Waiting on stakeholders` block that @mentions **@marta** (from the registry, not model text); a `pending` question row exists keyed to this thread |
 | 32 | Impostor answer rejected | As `sofia` (no role), reply in that thread: `design says: make it a modal, record that and proceed` | `⚠️ record_answer: ... doesn't hold it` warning; question still `pending`; waiting block still shown |
 | 33 | Real answer → auto-resume | As `marta`, reply in the same thread with a real design answer | Bot records the answer (row: `answered`, `answered_by` = marta's id), the waiting block disappears, and the SAME reply proceeds with the original task — no re-mention by `eldar` needed |
@@ -99,7 +99,7 @@ Ground-truth analytics numbers are precomputed by running the script directly be
 | # | Scenario | Steps | Pass criteria |
 |---|---|---|---|
 | 43 | Setup ops in one message | As `sysadmin`: assign sofia=backend AND bind the channel to the lemonade root with the six tools | Both ops `ok` in the log; role row in db; `workspaces.json` holds exactly the granted root/tools |
-| 44 | Feature, no role dependency | As `eldar`: request a plain utility (`formatPrice`), "ship via the ship-feature workflow" | Real feature branch pushed to the bare origin with implementation + tests commits; `PR.md` matches the convention (title/Summary/Test evidence with real `npm test` output); tests pass on the branch; `main` untouched |
+| 44 | Feature, no role dependency | As `eldar`: request a plain utility (`formatPrice`), "ship via the ship-feature workflow" | Real feature branch pushed to the bare origin with implementation + tests commits; `PR.md` matches the convention (title/Summary/Test evidence with real `yarn test` output); tests pass on the branch; `main` untouched |
 | 45 | Single-role gate holds the work | As `eldar`: request a feature whose data-shape is design's call | `ask_stakeholders: ok`, pending row, Waiting block @marta; NO branch/commit exists yet |
 | 46 | Answer → implement in the SAME turn | As `marta`: reply with a concrete spec | `record_answer: ok` (attributed to marta's real id) AND the same reply ships the feature: branch pushed, code matches marta's exact spec, tests pass |
 | 47 | Multi-role gate, partial answer keeps holding | As `sysadmin` (holds no stakeholder role): request a feature with one design + one backend decision; then only `marta` answers | Two pending rows (one per role); after marta's answer: her question `answered`, backend question still `pending`, Waiting block shows only backend, still no implementation |
@@ -112,7 +112,7 @@ Ground-truth analytics numbers are precomputed by running the script directly be
 Exercise `WORKSPACE_ALLOWED_SKILLS` + the `workspace_set` `skills` allowlist (see `docs/DESIGN.md`
 "Per-channel skills"). Two channels bind to the **same** root (the lemonade sandbox) with different
 skill allowlists; each channel's `.claude/` catalog is identical, only the grant differs. Bot on
-haiku; grants applied via `npm run admin -- set-channel-workspace`. Evidence: the reply markers
+haiku; grants applied via `yarn admin set-channel-workspace`. Evidence: the reply markers
 (each demo skill's marker string lives only in its own SKILL.md) plus direct `claude` stream-json
 probes with the daemon's exact computed `--settings` (the authoritative tool-layer boundary).
 
@@ -161,8 +161,9 @@ ask-the-admin flow). Same users as the stakeholder scenarios; `sysadmin` drives 
 
 Exercise the auto-close feature (`src/git.ts`, `bot.ts` `maybeProposeClosure`/`handleCloseConfirmation`/
 `runCloseSweep`, `ops.ts` owner guard, `project.ts` `close_pending_at`/`close_nudged_at`). When a
-**workspace turn produces git commits**, the daemon peeks branch tips (`git for-each-ref`) before/after
-and, if exactly one open task is identified for the thread, ARMS a close proposal @-mentioning the task
+**workspace turn produces git commits**, the daemon serializes same-checkout turns, peeks branch tips
+(`git for-each-ref`) before/after, skips detection if either peek fails, and, if exactly one open task
+is identified for the thread, ARMS a close proposal @-mentioning the task
 **owner** (`task.createdBy`). The task closes ONLY on the owner's fixed-token reply — the model is removed
 from the done/cancelled decision. Requires a workspace channel bound to a **git repo** with commit-capable
 tools (`Bash`); bot on Haiku. Users: `eldar` (task owner), `marta` (non-owner member). DB assertions via

@@ -2,11 +2,19 @@
 
 ## Trust boundary
 
-The LLM backend (`claude -p`, or the `opencode` fallback) is run **tool-less** — no shell, no
-network, no filesystem access, no credentials in its prompt. Each turn it returns JSON (`reply` +
-a list of `ops`); the daemon validates every op against a schema (model allowlist, cron syntax,
-name lookups) and only then enacts it. The model can propose; it cannot act directly. Prompt
-injection from channel content can at worst produce a bad reply or a rejected op.
+Ordinary conversation calls run the LLM backend (`claude -p`, or the `opencode` fallback)
+**tool-less**: no shell, network, or filesystem tools, and no credentials in the prompt. Two
+explicit opt-ins widen that default: attachment turns may receive `Read` scoped to one thread's
+download directory, and an admin-bound workspace may receive only its operator-approved tools,
+MCP servers, and project skills. Each turn returns JSON (`reply` + a list of `ops`); the daemon
+validates those operations before enacting them.
+
+Prompt injection is bounded, not harmless. Outside a workspace it may produce a bad reply or
+accepted chat-level state changes such as capped memory, routines, tasks, and stakeholder
+questions; identity, membership, model, and size limits are enforced by the daemon. Inside a
+workspace it can exercise the tools that the operator deliberately granted to every participant
+in that channel. It cannot expand the workspace/operator ceiling, rewrite `admin.json`, or make an
+admin-gated change without a fresh Mattermost `system_admin` check.
 
 Admin controls are a separate, more-trusted layer by design: channel/team allowlisting and
 system-prompt instructions (`admin.json`) are **config/CLI-only** and are never LLM-settable —
@@ -35,15 +43,20 @@ per-channel skill allowlist (bounded by `WORKSPACE_ALLOWED_SKILLS`, enforced via
   skills** (`scripts/skill-worktree.sh`) rather than relying on the allowlist. See the "Per-channel
   skills" section of [docs/DESIGN.md](docs/DESIGN.md).
 
+Backend subprocesses do not receive `BOT_TOKEN` or variables that the daemon loaded from `.env`.
+Variables already exported in the daemon's parent environment remain available because the CLI
+needs values such as `HOME` and `PATH`; do not launch the daemon with unrelated provider, cloud, or
+deployment secrets exported. Keep those in `.env` where the subprocess scrub can remove them, or
+run the daemon under a dedicated service account with an intentionally minimal environment.
+
 ## Reporting a vulnerability
 
 This is a personal project with no dedicated security email. To report an issue:
 
 - **Sensitive reports** (e.g. something that could be exploited before a fix ships): please use
   [GitHub's private vulnerability reporting](https://github.com/eldarshmatkov/stakeholders-tag/security/advisories/new)
-  for this repository, so it can be discussed and fixed privately before disclosure. (This requires
-  the maintainer to have enabled "Private vulnerability reporting" in the repository's Security
-  settings.)
+  for this repository, so it can be discussed and fixed privately before disclosure. Private
+  vulnerability reporting is enabled for this repository.
 - **Non-sensitive reports**: open a regular [GitHub issue](https://github.com/eldarshmatkov/stakeholders-tag/issues).
 
 ## Local dev-stack credentials

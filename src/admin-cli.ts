@@ -1,4 +1,4 @@
-// Admin CLI: node src/admin-cli.ts <command> [args]  (or `npm run admin -- <command> [args]`)
+// Admin CLI: node src/admin-cli.ts <command> [args]  (or `yarn admin <command> [args]`)
 //
 // The ONLY way to change DATA_DIR/admin.json — the operator-only, fully
 // trusted channel-allowlist + system-prompt-instructions layer. Nothing
@@ -27,7 +27,7 @@ import {
 } from "./project.ts";
 import { errMessage } from "./log.ts";
 
-const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: npm run admin -- <command> [args])
+const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: yarn admin <command> [args])
 
 Commands:
   show                                            pretty-print current admin.json
@@ -474,7 +474,7 @@ async function main(): Promise<void> {
         if (existingDescription === undefined && description === "") {
           fail(
             `the "${role}" role has no description yet — describe its zone of responsibility:\n` +
-              `  npm run admin -- set-role ${teamRef} ${username} "${role}" <what decisions this role owns>`,
+              `  yarn admin set-role ${teamRef} ${username} "${role}" <what decisions this role owns>`,
           );
         }
         // Team-scoped roles must go to a team member (same invariant the chat role_set enforces),

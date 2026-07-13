@@ -9,13 +9,13 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 ## Commands
 
 ```bash
-npm test                      # unit tests (node --test, zero deps)
+yarn test                      # unit tests (node --test, zero deps)
 node --test src/ops.test.ts   # run a single test file
 node --test --test-name-pattern "cron" 'src/**/*.test.ts'   # filter by test name
-npm run typecheck             # strict tsc --noEmit; pulls typescript + @types/node via --no-save (stays zero-dep)
+yarn typecheck             # strict tsc --noEmit; uses a temporary Yarn install (stays zero-dep)
 
-npm start                     # run the bot daemon (equivalent: scripts/dev.sh)
-npm run admin -- <command>    # operator CLI: admin.json (show, set-policy, allow-channel,
+yarn start                     # run the bot daemon (equivalent: scripts/dev.sh)
+yarn admin <command>    # operator CLI: admin.json (show, set-policy, allow-channel,
                               #   set-global-instructions, set-channel-workspace, audit, ...)
                               #   + stakeholder commands (set-role, remove-role, list-roles, list-tasks)
 
@@ -24,7 +24,7 @@ scripts/mattermost-down.sh    # add --wipe to delete volumes for a fresh stack
 scripts/skill-worktree.sh     # build a skill-pruned git worktree for hard per-channel skill isolation
 ```
 
-There is no build step and no lint script. Node **≥ 22.18** (or ≥ 23.6) runs `.ts` files directly via native, unflagged type stripping — earlier 22.x needs `--experimental-strip-types`, so the `engines` floor is `^22.18.0 || >=23.6.0`. `tsconfig.json` (strict, `noEmit`) is enforced by `npm run typecheck` (needs TypeScript ≥ 5.8 for `erasableSyntaxOnly`).
+There is no build step and no lint script. Node **≥ 22.18** (or ≥ 23.6) runs `.ts` files directly via native, unflagged type stripping — earlier 22.x needs `--experimental-strip-types`, so the `engines` floor is `^22.18.0 || >=23.6.0`. `tsconfig.json` (strict, `noEmit`) is enforced by `yarn typecheck` (needs TypeScript ≥ 5.8 for `erasableSyntaxOnly`).
 
 Re-running `mattermost-up.sh`/`provision.sh` regenerates `BOT_TOKEN` and rewrites `.env` — restart a running daemon afterward.
 
@@ -32,7 +32,7 @@ CI (`.github/workflows/ci.yml`) runs only unit tests (Node 22.18.0 + 24.x matrix
 
 ## Hard constraints (PRs violating these get rejected — see CONTRIBUTING.md)
 
-- **Zero npm dependencies**, runtime *and* dev. Deliberate. Do not add any (the database need is covered by Node's built-in `node:sqlite`).
+- **Zero package dependencies**, runtime *and* dev. Deliberate. Do not add any (the database need is covered by Node's built-in `node:sqlite`).
 - **Erasable TypeScript syntax only** (`erasableSyntaxOnly: true`): no `enum`, no parameter-property shorthand, no namespaces — nothing that requires real JS emission beyond type stripping.
 - **Relative imports must include the explicit `.ts` extension** (`import { x } from "./foo.ts"`).
 - Unit tests are colocated: `src/foo.ts` → `src/foo.test.ts`.
@@ -55,7 +55,7 @@ Project = Mattermost team (keyed by `team_id`): admin-assigned stakeholder roles
 
 **The model may never declare a task complete.** `task_update` transitioning a task to `done` OR `cancelled` is rejected in `ops.ts` unless `ctx.requesterId === task.createdBy` (the owner = creator, ground-truth author of the triggering post — the same captured-id guard as `questions_override`; `cancelled` is guarded too because it's also terminal / out of `ACTIVE_STATUSES`). This is a team-wide tightening: a non-owner "mark it done" gets a `⚠️ task_update` rejection. The one operator escape hatch is `admin-cli`'s `set-task-status <team> <taskId> <status>`, which writes straight through `project.updateTask` (CLI-only, bypasses the guard by construction — for when an owner has left the team).
 
-Closing is instead **proposed by the daemon and confirmed by the owner**, entirely daemon-driven (model never in the loop). At the END of a workspace-enabled turn (in `deliver()`, in its OWN swallowing try/catch AFTER `sink` — a throw there must never reach deliver's catch, which would `❌` a delivered reply and drop a healthy session), `maybeProposeClosure` diffs branch tips (`src/git.ts` — the ONE place the daemon shells to git: read-only `for-each-ref`, timeout-bounded, errors → empty map = fail-safe "no commits"; `preTips` snapshotted before the first `callBackend`). On new commits it picks a single candidate (primary: the task the model `task_update`/`task_create`'d this turn via the outcome's `data.taskId` — race-safe under a shared repo; fallback: the sole open `openTasksByRoot`), atomically arms it (`setClosePending`, guarded UPDATE like `claimNudge` → no duplicate proposal), and posts a daemon-authored `@owner reply \`confirm-close\`` message. The owner's fixed-token reply is handled deterministically in `respond()` BEFORE the placeholder/backend (`handleCloseConfirmation`: owner id + whole-message `confirm-close`/`keep-open` → `updateTask(done)` / `clearClosePending` + post + `return`, NO backend call). An armed thread wakes the bot even in quiet mode (`hasClosePendingForThread` OR-term in `wouldTrigger`, both call sites). The close sweep (folded into the 60s `sweepQuestionNudges` tick) posts one owner reminder after `NUDGE_AFTER_MINUTES` and **disarms** (never auto-closes) after a 48h TTL. Tokens are consts in `bot.ts`; `close_pending_at`/`close_nudged_at` are nullable `tasks` columns added via `ensureCloseConfirmColumns` (mirrors `ensureHoldersColumn`; the partial index is created there, after the ALTER, not in `SCHEMA`).
+Closing is instead **proposed by the daemon and confirmed by the owner**, entirely daemon-driven (model never in the loop). At the END of a workspace-enabled turn (in `deliver()`, in its OWN swallowing try/catch AFTER `sink` — a throw there must never reach deliver's catch, which would `❌` a delivered reply and drop a healthy session), `maybeProposeClosure` uses branch-tip snapshots (`src/git.ts` — the ONE place the daemon shells to git: read-only `for-each-ref`, timeout-bounded). Same-cwd workspace turns are serialized across the pre/post snapshot window so one thread's commit cannot arm another thread's task; a failed snapshot is `undefined` (distinct from a valid empty repo) and skips detection. On new commits it picks a single candidate (primary: the task the model `task_update`/`task_create`'d this turn via the outcome's `data.taskId`; fallback: the sole open `openTasksByRoot`), atomically arms it (`setClosePending`, guarded UPDATE like `claimNudge` → no duplicate proposal), and posts a daemon-authored `@owner reply \`confirm-close\`` message; a failed proposal post rolls the arm back so a later turn can retry. The owner's fixed-token reply is handled deterministically in `respond()` BEFORE the placeholder/backend (`handleCloseConfirmation`: owner id + whole-message `confirm-close`/`keep-open` → `updateTask(done)` / `clearClosePending` + post + `return`, NO backend call). An armed thread wakes the bot even in quiet mode (`hasClosePendingForThread` OR-term in `wouldTrigger`, both call sites). The close sweep (folded into the 60s `sweepQuestionNudges` tick) posts one owner reminder after `NUDGE_AFTER_MINUTES` and **disarms** (never auto-closes) after a 48h TTL. Tokens are consts in `bot.ts`; `close_pending_at`/`close_nudged_at` are nullable `tasks` columns added via `ensureCloseConfirmColumns` (mirrors `ensureHoldersColumn`; the partial index is created there, after the ALTER, not in `SCHEMA`).
 
 ### Other invariants worth knowing
 

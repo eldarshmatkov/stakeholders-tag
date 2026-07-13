@@ -231,15 +231,18 @@ export class MattermostClient {
    * public channel on any team the bot is on". Matching only against the membership list closes
    * that gap and keeps the id and name paths consistent.
    *
-   * Never throws; returns undefined on no match so the caller can turn that into an explicit
-   * decline rather than a silent fallback.
+   * Returns undefined only after every membership listing succeeded and no match exists. A failed
+   * Mattermost lookup propagates, so the caller reports an infrastructure error rather than the
+   * false authorization claim that the bot is not a member.
    */
   async getChannelByNameOrId(nameOrId: string): Promise<MmChannel | undefined> {
     const needle = nameOrId.trim().toLowerCase().replace(/^#/, "");
     if (needle === "") return undefined;
-    const teams = await this.getMyTeams().catch(() => [] as MmTeam[]);
-    for (const team of teams) {
-      const channels = await this.getMyChannelsForTeam(team.id).catch(() => [] as MmChannel[]);
+    const teams = await this.getMyTeams();
+    const channelResults = await Promise.allSettled(teams.map((team) => this.getMyChannelsForTeam(team.id)));
+    for (const result of channelResults) {
+      if (result.status !== "fulfilled") continue;
+      const channels = result.value;
       const match = channels.find(
         (c) =>
           (c.type === "O" || c.type === "P") &&
@@ -247,6 +250,8 @@ export class MattermostClient {
       );
       if (match !== undefined) return match;
     }
+    const failed = channelResults.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
     return undefined;
   }
 

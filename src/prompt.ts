@@ -494,4 +494,3 @@ export function appendExternalChannelContext(
     `Give your real final answer now using the content above. Return JSON per the schema — do not emit another read_channel op.`
   );
 }
-

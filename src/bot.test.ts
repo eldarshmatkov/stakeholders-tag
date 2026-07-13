@@ -509,6 +509,38 @@ test("read_channel: confused-deputy fix — a requester who is not themselves a 
   }
 });
 
+test("read_channel: an authorized target fetch failure is an explicit turn error, never empty model context", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend } = makeBot(dir);
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "P", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    await bot.init();
+    backend.complete = async () => {
+      backend.calls++;
+      return {
+        reply: "checking",
+        ops: [{ op: "read_channel", channel: "eng-updates" }],
+        modelUsed: "claude-haiku-4-5-20251001",
+      };
+    };
+    mm.getChannelPosts = async (channelId) => {
+      if (channelId === "chan2") throw new Error("Mattermost target fetch failed");
+      return [];
+    };
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude read eng updates" }),
+    );
+
+    assert.equal(backend.calls, 1, "the model never receives a fabricated empty external transcript");
+    assert.ok(mm.posts.some((p) => /Mattermost target fetch failed/.test(p.message)), "the placeholder carries the real error");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Stakeholder layer wiring: ask -> visible waiting block -> answer in quiet
 // mode -> auto-resume, plus the nudge sweep — end-to-end through deliver().
@@ -1368,11 +1400,119 @@ function armWorkspace(ctx: ReturnType<typeof makeBot>, channelId: string): void 
   ctx.cfg.workspaceAllowedTools = ["Read", "Write", "Edit", "Bash"];
   ctx.workspace.set(channelId, { rootName: "demo", tools: ["Read", "Write", "Edit", "Bash"], mcpServers: [] });
   let call = 0;
-  (ctx.bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string>> }).gitBranchTips = async () => {
+  (ctx.bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string> | undefined> }).gitBranchTips = async () => {
     call++;
     return call % 2 === 1 ? new Map() : new Map([["refs/heads/feature/x", `sha${call}`]]);
   };
 }
+
+test("auto-close: a failed Git snapshot skips detection instead of treating every branch as new", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    (bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string> | undefined> }).gitBranchTips = async () => undefined;
+    const task = project.createTask({
+      teamId: "team1", title: "Do not false-arm", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "user1", createdByUsername: "someone",
+    });
+    backend.complete = async () => ({
+      reply: "finished",
+      ops: [{ op: "task_update", id: task.id, status: "in_progress" }],
+      modelUsed: "claude-haiku-4-5-20251001",
+    });
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude work" }),
+    );
+
+    assert.equal(project.hasClosePendingForThread("root1"), false);
+    assert.equal(mm.posts.some((p) => /looks done/.test(p.message)), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: workspace turns sharing one checkout serialize their commit-observation windows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, backend, project } = ctx;
+    for (const channelId of ["chanA", "chanB"]) {
+      mm.channels.set(channelId, { id: channelId, type: "O", name: channelId, display_name: channelId, team_id: "team1" });
+      armWorkspace(ctx, channelId);
+    }
+    await bot.init();
+    const tips = new Map<string, string>();
+    (bot as unknown as { gitBranchTips: (cwd: string) => Promise<Map<string, string>> }).gitBranchTips = async () => new Map(tips);
+    project.createTask({
+      teamId: "team1", title: "Task A", detail: "", dependsOn: [],
+      channelId: "chanA", rootId: "rootA", createdBy: "user1", createdByUsername: "someone",
+    });
+    project.createTask({
+      teamId: "team1", title: "Task B", detail: "", dependsOn: [],
+      channelId: "chanB", rootId: "rootB", createdBy: "user1", createdByUsername: "someone",
+    });
+    let active = 0;
+    let maxActive = 0;
+    let call = 0;
+    backend.complete = async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      const n = ++call;
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 15));
+      tips.set(`refs/heads/feature/${n}`, `sha${n}`);
+      active--;
+      return { reply: "done", ops: [], modelUsed: "claude-haiku-4-5-20251001" };
+    };
+
+    await Promise.all([
+      (bot as unknown as BotInternals).handlePosted(
+        postedEvent({ id: "rootA", user_id: "user1", channel_id: "chanA", message: "@claude task a" }),
+      ),
+      (bot as unknown as BotInternals).handlePosted(
+        postedEvent({ id: "rootB", user_id: "user1", channel_id: "chanB", message: "@claude task b" }),
+      ),
+    ]);
+
+    assert.equal(maxActive, 1, "same-cwd workspace backends never overlap");
+    assert.equal(project.hasClosePendingForThread("rootA"), true);
+    assert.equal(project.hasClosePendingForThread("rootB"), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-close: a failed proposal post rolls back the arm so a later turn can retry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const ctx = makeBot(dir);
+    const { bot, mm, project } = ctx;
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    await bot.init();
+    armWorkspace(ctx, "chanO");
+    project.createTask({
+      teamId: "team1", title: "Retry proposal", detail: "", dependsOn: [],
+      channelId: "chanO", rootId: "root1", createdBy: "user1", createdByUsername: "someone",
+    });
+    const createPost = mm.createPost.bind(mm);
+    mm.createPost = async (args) => {
+      if (/looks done/.test(args.message)) throw new Error("proposal post failed");
+      return createPost(args);
+    };
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "root1", user_id: "user1", channel_id: "chanO", message: "@claude work" }),
+    );
+
+    assert.equal(project.hasClosePendingForThread("root1"), false, "an unseen proposal never remains armed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("auto-close: a completed workspace turn proposes closure to the owner, arms once (no duplicate)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));

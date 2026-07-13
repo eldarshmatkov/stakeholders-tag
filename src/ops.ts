@@ -237,7 +237,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         return { op: op.op, ok: false, detail: "channel must be a non-empty string" };
       }
       const requested = op.channel.trim();
-      const target = await ctx.mm.getChannelByNameOrId(requested).catch(() => undefined);
+      const target = await ctx.mm.getChannelByNameOrId(requested);
       if (target === undefined) {
         return { op: op.op, ok: false, detail: `not a member of any channel named "${requested}"` };
       }
@@ -246,7 +246,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // the bot also happens to be in — including a private one they were never added to
       // themselves (a confused-deputy leak). requesterId is "" for routine/intro deliveries (no
       // live human to check), which correctly fails this too.
-      const requesterIsMember = await ctx.mm.isChannelMember(target.id, ctx.requesterId).catch(() => false);
+      const requesterIsMember = await ctx.mm.isChannelMember(target.id, ctx.requesterId);
       if (!requesterIsMember) {
         return { op: op.op, ok: false, detail: `you must be a member of "${requested}" yourself for me to read it` };
       }

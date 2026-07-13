@@ -467,6 +467,36 @@ test("read_channel: routine/intro context (no live requester) always rejects, ev
   }
 });
 
+test("read_channel: Mattermost lookup and membership outages surface the real error, never a false non-membership", async () => {
+  const lookupMm = fakeMm();
+  lookupMm.getChannelByNameOrId = async () => {
+    throw new Error("Mattermost channel listing failed");
+  };
+  const first = makeCtx({ mm: lookupMm });
+  try {
+    const outcomes = await enactOps([{ op: "read_channel", channel: "eng-updates" }], first.ctx);
+    assert.equal(outcomes[0].ok, false);
+    assert.match(outcomes[0].detail, /channel listing failed/);
+    assert.doesNotMatch(outcomes[0].detail, /not a member/);
+  } finally {
+    rmSync(first.dir, { recursive: true, force: true });
+  }
+
+  const membershipMm = fakeMm({ channels: [OTHER_CHANNEL] });
+  membershipMm.isChannelMember = async () => {
+    throw new Error("Mattermost membership check failed");
+  };
+  const second = makeCtx({ mm: membershipMm });
+  try {
+    const outcomes = await enactOps([{ op: "read_channel", channel: "eng-updates" }], second.ctx);
+    assert.equal(outcomes[0].ok, false);
+    assert.match(outcomes[0].detail, /membership check failed/);
+    assert.doesNotMatch(outcomes[0].detail, /you must be a member/);
+  } finally {
+    rmSync(second.dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Stakeholder layer ops — role_set/role_remove are admin-gated like
 // workspace_set; ask/answer/override are validated against ground truth

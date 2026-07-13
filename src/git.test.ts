@@ -36,10 +36,9 @@ test("diffTips: new branch or moved tip -> true; identical or deletion-only -> f
   assert.equal(diffTips(before, deletedOnly), false, "a deletion alone is NOT commit activity");
 });
 
-test("readBranchTips: a non-repo / nonexistent cwd resolves to an empty map (never throws)", async () => {
+test("readBranchTips: a non-repo / nonexistent cwd resolves to undefined, distinct from a valid empty repo", async () => {
   const tips = await readBranchTips("/definitely/not/a/real/dir/xyzzy", 3_000);
-  assert.ok(tips instanceof Map);
-  assert.equal(tips.size, 0);
+  assert.equal(tips, undefined);
 });
 
 test("readBranchTips: reads real branch tips from a live git repo (regression: the --format arg must be spawn-safe — a NUL byte makes spawn throw ERR_INVALID_ARG_VALUE, which would swallow to an empty map and silently break auto-close commit detection)", async () => {
@@ -56,6 +55,7 @@ test("readBranchTips: reads real branch tips from a live git repo (regression: t
     git("commit", "-q", "-m", "init");
 
     const tips = await readBranchTips(dir, 5_000);
+    assert.ok(tips instanceof Map);
     assert.equal(tips.size, 1, "exactly one local branch after the initial commit — a 0 here means the peek returned empty (the NUL-in-argv bug)");
     const [ref, sha] = [...tips.entries()][0];
     assert.ok(ref.startsWith("refs/heads/"), "refname under refs/heads");

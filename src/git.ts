@@ -3,9 +3,10 @@
 // This is the ONE place the daemon shells out to git — a deliberate, scoped break of the otherwise
 // git-free daemon. It only ever READS branch tips (`git for-each-ref`, no working-tree or index
 // writes) to answer "did this workspace turn produce new commits?". Everything is timeout-bounded,
-// cwd-scoped, and error-swallowing: a missing git, a non-repo cwd, or a slow/locked repo all resolve
-// to an EMPTY tip map, never a throw — a failed peek simply means "no evidence of commits this turn",
-// which fails safe (no close proposal). The pure parse/diff core is split out so the interesting
+// cwd-scoped, and error-swallowing: a missing git, a non-repo cwd, or a slow/locked repo resolves to
+// `undefined`, never a throw. This is deliberately distinct from a successful snapshot of a valid
+// repository with zero branches (an empty map): callers skip close detection unless BOTH peeks
+// succeeded. The pure parse/diff core is split out so the interesting
 // logic is unit-testable without a real repo (same split as backend/claude.ts's buildClaudeArgv).
 
 import { spawn } from "node:child_process";
@@ -51,11 +52,11 @@ export function diffTips(before: Map<string, string>, after: Map<string, string>
 
 /**
  * Snapshot local branch tips (refname -> commit sha) in `cwd`. Read-only, timeout-bounded, and
- * error-swallowing: ANY failure (git absent, not a repo, timeout, non-zero exit) resolves to an EMPTY
- * map — callers treat "empty" as "no evidence", which fails safe. Never rejects.
+ * error-swallowing: ANY failure (git absent, not a repo, timeout, non-zero exit) resolves to
+ * `undefined`. A successful repository with zero branches resolves to an empty map. Never rejects.
  */
-export function readBranchTips(cwd: string, timeoutMs = 5_000): Promise<Map<string, string>> {
-  return new Promise<Map<string, string>>((resolvePromise) => {
+export function readBranchTips(cwd: string, timeoutMs = 5_000): Promise<Map<string, string> | undefined> {
+  return new Promise<Map<string, string> | undefined>((resolvePromise) => {
     let child;
     try {
       child = spawn("git", ["for-each-ref", `--format=%(refname)${FIELD_SEP}%(objectname)`, "refs/heads"], {
@@ -63,14 +64,14 @@ export function readBranchTips(cwd: string, timeoutMs = 5_000): Promise<Map<stri
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
-      // spawn itself can throw synchronously (e.g. cwd does not exist) — swallow to empty.
-      resolvePromise(new Map());
+      // spawn itself can throw synchronously (e.g. cwd does not exist) — fail closed.
+      resolvePromise(undefined);
       return;
     }
 
     let stdout = "";
     let settled = false;
-    const done = (tips: Map<string, string>): void => {
+    const done = (tips: Map<string, string> | undefined): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -82,11 +83,11 @@ export function readBranchTips(cwd: string, timeoutMs = 5_000): Promise<Map<stri
 
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      done(new Map());
+      done(undefined);
     }, timeoutMs);
     timer.unref();
 
-    child.on("error", () => done(new Map()));
-    child.on("close", (code) => done(code === 0 ? parseForEachRef(stdout) : new Map()));
+    child.on("error", () => done(undefined));
+    child.on("close", (code) => done(code === 0 ? parseForEachRef(stdout) : undefined));
   });
 }

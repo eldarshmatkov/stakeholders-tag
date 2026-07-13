@@ -135,9 +135,13 @@ export class Bot {
   private inflight: Map<Promise<void>, string>;
   /** ms epoch of the newest posted event seen; reconnect catch-up baseline (F7). */
   private lastEventAt: number;
+  /** Workspace-wide turn serialization for commit detection. Per-thread serialization is not
+   * enough when several Mattermost threads share one checkout: without this lock, thread B's
+   * commit can land between thread A's pre/post snapshots and falsely arm A's task. */
+  private workspaceTurnTails: Map<string, Promise<void>>;
   /** Injectable read-only git branch-tip reader (auto-close commit detection). Defaults to the real
    * peek; overridable in tests so the propose path can be driven without a live repo. */
-  private gitBranchTips: (cwd: string, timeoutMs?: number) => Promise<Map<string, string>> = readBranchTips;
+  private gitBranchTips: (cwd: string, timeoutMs?: number) => Promise<Map<string, string> | undefined> = readBranchTips;
 
   constructor(deps: BotDeps) {
     this.cfg = deps.cfg;
@@ -155,6 +159,26 @@ export class Bot {
     this.queue = new KeyedQueue();
     this.inflight = new Map();
     this.lastEventAt = 0;
+    this.workspaceTurnTails = new Map();
+  }
+
+  /** Acquire the per-checkout turn lock. Returns an idempotent release callback; callers MUST
+   * release in a finally block. Different workspace roots still run concurrently. */
+  private async acquireWorkspaceTurn(cwd: string): Promise<() => void> {
+    const previous = this.workspaceTurnTails.get(cwd) ?? Promise.resolve();
+    let unlock = (): void => {};
+    const current = new Promise<void>((resolvePromise) => {
+      unlock = resolvePromise;
+    });
+    this.workspaceTurnTails.set(cwd, current);
+    await previous;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      unlock();
+      if (this.workspaceTurnTails.get(cwd) === current) this.workspaceTurnTails.delete(cwd);
+    };
   }
 
   /** Resolve the bot's own account; must run before events are handled. */
@@ -341,7 +365,7 @@ export class Bot {
     await this.mm
       .createPost({
         channel_id: channelId,
-        message: `❌ I'm not enabled in this channel yet. Ask an admin to run \`npm run admin -- allow-channel ${channelId}\`.`,
+        message: `❌ I'm not enabled in this channel yet. Ask an admin to run \`yarn admin allow-channel ${channelId}\`.`,
       })
       .catch((err) => this.log.error("failed to post channel-not-allowed notice", err));
   }
@@ -535,6 +559,7 @@ export class Bot {
     // True once this turn's backend call succeeded with a session attached — the CLI has recorded
     // an assistant turn. Hoisted out of the try so the catch can see it (delivery-failure rule).
     let sessionAdvancedThisTurn = false;
+    let releaseWorkspaceTurn: (() => void) | undefined;
     try {
       // Resolved+ceiling-revalidated fresh every TURN (like admin.get()) — if the operator
       // shrank the ceiling since this channel was configured, it silently falls back to the safe
@@ -563,11 +588,15 @@ export class Bot {
         record = undefined;
       }
 
-      // Auto-close: snapshot branch tips BEFORE the model runs (build() never touches callCwd), so a
-      // post-turn diff can tell whether this workspace turn produced commits. Only for workspace turns
-      // in a team channel; a failed peek returns an empty map (fail-safe → no proposal). Captured once
-      // even across the SessionResumeError rebuild (which re-runs the backend under the same cwd).
+      // Auto-close: serialize the WHOLE workspace turn for a shared cwd, then snapshot branch tips
+      // before any backend call. Per-thread serialization alone permits two threads on the same repo
+      // to overlap, making one thread's commit look like the other's. A failed peek is `undefined`,
+      // distinct from a valid empty repository, and therefore disables the proposal for this turn.
       const proposeClosure = resolvedWorkspace !== undefined && callCwd !== undefined && args.teamId !== "" && args.rootId !== "";
+      // Every tool-enabled turn takes the lock, including routines/intros that cannot themselves
+      // propose closure: they can still run Git and must not move a branch inside another turn's
+      // observation window.
+      if (resolvedWorkspace !== undefined) releaseWorkspaceTurn = await this.acquireWorkspaceTurn(resolvedWorkspace.cwd);
       const preTips = proposeClosure ? await this.gitBranchTips(callCwd) : undefined;
 
       let built = await args.build(record !== undefined ? "delta" : "full", record, workspaceSnapshot);
@@ -635,7 +664,9 @@ export class Bot {
           : undefined;
       if (target !== undefined && typeof target.channelId === "string" && typeof target.channelName === "string") {
         const me = this.me;
-        const posts = await this.mm.getChannelPosts(target.channelId, this.cfg.channelHistoryLimit).catch(() => [] as MmPost[]);
+        // Authorization already succeeded. A fetch failure must abort the turn through deliver()'s
+        // explicit error path; treating it as [] would let the model claim the channel is empty.
+        const posts = await this.mm.getChannelPosts(target.channelId, this.cfg.channelHistoryLimit);
         const filtered = await this.filterPosts(posts, []);
         const users = await this.usernameMap(filtered);
         const externalTranscript = formatTranscript(filtered, users, me?.id ?? "");
@@ -676,6 +707,13 @@ export class Bot {
         finalOutcomes = [...outcomes, ...followUpOutcomes];
       }
 
+      // Still inside the per-workspace lock: no other bot turn on this cwd can move a branch between
+      // the pre/post snapshots. Both snapshots must succeed; `undefined` is a failed peek, not an
+      // empty repo. External human/git activity can still produce a proposal, which remains harmless
+      // because the owner must explicitly confirm closure.
+      const postTips = proposeClosure && preTips !== undefined ? await this.gitBranchTips(callCwd) : undefined;
+      const commitsDetected = preTips !== undefined && postTips !== undefined && diffTips(preTips, postTips);
+
       const warnings = opWarnings(finalOutcomes);
       // Read AFTER enactment so a just-asked question appears and a just-answered one is gone.
       const message =
@@ -710,14 +748,12 @@ export class Bot {
       // the catch below: the reply is already delivered, and the catch would re-patch it with ❌ and
       // drop a healthy session (same discipline as the replay bookkeeping above). Arms close_pending
       // and posts the owner @mention only when this workspace turn actually produced commits.
-      if (proposeClosure && preTips !== undefined && callCwd !== undefined) {
+      if (proposeClosure && commitsDetected) {
         try {
           await this.maybeProposeClosure({
             channelId: args.channelId,
             rootId: args.rootId,
             teamId: args.teamId,
-            cwd: callCwd,
-            preTips,
             outcomes: finalOutcomes,
           });
         } catch (err) {
@@ -743,6 +779,8 @@ export class Bot {
         .sink(`❌ ${args.errorLead}: ${errMessage(err)}. Try again or switch models.`)
         .catch((sinkErr) => this.log.error("failed to deliver error message", sinkErr));
       return false;
+    } finally {
+      releaseWorkspaceTurn?.();
     }
   }
 
@@ -786,8 +824,8 @@ export class Bot {
   }
 
   /**
-   * End-of-turn auto-close proposal. If this workspace turn produced commits (branch-tip diff) and a
-   * single closure candidate can be identified, ARM it (atomic `setClosePending`) and post a daemon-
+   * End-of-turn auto-close proposal. After the serialized workspace turn observed a successful
+   * branch-tip change, identify one candidate, ARM it atomically, and post a daemon-
    * authored proposal @-mentioning the task OWNER with the exact confirm/dismiss tokens. The close
    * itself never happens here — only the owner's fixed-token reply (handleCloseConfirmation) closes it.
    */
@@ -795,12 +833,8 @@ export class Bot {
     channelId: string;
     rootId: string;
     teamId: string;
-    cwd: string;
-    preTips: Map<string, string>;
     outcomes: OpOutcome[];
   }): Promise<void> {
-    const postTips = await this.gitBranchTips(args.cwd);
-    if (!diffTips(args.preTips, postTips)) return; // no new commits this turn → nothing to propose
     const candidate = this.selectClosureCandidate(args.teamId, args.rootId, args.outcomes);
     if (candidate === undefined) return; // 0 or >1 candidates → fail closed
     // Atomic: arms only an active, not-already-armed task, so a second commit-producing turn while a
@@ -811,7 +845,14 @@ export class Bot {
     const message =
       `✅ **${title}** looks done — I pushed a branch with new commits. ` +
       `@${owner} reply \`${CLOSE_CONFIRM_TOKEN}\` to close it, or \`${CLOSE_DISMISS_TOKEN}\` to keep it open. _[${candidate.id}]_`;
-    await this.mm.createPost({ channel_id: args.channelId, root_id: args.rootId, message });
+    try {
+      await this.mm.createPost({ channel_id: args.channelId, root_id: args.rootId, message });
+    } catch (err) {
+      // The owner never saw the proposal. Roll the arm back so a later commit-producing turn can
+      // propose again instead of leaving an invisible close_pending state until the reminder/TTL.
+      this.project.clearClosePending(args.teamId, candidate.id);
+      throw err;
+    }
     this.log.info(`task ${candidate.id}: proposed close to owner @${owner}`);
   }
 

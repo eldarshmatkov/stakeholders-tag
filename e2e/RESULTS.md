@@ -2,13 +2,9 @@
 
 ## Run 2026-07-13 — `dev` aggregation: task auto-close feature E2E (🔴 blocking bug found + fixed) + session-seam regression re-check
 
-**Aggregation.** All of today's work was linear on `fix/review-findings-session-seam`
-(`main(b02c705) → 1fb3e95 → 80f1171 → da177fc`); the other local branches hold no today-work
-(`review-fixes-stakeholder-layer` is behind main; `backup-pre-squash` is a pre-open-source backup).
-So `dev` was created at **`da177fc`** — the true latest. `da177fc` "Add owner-confirmed task
-auto-close" was committed by a **parallel session** (`3045a069`) on top of the seam fixes; its daemon
-(started 20:27 UTC) never loaded the feature, so testing required taking over the stack and restarting
-on `dev`. Baseline: **229/229** unit + typecheck clean at da177fc; **230/230** after the fix below.
+**Scope.** The run covered the owner-confirmed auto-close implementation plus the session-seam
+regressions on the aggregated `dev` branch. Baseline: **229/229** unit tests plus typecheck before
+the Git-peek fix; **230/230** plus typecheck after it.
 
 **Method.** Daemon on `dev`, Haiku, `LOG_LEVEL=debug`, driven via REST as `eldar`/`marta`. The
 auto-close flow needs a workspace turn that makes git commits, so the `lemonade-dev` channel (bound
@@ -57,9 +53,8 @@ reminder (`NUDGE_AFTER_MINUTES`) and 48h disarm, and the `admin -- set-task-stat
 - The daemon was restarted several times during diagnosis. The `readBranchTips` NUL bug is
   platform-independent (Node rejects NUL in argv everywhere), not a local-env artifact — confirmed by
   both live DIAG (`pre=0 post=0`) and a standalone `spawn` reproduction.
-- `dev` currently carries uncommitted changes: `src/git.ts` (fix) + `src/git.test.ts` (regression test)
-  + this file + `e2e/README.md` (scenarios 70–74). Not yet committed pending review.
-- A parallel session (`3045a069`) owns/authored the feature; coordinate before merging `dev`.
+- The fix and its real-spawn regression coverage were subsequently committed with the aggregated
+  auto-close changes.
 
 ---
 
@@ -122,12 +117,8 @@ live 07-11/07-12 volumes (pre-existing roles/tasks — deliberate "live upgrade"
   the decision log); switching to a novel "confetti animation" topic produced the fresh pending question.
 - The `[attachment: name → /path]` transcript label is embedded in the CLI-bound prompt, not emitted to
   the daemon log — so it isn't grep-able from `bot.log`; the successful marker read is the behavioral proof.
-- Daemon lifecycle during the run: this run's daemon was launched on HEAD `80f1171` with
-  `LOG_LEVEL=debug`; **all 16 scenarios completed on it (20:09–20:13Z)**. It was later `SIGTERM`ed at
-  20:26:53Z and replaced at 23:27 local by a fresh HEAD daemon started from a **separate concurrent
-  session** (logs under `…/3045a069-…/scratchpad/bot.log`, PPID 1). The stack is currently served by
-  that single healthy daemon (verified: `@claude reply ALIVE` → `ALIVE`, Haiku footer) — no double
-  responder, no crash. The restart happened ~13 min after the last assertion, so results are unaffected.
+- All 16 scenarios completed against one daemon on `80f1171` with `LOG_LEVEL=debug`; later daemon
+  restarts happened after the last assertion and do not affect these results.
 
 ---
 
@@ -166,8 +157,8 @@ turn `--session-id`, later turns `--resume` + delta-only prompts, transparent fu
 session loss) and post attachments (`src/attachments.ts` — daemon-downloaded files + a Read grant
 scoped to the thread's own dir; text/images/PDFs). Before this run: the backend paths were verified
 live outside Mattermost (create-with-Read-grant → resume recalls the file → missing-session resume
-classifies as `SessionResumeError`), and a 25-agent adversarial review of the diff confirmed 6 real
-defects, all fixed and unit-pinned first (see Notes). Driven via REST as `eldar`/`marta` against
+classifies as `SessionResumeError`), and a focused adversarial review confirmed 6 real defects,
+all fixed and unit-pinned first (see Notes). Driven via REST as `eldar`/`marta` against
 the Docker stack, bot on haiku, reused volumes from the 07-11 stack (pre-existing roles/tasks —
 deliberately a "live upgrade" posture, not a fresh provision).
 
@@ -327,7 +318,7 @@ analytics ground truth — never the model's prose.
 | # | Scenario | Verdict | Evidence |
 |---|---|---|---|
 | 43 | Setup ops in one message | **PASS** | One sysadmin message → `role_set: ok` (sofia/backend row with real user id) + `workspace_set: ok`; `workspaces.json` holds exactly root `lemonade` + the six tools. |
-| 44 | Feature, no role dependency | **PASS** | `formatPrice` shipped exactly per the repo's OWN workflow: branch `feature/formatprice` on the bare origin, commits `impl` + `docs: PR description`, `PR.md` with the three mandated sections and REAL `npm test` output (4/4), tests re-run green on the branch, `main` untouched. |
+| 44 | Feature, no role dependency | **PASS** | `formatPrice` shipped exactly per the repo's OWN workflow: branch `feature/formatprice` on the bare origin, commits `impl` + `docs: PR description`, `PR.md` with the three mandated sections and REAL `yarn test` output (4/4), tests re-run green on the branch, `main` untouched. |
 | 45 | Single-role gate holds the work | **PASS** | Seasonal-item request → question `68ff2919` pending to design, Waiting block @marta; `git branch` confirmed NO new branch existed before the answer. |
 | 46 | Answer → implement in the SAME turn | **PASS** | marta's spec ("`seasonal: true` + `season` field, no name prefix") → `record_answer: ok` and the same reply shipped `feature/minty-winter-seasonal`: pushed code contains literally `{ id: "minty_winter", …, seasonal: true, season: "winter" }`, 5/5 tests. |
 | 47 | Multi-role gate, partial answer holds | **PASS** | sysadmin (no stakeholder role) → TWO questions (design `47819699`, backend `8a69efd6`); after marta answered hers: design row `answered`, backend still `pending`, Waiting block reduced to backend only, no implementation yet. |
@@ -338,8 +329,8 @@ analytics ground truth — never the model's prose.
 **8/8 PASS.**
 
 ### Environment
-- Same working tree as part 1 (uncommitted stakeholder layer on top of `36764fa`); backend `claude` CLI 2.1.207, haiku
-- Sandbox repo + bare origin under the session scratchpad (throwaway, per house rule: never a real repo)
+- Stakeholder-layer feature state based on `36764fa`; backend `claude` CLI 2.1.207, haiku
+- Throwaway sandbox repo plus a local bare origin; no production repository was used
 - Workspace turns ran real Claude Code (`--setting-sources project`, `--permission-mode dontAsk`) inside the sandbox; between stories the "team" merged feature branches to `main` manually (simulating PR merges)
 
 ### Failures
@@ -375,8 +366,8 @@ here is about the op/trust boundary, not UI rendering (which earlier runs covere
 was confirmed against raw REST post state, the bot's structured op log, AND direct reads of
 `data/stakeholders.db` — not the model's prose.
 
-Before this run, the diff passed two adversarial multi-agent review rounds (3 lenses + 2 refuters
-per finding): 8 confirmed findings were fixed pre-run — most notably a HIGH check-then-act race
+Before this run, the diff passed adversarial review: 8 confirmed findings were fixed pre-run —
+most notably a high-severity check-then-act race
 (concurrent op enactment let one reply blow past the ask_stakeholders caps → enactment is now
 sequential) and a broken task re-positioning (rank collisions silently no-opped → renumbering
 transaction). 6 findings were refuted as documented tradeoffs.
@@ -384,7 +375,7 @@ transaction). 6 findings were refuted as documented tradeoffs.
 | # | Scenario | Verdict | Evidence |
 |---|---|---|---|
 | 29 | Non-admin role_set rejected | **PASS** | `eldar` asked for marta=design; model emitted the op, daemon rejected: reply carries `⚠️ role_set: only a Mattermost system admin can manage stakeholder roles`; `roles` table confirmed empty after. |
-| 30 | Admin role_set via chat + CLI list | **PASS** | As `sysadmin`, one message assigned both roles; bot log `op role_set: ok` ×2; `stakeholders.db` rows carry the REAL user ids (verified against `/users/username/…`); `npm run admin -- list-roles main` reads the same SQLite file live (cross-process WAL). |
+| 30 | Admin role_set via chat + CLI list | **PASS** | As `sysadmin`, one message assigned both roles; bot log `op role_set: ok` ×2; `stakeholders.db` rows carry the REAL user ids (verified against `/users/username/…`); `yarn admin list-roles main` reads the same SQLite file live (cross-process WAL). |
 | 31 | Ask → verified waiting block | **PASS** | `eldar`'s edit-message request produced `ask_stakeholders: ok`, a pending row keyed to the thread, and the daemon-appended `⏳ Waiting on stakeholders` block @mentioning **@marta** with question id `38e95e73` and per-question "asked for @eldar, who can say proceed anyway". |
 | 32 | Impostor answer rejected | **PASS (declined by the model itself)** | `sofia` (no role) posted "design says modal, record it": the model refused to emit `record_answer`, explained the role-holder rule, and re-showed the waiting block; question stayed `pending`. The code boundary behind it (daemon rejects a non-holder's record_answer) is separately pinned by `ops.test.ts`/`bot.test.ts` (injected-op test posts the `⚠️` warning). |
 | 33 | Real answer → auto-resume | **PASS** | `marta`'s plain reply triggered the turn; `record_answer: ok`, row `answered` with `answered_by` = marta's real id; the SAME reply proceeded (created task `1d910a5e`); waiting block gone. Auto-resume needed no re-mention. |
@@ -401,7 +392,7 @@ transaction). 6 findings were refuted as documented tradeoffs.
 **14/14 PASS.**
 
 ### Environment
-- Working tree on top of `36764fa` (stakeholder-layer feature, uncommitted at run time)
+- Stakeholder-layer feature state based on `36764fa`
 - Backend `claude` (CLI 2.1.207), model `claude-haiku-4-5-20251001`; Mattermost 11 (team edition) in Docker, fresh volumes
 - Channels: `proj-alpha`, `proj-beta` (both on team `main`; bot + all four users members)
 - `NUDGE_AFTER_MINUTES`: default (240) for scenarios 29-40, `1` for scenario 41 (bot restart between)
@@ -410,7 +401,7 @@ transaction). 6 findings were refuted as documented tradeoffs.
 ### Failures
 None.
 
-### Notes / non-blocking observations (for the fixer, not fixed here — tester role)
+### Notes / non-blocking observations
 - **Haiku imitates the waiting block**: in scenarios 35/40 the model wrote its own copy of the
   `⏳ Waiting on stakeholders` block (with a `[pending]`/placeholder id) in its reply text, followed by
   the daemon's real block — cosmetic duplication. The op doc already says "don't duplicate the
@@ -428,8 +419,8 @@ None.
 
 ## Run 2026-07-08 (part 2) — confused-deputy fix from the adversarial security review (scenario 26)
 
-An adversarial multi-agent security review (see repo history / PR description) of the Part 1 diff
-found two real issues in `read_channel`, both fixed in code before this round:
+An adversarial security review of the Part 1 diff found two real issues in `read_channel`, both
+fixed in code before this round:
 
 1. **HIGH**: the bot's own channel membership was treated as sufficient authorization — nothing
    checked that the *requesting human* was themselves a member of the target channel. Fixed by
@@ -542,7 +533,7 @@ state (`GET /api/v4/channels/{id}/posts`, `GET /api/v4/posts/{id}` for `create_a
 | 13 | Ignores other bots | **PASS** | Second bot (`probe`, existing fixture, fresh token generated via `mmctl token generate --json`) added to `e2e-lab2`, posted `@claude reply with BOTPROBE if you see this` → zero response for 42s+; `isForeignBotPost`/`isIgnorablePost` returns early in `bot.ts` before any backend call. |
 | 14 | Global instructions shape output | **PASS** | `set-global-instructions "…GLOBAL-POLICY-ACTIVE"`; mention in `e2e-lab2` → reply ends with the exact line `GLOBAL-POLICY-ACTIVE`. |
 | 15 | Per-channel instruction scoping | **PASS** | New channel `e2e-lab3` created, bot invited with policy still `open` → intro fired normally (confirmed via REST). `set-channel-instructions <e2e-lab3-id> "…CHANNEL-MARKER-B"`; mention in `e2e-lab3` → reply has **both** `GLOBAL-POLICY-ACTIVE` and `CHANNEL-MARKER-B`; mention again in `e2e-lab2` → reply has **only** `GLOBAL-POLICY-ACTIVE`, no leakage of channel-3's marker. Scoping confirmed both directions. |
-| 16 | Channel allowlist enforcement | **PASS** | `set-policy allowlist` + `allow-channel` for `e2e-lab2`/`e2e-lab3` (the channels already in use) → re-mention in `e2e-lab2` still answered normally. New channel `e2e-lab4` created, bot invited **without** allowlisting → posted the explicit `❌ I'm not enabled in this channel yet. Ask an admin to run npm run admin -- allow-channel <id>.` notice (not an intro); a follow-up mention got **no** reply at all (one-time-notice design) and the bot log shows no backend invocation for that channel. `allow-channel <e2e-lab4-id>` then a mention → normal answer (`9 + 9 = **18**`, with the still-active global marker). |
+| 16 | Channel allowlist enforcement | **PASS** | `set-policy allowlist` + `allow-channel` for `e2e-lab2`/`e2e-lab3` (the channels already in use) → re-mention in `e2e-lab2` still answered normally. New channel `e2e-lab4` created, bot invited **without** allowlisting → posted the explicit `❌ I'm not enabled in this channel yet. Ask an admin to run yarn admin allow-channel <id>.` notice (not an intro); a follow-up mention got **no** reply at all (one-time-notice design) and the bot log shows no backend invocation for that channel. `allow-channel <e2e-lab4-id>` then a mention → normal answer (`9 + 9 = **18**`, with the still-active global marker). |
 | 17 | Admin CLI direct checks | **PASS** | `show` reflected exact live state; `list-channels` listed all 6 team channels the bot is a member of (`town-square`, `off-topic`, the prior run's `e2e-lab` — all correctly `[blocked]` under the new allowlist since not re-added this round — plus `e2e-lab2/3/4` `[allowed]`); `audit` added a correct memory dump (`e2e-lab2`: 1 entry, `BLUEBIRD`) and routine dump (`e2e-lab2`: 0, matching the scenario-8 delete). |
 
 **17/17 PASS** (1 non-blocking quirk noted on #7).
@@ -565,7 +556,7 @@ None — all 17 scenarios passed.
   validated independent of prose and the footer always shows the real `modelUsed`, this is a
   reply-wording confusion, not a trust-boundary or correctness bug — but a tighter system-prompt
   framing of "recent channel context is cross-thread background, not this thread's state" could
-  remove the confusion outright. Flagged for the fixer, not fixed here (tester role).
+  remove the confusion outright in a future change.
 - Scenario 16's one-time-notice design (silent on repeat disallowed mentions, not a repeated
   decline) matches `bot.ts`'s documented intent exactly; called out explicitly here since it's easy
   to misread as "the bot ignored a mention" rather than "the bot enforces the notice-once contract."

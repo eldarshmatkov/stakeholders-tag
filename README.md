@@ -234,9 +234,10 @@ A prompt injection may still produce a bad model reply, but it cannot grant itse
 invent a stakeholder identity, expand the tool ceiling, or rewrite the operator's instructions.
 See [SECURITY.md](SECURITY.md) and [docs/DESIGN.md](docs/DESIGN.md) for the full threat model.
 
-Backend processes are also started without `BOT_TOKEN` or any secret loaded from `.env`. This
-matters even in a workspace with `Bash`: repository access does not imply access to the bot's
-Mattermost credential or provider secrets.
+Backend processes are also started without `BOT_TOKEN` or variables the daemon loaded from `.env`.
+Variables already exported by the daemon's parent process remain available, so run it under a
+dedicated account with a minimal environment and keep provider/deployment secrets in `.env` rather
+than a shell profile.
 
 ## Workspaces
 
@@ -267,7 +268,9 @@ Important guardrails:
 - A channel can never reach a root, tool, MCP server, or skill outside the operator ceiling.
 - Admin identity is fetched fresh from Mattermost when the change is enacted; the model's claim
   about who asked is irrelevant.
-- The host's personal Claude settings and skills are not inherited by workspace calls.
+- User-level Claude settings and personal skills are excluded, and bundled skills are disabled.
+  Non-bundled host plugin skills are a documented caveat; use a dedicated HOME or the pruned
+  worktree workflow when hard skill isolation is required.
 - Attachments are readable in a workspace only when its existing grant already includes `Read`.
 - Narrowing the operator ceiling makes an incompatible channel revert to the safe, tool-less mode.
 - New commits can trigger a task-closing proposal, but only the task owner can confirm it.
