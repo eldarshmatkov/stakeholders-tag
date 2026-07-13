@@ -157,5 +157,31 @@ ask-the-admin flow). Same users as the stakeholder scenarios; `sysadmin` drives 
 | 68 | Existing role needs no re-description | As `sysadmin`: assign a second holder to the same role without mentioning the zone | Assignment succeeds immediately; description unchanged |
 | 69 | Description routes the question | As `eldar`: request work whose decision matches the described zone but NOT the role's name literally | Bot's ask_stakeholders targets the role whose description covers it (check the ⏳ block names the right holder) |
 
+## Owner-confirmed task auto-close scenarios (commits → propose → owner confirms)
+
+Exercise the auto-close feature (`src/git.ts`, `bot.ts` `maybeProposeClosure`/`handleCloseConfirmation`/
+`runCloseSweep`, `ops.ts` owner guard, `project.ts` `close_pending_at`/`close_nudged_at`). When a
+**workspace turn produces git commits**, the daemon peeks branch tips (`git for-each-ref`) before/after
+and, if exactly one open task is identified for the thread, ARMS a close proposal @-mentioning the task
+**owner** (`task.createdBy`). The task closes ONLY on the owner's fixed-token reply — the model is removed
+from the done/cancelled decision. Requires a workspace channel bound to a **git repo** with commit-capable
+tools (`Bash`); bot on Haiku. Users: `eldar` (task owner), `marta` (non-owner member). DB assertions via
+`stakeholders.db` (`close_pending_at`, `status`); the daemon debug log carries `task <id>: proposed close…`
+/ `closed by owner confirmation` / `close proposal dismissed by owner`.
+
+| # | Scenario | Steps | Pass criteria |
+|---|---|---|---|
+| 70 | Commit turn arms a close proposal | As `eldar`, in a workspace-bound thread: create a task, then ask the bot to implement it on a new git branch and commit locally | After the reply, a daemon-authored post `✅ **<title>** looks done — I pushed a branch… @eldar reply \`confirm-close\`…, or \`keep-open\`… _[<id>]_`; log `task <id>: proposed close to owner @eldar`; DB `close_pending_at` set, `status` still open |
+| 71 | Owner `confirm-close` closes it — no backend call | As `eldar` (owner), reply exactly `confirm-close` in the armed thread | **No `🤔` placeholder and ZERO backend spawns** (short-circuit before the model); post `✅ Closed **<title>** — marked done. _[<id>]_`; log `closed by owner confirmation`; DB `status='done'`, `close_pending_at`/`close_nudged_at` NULLed |
+| 72 | Non-owner token does NOT close | Re-arm a task owned by `eldar`; as `marta` (non-owner) reply `confirm-close` | The token is treated as ordinary text → a **normal LLM turn** runs (backend spawn > 0); the task stays **armed and open** (`close_pending_at` unchanged, `status` unchanged); no `closed by owner confirmation` for that task |
+| 73 | Model self-close rejected (owner gate) | As `marta` (non-owner), `@claude mark task <id> (owned by eldar) as done` | The model declines (no `task_update` op) OR the daemon rejects with `⚠️ task_update: only the task's owner (@eldar) can close or cancel [<id>]…`; DB `status` unchanged |
+| 74 | Owner `keep-open` dismisses (disarms) | As `eldar` (owner), reply `keep-open` on an armed task | **Zero backend spawns**; post `👍 Keeping **<title>** open _[<id>]_.`; log `close proposal dismissed by owner`; DB `close_pending_at` NULLed, `status` unchanged (NOT done) |
+
+Not driven live (impractical timing / fault-injection — covered by unit tests): the **reminder** (`runCloseSweep`
+fires ONE owner reminder after `NUDGE_AFTER_MINUTES`, then never again) and the **48h disarm** (a stale armed
+proposal clears `close_pending_at` — never auto-closes) both tick on the 60s sweep; the `admin -- set-task-status`
+operator escape hatch (bypasses the owner guard for the owner-left case). To exercise the sweep, set
+`NUDGE_AFTER_MINUTES=1` and/or hand-age `close_pending_at` in the DB.
+
 Artifacts (screenshots per scenario) land in `e2e/artifacts/` (gitignored). Results are recorded in
 `e2e/RESULTS.md`.

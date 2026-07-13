@@ -10,9 +10,13 @@
 
 import { spawn } from "node:child_process";
 
-/** NUL between the two %-fields so a refname (which may contain "/", "-", etc.) can never be
- * confused with the separator — git refnames cannot contain a NUL byte. */
-const FIELD_SEP = "\x00";
+/** A single SPACE between the two %-fields. git refnames cannot contain a space (git
+ * check-ref-format forbids ASCII space) and object names are hex, so the FIRST space
+ * unambiguously splits refname from objectname — as collision-proof as a NUL would be.
+ * Do NOT use "\x00" here: Node's child_process.spawn rejects any argument containing a NUL
+ * byte (ERR_INVALID_ARG_VALUE), which readBranchTips would swallow to an empty map — silently
+ * disabling commit detection so the auto-close proposal could never arm. */
+const FIELD_SEP = " ";
 
 /**
  * Parse `git for-each-ref --format=%(refname)%00%(objectname)` output into refname -> objectname.

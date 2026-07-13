@@ -1,5 +1,136 @@
 # E2E Results
 
+## Run 2026-07-13 — `dev` aggregation: task auto-close feature E2E (🔴 blocking bug found + fixed) + session-seam regression re-check
+
+**Aggregation.** All of today's work was linear on `fix/review-findings-session-seam`
+(`main(b02c705) → 1fb3e95 → 80f1171 → da177fc`); the other local branches hold no today-work
+(`review-fixes-stakeholder-layer` is behind main; `backup-pre-squash` is a pre-open-source backup).
+So `dev` was created at **`da177fc`** — the true latest. `da177fc` "Add owner-confirmed task
+auto-close" was committed by a **parallel session** (`3045a069`) on top of the seam fixes; its daemon
+(started 20:27 UTC) never loaded the feature, so testing required taking over the stack and restarting
+on `dev`. Baseline: **229/229** unit + typecheck clean at da177fc; **230/230** after the fix below.
+
+**Method.** Daemon on `dev`, Haiku, `LOG_LEVEL=debug`, driven via REST as `eldar`/`marta`. The
+auto-close flow needs a workspace turn that makes git commits, so the `lemonade-dev` channel (bound
+to the real `test-projects/lemonade` git repo, tools `Read,Write,Edit,Bash,Glob,Grep,Skill`) was used.
+
+### 🔴 Blocking bug found by this E2E (fixed on `dev`)
+
+**The auto-close feature was 100% non-functional live.** `readBranchTips` (`src/git.ts`) built the
+`git for-each-ref` format argument with a **NUL byte** field separator (`FIELD_SEP = "\x00"`). Node's
+`child_process.spawn` **rejects any argument containing a NUL byte** (`ERR_INVALID_ARG_VALUE`, thrown
+synchronously), and the function's own `try/catch` — meant for "cwd doesn't exist" — swallowed it to an
+**empty map**. Result: the branch-tip peek returned empty on *every* call, `diffTips(empty, empty)` was
+always `false`, and the close proposal **never armed** (silently, no error). All **229 unit tests passed**
+because `git.test.ts` covered only the pure `parseForEachRef`/`diffTips` core with hand-built strings — the
+one part that actually shells out (`readBranchTips`) had **no real-spawn test**. Diagnosed via temporary
+instrumentation showing `pre=0 post=0 diff=false`, then a direct probe reproducing `ERR_INVALID_ARG_VALUE`.
+
+**Fix (`src/git.ts`):** `FIELD_SEP "\x00" → " "` (a space; git refnames forbid ASCII space and object
+names are hex, so the first space splits unambiguously — as collision-proof as NUL, but spawn-safe) +
+a comment warning against re-introducing NUL. **Added a real-spawn regression test** (`git.test.ts`):
+creates a temp git repo, commits, asserts `readBranchTips` returns the branch — fails on the NUL bug,
+passes on the fix. Suite now **230/230**, typecheck clean.
+
+### Auto-close feature scenarios (new user stories 70–74) — verified on the FIXED code
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 70 | Commit turn arms a close proposal | **PASS** | `eldar` created task `5945b2d9`, then a workspace turn pushed `feature/formatTip` (commit made). Daemon posted `✅ **Add formatTip helper** looks done — I pushed a branch… @eldar reply \`confirm-close\`… _[5945b2d9]_`; log `proposed close to owner @eldar`; DB `close_pending_at` set, `status=todo`. |
+| 71 | Owner `confirm-close` closes — no backend call | **PASS** | `eldar` replied `confirm-close` → **backend spawn delta = 0**, no `🤔` placeholder (post's `update_at==create_at`); `✅ Closed **Add formatTip helper** — marked done. _[5945b2d9]_`; log `closed by owner confirmation`; DB `status='done'`, arm flags NULLed. |
+| 72 | Non-owner token does NOT close | **PASS** | Task `70de3ed8` armed; `marta` (non-owner) `confirm-close` → **normal LLM turn** (spawn delta 1), task stayed `todo` + `close_pending_at` intact (still armed); no close. |
+| 73 | Model self-close rejected (owner gate) | **PASS** | `marta` asked to mark eldar's task done → model **declined** ("only the task creator @eldar can confirm closure… reply `confirm-close`"), no `task_update` op; DB `status=todo`. |
+| 74 | Owner `keep-open` dismisses (disarms) | **PASS** | `eldar` replied `keep-open` → **spawn delta 0**, `👍 Keeping **Add formatFee helper** open _[70de3ed8]_.`; log `close proposal dismissed by owner`; DB `close_pending_at` NULLed, `status=todo` (not done). |
+
+**5/5 PASS** (70–74) after the fix. Not driven live (unit-covered / impractical timing): the `runCloseSweep`
+reminder (`NUDGE_AFTER_MINUTES`) and 48h disarm, and the `admin -- set-task-status` escape hatch.
+
+### Session-seam regression re-check on `dev` (da177fc reworked +206 lines of `bot.ts`)
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 1/2/3 | Mention / unmentioned follow-up / DM | **PASS** | `7+7`→`14`; unmentioned follow-up recalled `21` (wouldTrigger for normal follow-ups intact after the auto-close `wouldTrigger` change); DM `PONG-DEV`. |
+| 61 | Image attachment readable | **PASS** | Solid-blue 64×64 PNG → reply `Blue`; on disk as `<fileId>.png`. |
+| 64 | Read grant is thread-scoped | **PASS** | No-attachment, non-workspace thread asked to `Read /etc/hosts` → bot declined ("no Read tool… workspace isn't bound"); spawn line tool-less (no `workspace cwd=`/`tools=`); no attachments dir. |
+
+### Notes
+- The daemon was restarted several times during diagnosis. The `readBranchTips` NUL bug is
+  platform-independent (Node rejects NUL in argv everywhere), not a local-env artifact — confirmed by
+  both live DIAG (`pre=0 post=0`) and a standalone `spawn` reproduction.
+- `dev` currently carries uncommitted changes: `src/git.ts` (fix) + `src/git.test.ts` (regression test)
+  + this file + `e2e/README.md` (scenarios 70–74). Not yet committed pending review.
+- A parallel session (`3045a069`) owns/authored the feature; coordinate before merging `dev`.
+
+---
+
+## Run 2026-07-12 (part 3) — regression re-verification after the session-seam + code-review fixes (commits `1fb3e95`, `80f1171`)
+
+Re-runs the changed surface after two review-driven commits: `1fb3e95` "Fix the session-delta seam
+and 20+ code-review findings" and `80f1171` "Harden the seam fixes per adversarial re-review". The
+fixes centered on `src/bot.ts` `deliver()` — a single per-turn `WorkspaceSnapshot` feeding the
+prompt section, attachment labels, and argv (killing a `workspace_set`/`clear` desync race);
+`markReplay` demoted to best-effort so a post-delivery bookkeeping failure can't false-fail a
+delivered turn; watermark merge/persist; the `SessionResumeError` → single-rebuild path; and
+`pendingReplay` reconciliation of the `read_channel` follow-up. Goal: confirm no behavioral
+regression, not to re-cover every scenario.
+
+**Method.** Daemon **restarted on HEAD `80f1171`** (the running process predated the commit — Node
+strips types at load, so a restart is the only way to exercise new bytes), Haiku, `LOG_LEVEL=debug`,
+`SESSIONS_ENABLED`/`ATTACHMENTS_ENABLED` default-on. Driven via the Mattermost REST API as the real
+users `sysadmin`/`eldar`/`marta`/`sofia` (backend-seam logic, no UI surface — the README permits REST
+as the assertion layer). Assertions read the daemon debug log (`session=new:`/`session=resume:`,
+`op …: ok/rejected`, `workspace cwd=…, tools=…`), `data/sessions.json`, `data/workspaces.json`, the
+session jsonl under the cwd slug, `data/attachments/<rootId>/`, and `stakeholders.db`. Reused the
+live 07-11/07-12 volumes (pre-existing roles/tasks — deliberate "live upgrade" posture).
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Mention → threaded reply | **PASS** | Reply `4` in-thread; placeholder `🤔 _Thinking…_` created at +20 ms, edited to the answer at +8 s; footer `🤖 claude-haiku-4-5-20251001 · claude`. |
+| 2 | Thread follow-up, no re-mention | **PASS** | Un-mentioned `and what is that number times 10?` → `40` (resolved "that number"=4 from context). |
+| 3 | DM always answers | **PASS** | DM `ping — reply with the word pong` → `pong`, no mention. |
+| 10 | First-join intro (bonus) | **PASS** | Adding the bot to the fresh channel auto-posted a "Hi team 👋 … This channel appears to be for E2E regression" intro referencing channel context. |
+| 57 | Session created then resumed with a delta | **PASS** | Turn 1 `session=new:422e0eb8`; turn 2 `session=resume:422e0eb8` (same uuid), reply `Durian.`; jsonl grew **in place** 11→23 lines / 23,589→32,257 B, thread's session-file count unchanged (no fork). |
+| 58 | Lost session rebuilds transparently | **PASS** | Deleted the jsonl mid-thread → `session=resume:422e0eb8` failed `No conversation found with session ID` → WARN `rebuilding full context in a fresh session` → exactly one `session=new:028ed90c` **same turn**; reply still `Durian`; `sessions.json` now holds the new uuid. |
+| 60 | Text attachment readable | **PASS** | 94-byte `notes.txt` → reply is exactly `MARKER-XYZZY-7391`; on disk as `data/attachments/<rootId>/<fileId>.txt` (daemon-derived name). |
+| 62 | Attachment persists across the session | **PASS** | Same thread, no re-upload → "the FIRST line" answered correctly (`Project notes for the checkout redesign.`); session resumed same uuid `f51f19f3`; file still on disk. |
+| 31 | Ask → verified waiting block | **PASS** | Novel design-gated request → ⏳ **Waiting on stakeholders** block @mentions **@marta** (`holders=["marta"]`, daemon-authored); `op ask_stakeholders: ok`; `pending` row `20351af7` (role=design, asked_by=eldar). |
+| 32 | Impostor answer rejected | **PASS** | `sofia` (no role) relayed a design answer → model declined to emit `record_answer` (no op logged); question stays `pending`, `answered_by=NULL`, block still shown. |
+| 33 | Real answer → auto-resume (delta seam) | **PASS** | `marta`'s **un-mentioned** reply triggered a resume turn: `op record_answer: ok — recorded @marta's answer to [20351af7]` **and** `op task_create: ok` in the **same turn**; row → `answered`/`answered_by=marta`; block gone; `session=resume:1b50dfbd`. |
+| 18 | Non-admin `workspace_set` rejected | **PASS** | `marta` (member, non-admin) → `op workspace_set: rejected — only a Mattermost system admin…`; no `workspaces.json` entry for the channel. |
+| 19 | Admin `workspace_set` accepted | **PASS** | Identical request as `sysadmin` → `op workspace_set: ok — workspace bound to "sandbox"`; `workspaces.json` = `{rootName: sandbox, tools: [Read, Grep, Glob]}`. |
+| 20 | Granted workspace is real (any member) | **PASS** | `marta` → exact `QUOKKA-4477` from `marker.txt`; spawn line `workspace cwd=…/e2e-sandbox-repo, tools=Read,Grep,Glob` — snapshot-driven argv. |
+| 23 | Cross-channel read (one-hop) | **PASS** | `op read_channel: ok — fetching #Off-Topic`; grounded answer quoting a **real** off-topic post (`THURSDAY 16:00 CET`) and flagging the conflict with the newer seed (see Notes). |
+| 23b | `pendingReplay` reconciliation | **PASS** | Same-thread follow-up restated `Thursday 16:00 CET` with the `read_channel: ok` count unchanged (delta 0 — **no** re-fetch); since the bot's own reply is normally excluded from deltas, correct recall proves the follow-up answer replayed into the next turn. |
+| 25 | Unconfigured channel unaffected | **PASS** | Every turn in the workspace-free channel logged the spawn line with **no** `workspace cwd=`/`tools=` suffix (tool-less), byte-identical to pre-workspace behavior; normal math reply + footer. |
+
+**16/16 + 2 sub-checks PASS — no regression.** Unit state: **212/212** (`node --test`), `tsc --noEmit` clean.
+
+### Notes / non-blocking observations
+- **Not re-covered here (fault-injection, unit-pinned):** the two headline `80f1171` fixes are races
+  not reproducible from a clean REST driver — `markReplay` throwing *after* a successful sink, and a
+  `workspace_set`/`clear` landing mid-build. Both are pinned by new tests in `src/bot.test.ts`
+  ("delivered-turn survival under a throwing markReplay"; the mid-build race test now also asserts the
+  system prompt is derived from the snapshot). The documented residual crash window (death between
+  watermark persist and sink) is inherently untestable and is called out in `docs/DESIGN.md`.
+- **Test-data confounds (not bugs):** (1) a first S60 attempt uploaded a **0-byte** file — a curl
+  raw-body-vs-multipart harness mistake, not the daemon; re-run with a proper multipart upload passed.
+  (2) `#off-topic` already held a prior-run "staging deploy window is THURSDAY 16:00 CET" post, so S23's
+  read returned that (real) fact rather than the freshly-seeded "Friday 15:00 UTC" — the read mechanism
+  is correct; the channel just had two competing facts.
+- **Pre-existing team state:** `stakeholders.db` on team `main` carried an answered "edit-message →
+  inline editing" decision from earlier runs, so the first S31 topic short-circuited (correctly, from
+  the decision log); switching to a novel "confetti animation" topic produced the fresh pending question.
+- The `[attachment: name → /path]` transcript label is embedded in the CLI-bound prompt, not emitted to
+  the daemon log — so it isn't grep-able from `bot.log`; the successful marker read is the behavioral proof.
+- Daemon lifecycle during the run: this run's daemon was launched on HEAD `80f1171` with
+  `LOG_LEVEL=debug`; **all 16 scenarios completed on it (20:09–20:13Z)**. It was later `SIGTERM`ed at
+  20:26:53Z and replaced at 23:27 local by a fresh HEAD daemon started from a **separate concurrent
+  session** (logs under `…/3045a069-…/scratchpad/bot.log`, PPID 1). The stack is currently served by
+  that single healthy daemon (verified: `@claude reply ALIVE` → `ALIVE`, Haiku footer) — no double
+  responder, no crash. The restart happened ~13 min after the last assertion, so results are unaffected.
+
+---
+
 ## Run 2026-07-12 (part 2) — role zone-of-responsibility descriptions (scenarios 66-69)
 
 Roles now carry an admin-supplied description of what decisions they own (`role_descriptions`
