@@ -377,30 +377,49 @@ export async function protectTrackedStripEntries(cwd: string): Promise<{ ok: tru
 }
 
 /**
- * Move a REUSED worktree forward to the repo's current HEAD when nothing would be lost. Without
- * this the worktree stays frozen at whatever commit it was first created on, so a long-lived
- * (e.g. read-only review) channel answers from an ever-staler snapshot while humans keep pushing.
- * Guarded twice, both best-effort skips rather than failures:
+ * Re-detach a REUSED worktree at the repo's current HEAD when nothing would be lost. Without this
+ * the worktree stays frozen at whatever commit it was first created on, so a long-lived
+ * (e.g. read-only review) channel answers from an ever-staler snapshot while humans keep pushing —
+ * or, worse, stays parked on a feature branch a PRIOR turn's model checked out, so a later turn
+ * asking about the default branch silently answers from that branch's state (live e2e: a "test
+ * count on main" turn answered from an unmerged feature branch the thread before had created).
+ * Guarded, all best-effort skips rather than failures:
  *   - only when `git status --porcelain` is EMPTY — model work-in-progress (uncommitted edits,
  *     untracked files) is never clobbered mid-task; the stripped config entries don't count
  *     because protectTrackedStripEntries marked them skip-worktree first;
- *   - only when the worktree HEAD is an ANCESTOR of the repo HEAD — a detached HEAD carrying
- *     commits the repo's branches don't know is the only pointer to that work, and moving it
- *     would orphan them.
+ *   - a clean worktree ATTACHED to a branch always re-detaches: the branch ref keeps its commits
+ *     reachable (worktree branches live in the shared ref store), so nothing is orphaned;
+ *   - a DETACHED head only moves when it is an ANCESTOR of the repo HEAD — detached commits the
+ *     repo's refs don't know have no other pointer, and moving would orphan them.
  * Best-effort by design: a failed advance leaves a stale-but-working worktree (freshness must
  * never take the channel down), unlike the strip/protect steps, which are fail-closed guards.
+ *
+ * Returns the branch name it moved OFF when the re-detach displaced a parked branch, else
+ * undefined. The caller surfaces that as a prompt note: a resumed session whose context says
+ * "I am on feature/x" would otherwise silently operate on the repo-tip tree with no signal that
+ * HEAD moved — the displaced branch keeps the work, but the model must be told to check it out
+ * again before continuing.
  */
-async function advanceWorktreeIfClean(cwd: string, realRoot: string): Promise<void> {
+async function advanceWorktreeIfClean(cwd: string, realRoot: string): Promise<string | undefined> {
   const repoHead = await git(realRoot, ["rev-parse", "HEAD"]);
   const wtHead = await git(cwd, ["rev-parse", "HEAD"]);
-  if (repoHead.status !== 0 || wtHead.status !== 0) return;
+  if (repoHead.status !== 0 || wtHead.status !== 0) return undefined;
   const target = repoHead.stdout.trim();
   const current = wtHead.stdout.trim();
-  if (target === "" || current === "" || target === current) return;
+  if (target === "" || current === "") return undefined;
+  const symref = await git(cwd, ["symbolic-ref", "-q", "--short", "HEAD"]);
+  const branch = symref.status === 0 ? symref.stdout.trim() : undefined;
+  // Detached at the tip already — the steady state, nothing to do. An ATTACHED worktree at the
+  // tip still re-detaches below: left on the branch, the model's next commit would advance that
+  // branch instead of landing detached, quietly resuming the parked-branch drift.
+  if (branch === undefined && target === current) return undefined;
   const status = await git(cwd, ["status", "--porcelain"]);
-  if (status.status !== 0 || status.stdout.trim() !== "") return;
-  if ((await git(cwd, ["merge-base", "--is-ancestor", current, target])).status !== 0) return;
-  await git(cwd, ["checkout", "--detach", target]);
+  if (status.status !== 0 || status.stdout.trim() !== "") return undefined;
+  if (branch === undefined && (await git(cwd, ["merge-base", "--is-ancestor", current, target])).status !== 0) {
+    return undefined;
+  }
+  if ((await git(cwd, ["checkout", "--detach", target])).status !== 0) return undefined;
+  return branch;
 }
 
 /**
@@ -472,6 +491,32 @@ export async function validateWorkspaceRoot(
 }
 
 /**
+ * List remotes whose url/pushurl is a RELATIVE path. git resolves those against the directory the
+ * command runs in, so a push that works from the bound repo fails from inside the isolation
+ * worktree under DATA_DIR (live e2e: `origin = ../lemonade-origin.git` — pushes succeeded in the
+ * repo, failed in the worktree, and the model then misreported the result). Surfaced as a WARNING
+ * on the workspace_set confirmation, never a decline: a read-only or no-push channel is unaffected,
+ * and the operator may fix the URL any time (`git remote set-url origin <absolute>`). pushurl is
+ * checked too — it is the key git actually prefers for pushes. "Relative" = not absolute (`/`,
+ * `~`), not a scheme URL (`https://`, `file://`, …), not scp-like (`host:path`) — bare paths like
+ * `repos/origin.git` resolve relatively just like `../` does (verified live).
+ */
+export async function findRelativeRemotes(repoRoot: string): Promise<string[]> {
+  const res = await git(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"]);
+  if (res.status !== 0) return []; // exit 1 = no remotes configured; nothing to warn about
+  const isRelative = (u: string): boolean =>
+    !u.startsWith("/") && !u.startsWith("~") && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u) && !/^[^/]+:/.test(u);
+  const flagged: string[] = [];
+  for (const line of res.stdout.split("\n")) {
+    const m = line.match(/^remote\.(.+)\.(url|pushurl) (.+)$/);
+    if (m !== null && isRelative(m[3])) {
+      flagged.push(`${m[1]}${m[2] === "pushurl" ? " (pushurl)" : ""} → ${m[3]}`);
+    }
+  }
+  return flagged;
+}
+
+/**
  * Ensure an isolated, config-free git worktree of `repoRoot` exists under `worktreesDir`, and return
  * its path. Creates it on first use (detached at HEAD so the model can cut its own feature
  * branches), reuses it thereafter — advancing a CLEAN reused worktree to the repo's current HEAD
@@ -484,7 +529,17 @@ export async function validateWorkspaceRoot(
 export async function prepareWorktree(args: {
   repoRoot: string;
   worktreesDir: string;
-}): Promise<{ ok: true; cwd: string; created: boolean } | { ok: false; reason: string }> {
+}): Promise<
+  | {
+      ok: true;
+      cwd: string;
+      created: boolean;
+      /** Branch the reuse re-detach displaced (see advanceWorktreeIfClean) — the caller must tell
+       * the model, or a resumed session keeps believing it is still on that branch. */
+      redetachedFrom?: string;
+    }
+  | { ok: false; reason: string }
+> {
   const root = await validateWorkspaceRoot(args.repoRoot);
   if (!root.ok) return root;
   const realRoot = root.realRoot;
@@ -553,8 +608,9 @@ export async function prepareWorktree(args: {
     protectedEntries = await protectTrackedStripEntries(cwd);
   }
   if (!protectedEntries.ok) return protectedEntries;
+  let redetachedFrom: string | undefined;
   if (!created) {
-    await advanceWorktreeIfClean(cwd, realRoot);
+    redetachedFrom = await advanceWorktreeIfClean(cwd, realRoot);
     // A HEAD advance may bring in a newly-tracked strip entry — re-protect (idempotent on the
     // already-marked ones). A failure here is transient index state; clear a stale lock + retry,
     // else recreate fresh as above.
@@ -563,11 +619,12 @@ export async function prepareWorktree(args: {
       const remade = await recreate();
       if (!remade.ok) return remade;
       created = true;
+      redetachedFrom = undefined; // a fresh worktree has no displaced-branch state to report
       reProtected = await protectTrackedStripEntries(cwd);
     }
     if (!reProtected.ok) return reProtected;
   }
   const stripped = await stripAndVerifyWorktree(cwd);
   if (!stripped.ok) return stripped;
-  return { ok: true, cwd, created };
+  return { ok: true, cwd, created, ...(redetachedFrom !== undefined ? { redetachedFrom } : {}) };
 }

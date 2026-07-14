@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import {
   mapWorkspaceTools,
   buildWorkspaceConfigJson,
+  findRelativeRemotes,
   prepareWorktree,
   protectTrackedStripEntries,
   stripAndVerifyWorktree,
@@ -493,6 +494,98 @@ test("prepareWorktree: a CLEAN reused worktree advances to the repo's current HE
     assert.equal(r3.ok, true);
     assert.equal(gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim(), repoHead, "dirty worktree stays put");
     assert.equal(existsSync(join(r1.cwd, "wip.txt")), true, "work-in-progress survives");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("prepareWorktree: a clean worktree parked on a feature branch re-detaches to the repo tip; a detached HEAD with unreachable commits stays put", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-wt-branchpark-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    const wts = join(base, "wts");
+    const r1 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r1.ok, true);
+    if (!r1.ok) return;
+
+    // A prior turn's model checks out a branch and commits (the live scenario-50 shape): the
+    // branch ref keeps those commits reachable, so the next call must re-detach at the repo tip
+    // instead of leaving every later turn silently answering from the feature branch.
+    spawnSync("git", ["checkout", "-q", "-b", "feature/parked"], { cwd: r1.cwd, env });
+    writeFileSync(join(r1.cwd, "parked.txt"), "parked work\n");
+    spawnSync("git", ["add", "-A"], { cwd: r1.cwd, env });
+    spawnSync("git", ["commit", "-qm", "parked work"], { cwd: r1.cwd, env });
+    const branchTip = gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim();
+    const repoHead = gitOut(repo, ["rev-parse", "HEAD"]).trim();
+    assert.notEqual(branchTip, repoHead);
+
+    const r2 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2.ok, true);
+    if (!r2.ok) return;
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim(), repoHead, "re-detached at the repo tip");
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "HEAD", "detached, no longer on the branch");
+    assert.equal(gitOut(repo, ["rev-parse", "refs/heads/feature/parked"]).trim(), branchTip, "branch ref still holds the parked commits");
+    assert.equal(existsSync(join(r1.cwd, "parked.txt")), false, "worktree files reflect the repo tip, not the branch");
+    assert.equal(r2.redetachedFrom, "feature/parked", "the displaced branch is reported so the caller can tell the model");
+
+    // A DIRTY worktree parked on a branch stays put — work-in-progress is never clobbered.
+    spawnSync("git", ["checkout", "-q", "feature/parked"], { cwd: r1.cwd, env });
+    writeFileSync(join(r1.cwd, "wip.txt"), "uncommitted\n");
+    const r2b = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2b.ok, true);
+    if (!r2b.ok) return;
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feature/parked", "dirty-on-branch stays on the branch");
+    assert.equal(r2b.redetachedFrom, undefined, "no displaced-branch report when nothing moved");
+    rmSync(join(r1.cwd, "wip.txt"));
+
+    // ATTACHED at the repo tip (branch tip == repo HEAD) still re-detaches: left attached, the
+    // model's next commit would advance the branch instead of landing detached.
+    spawnSync("git", ["checkout", "-q", "-b", "at-tip", repoHead], { cwd: r1.cwd, env });
+    const r2c = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r2c.ok, true);
+    if (!r2c.ok) return;
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "HEAD", "detached even when already at the tip");
+    assert.equal(r2c.redetachedFrom, "at-tip");
+
+    // A DETACHED head carrying commits no ref knows is the ONLY pointer to that work — never moved.
+    writeFileSync(join(r1.cwd, "orphanable.txt"), "detached work\n");
+    spawnSync("git", ["add", "-A"], { cwd: r1.cwd, env });
+    spawnSync("git", ["commit", "-qm", "detached work"], { cwd: r1.cwd, env });
+    const detachedTip = gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim();
+    const r3 = await prepareWorktree({ repoRoot: repo, worktreesDir: wts });
+    assert.equal(r3.ok, true);
+    if (!r3.ok) return;
+    assert.equal(gitOut(r1.cwd, ["rev-parse", "HEAD"]).trim(), detachedTip, "unreachable detached commits stay put");
+    assert.equal(r3.redetachedFrom, undefined);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("findRelativeRemotes: flags ../, ./, bare relative and relative pushurl; ignores absolute/scheme/scp and remote-less repos", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-relrem-"));
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    assert.deepEqual(await findRelativeRemotes(repo), [], "no remotes → nothing flagged");
+    spawnSync("git", ["remote", "add", "origin", "../upstream.git"], { cwd: repo, env });
+    spawnSync("git", ["remote", "add", "local", "./sibling.git"], { cwd: repo, env });
+    spawnSync("git", ["remote", "add", "bare", "repos/inner.git"], { cwd: repo, env });
+    spawnSync("git", ["remote", "add", "mirror", join(base, "mirror.git")], { cwd: repo, env });
+    spawnSync("git", ["remote", "add", "hosted", "https://example.com/r.git"], { cwd: repo, env });
+    spawnSync("git", ["remote", "add", "scp", "git@example.com:r.git"], { cwd: repo, env });
+    // pushurl is the key git actually prefers for pushes — a relative one on an otherwise-absolute
+    // remote is the sneakiest variant of the footgun.
+    spawnSync("git", ["config", "remote.hosted.pushurl", "../push-mirror.git"], { cwd: repo, env });
+    const flagged = await findRelativeRemotes(repo);
+    assert.deepEqual(
+      flagged.sort(),
+      ["bare → repos/inner.git", "hosted (pushurl) → ../push-mirror.git", "local → ./sibling.git", "origin → ../upstream.git"],
+      "relative url/pushurl values flagged; absolute path, https and scp-like untouched",
+    );
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

@@ -84,13 +84,18 @@ export interface Backend {
    * NOT close POST-BIND drift — a later ceiling change or a deleted bound repo can still make a
    * once-runnable grant undeclinable; that residual is CLI-recoverable and the call-time error
    * names the escape. Omitted (claude) = every ceiling-valid grant is runnable.
+   *
+   * An ok verdict may carry a `warning`: a RUNNABLE grant with a known operational footgun (e.g.
+   * opencode: relative-path remote URLs, which break pushes from the isolation worktree). ops.ts
+   * appends it to the workspace_set confirmation so the binding admin sees it once, up front —
+   * warnings never block the bind.
    */
   validateWorkspaceGrant?(request: {
     cwd: string;
     tools: string[];
     mcpServerNames: string[];
     skills?: string[];
-  }): Promise<{ ok: true } | { ok: false; reason: string }>;
+  }): Promise<{ ok: true; warning?: string } | { ok: false; reason: string }>;
   /**
    * How the adapter delivers `attachmentsDir` files. True/omitted = via a scoped Read GRANT
    * (claude): bot.ts then withholds attachments in workspace channels whose grant lacks bare

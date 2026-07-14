@@ -865,8 +865,11 @@ export class Bot {
     if (!this.project.setClosePending(args.teamId, candidate.id)) return;
     const title = defangGroupMentions(candidate.title);
     const owner = candidate.createdByUsername || candidate.createdBy;
+    // "new commits landed", never "I pushed": the detection axis is the shared ref store
+    // (readRepoTips), which also fires on local-only and detached-HEAD commits — a push may not
+    // have happened, and the daemon must not assert repo state it hasn't verified.
     const message =
-      `✅ **${title}** looks done — I pushed a branch with new commits. ` +
+      `✅ **${title}** looks done — new commits landed in the workspace repo. ` +
       `@${owner} reply \`${CLOSE_CONFIRM_TOKEN}\` to close it, or \`${CLOSE_DISMISS_TOKEN}\` to keep it open. _[${candidate.id}]_`;
     try {
       await this.mm.createPost({ channel_id: args.channelId, root_id: args.rootId, message });

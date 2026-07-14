@@ -1588,6 +1588,10 @@ test("auto-close: a completed workspace turn proposes closure to the owner, arms
     assert.match(proposal!.message, /@marta/, "mentions the owner");
     assert.match(proposal!.message, /confirm-close/, "echoes the confirm token");
     assert.match(proposal!.message, new RegExp(task.id), "names the task");
+    // The copy must never assert a push: detection is ref-store commits, which local-only and
+    // detached-HEAD work also produce (live e2e: 3/3 local-only tasks got a false "pushed" claim).
+    assert.match(proposal!.message, /new commits landed in the workspace repo/);
+    assert.doesNotMatch(proposal!.message, /pushed/i, "no unverified push claim in the daemon's own text");
 
     // A SECOND commit-producing turn while already armed must not post a duplicate proposal.
     const before = mm.posts.length;

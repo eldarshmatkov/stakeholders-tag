@@ -83,7 +83,7 @@ export interface OpContext {
     tools: string[];
     mcpServerNames: string[];
     skills?: string[];
-  }) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  }) => Promise<{ ok: true; warning?: string } | { ok: false; reason: string }>;
   project: ProjectStore;
 }
 
@@ -109,6 +109,10 @@ export interface OpOutcome {
   detail: string;
   /** Structured payload beyond the display string — currently only read_channel's resolved target. */
   data?: unknown;
+  /** A non-blocking caution on a SUCCESSFUL op (e.g. workspace_set's relative-remote footgun).
+   * Rendered by opWarnings into the posted reply — detail alone is log-only for ok outcomes,
+   * so a warning buried there would never reach the channel. */
+  warning?: string;
 }
 
 async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
@@ -250,6 +254,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // sees at call time — so a runnable shape (e.g. Skill with omitted skills under a non-"*"
       // ceiling, which resolveWorkspace fills from the ceiling) isn't falsely rejected on a
       // raw-vs-resolved mismatch.
+      let grantWarning: string | undefined;
       if (ctx.validateWorkspaceGrant !== undefined) {
         const resolved = resolveWorkspace({ rootName, tools, mcpServers, skills }, ctx.workspaceCeiling);
         // resolveWorkspace re-validates against the same ceiling that just passed, so this is
@@ -262,6 +267,10 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         if (!runnable.ok) {
           return { op: op.op, ok: false, detail: `the active backend cannot run this grant: ${runnable.reason}` };
         }
+        // A runnable grant may still carry an operational footgun (e.g. relative remote URLs on
+        // opencode). Carried as OpOutcome.warning — opWarnings renders it into the POSTED reply;
+        // appended to detail it would be log-only and the binding admin would never see it.
+        grantWarning = runnable.warning;
       }
       ctx.workspace.set(ctx.channelId, { rootName, tools, mcpServers, skills });
       const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
@@ -269,6 +278,7 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         op: op.op,
         ok: true,
         detail: `workspace bound to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"}${skillsNote})`,
+        ...(grantWarning !== undefined ? { warning: grantWarning } : {}),
       };
     }
     case "workspace_clear": {
@@ -772,7 +782,13 @@ export async function enactOps(ops: Op[], ctx: OpContext): Promise<OpOutcome[]> 
   return outcomes;
 }
 
-/** Format rejected outcomes as warning lines for the reply. */
+/** Format rejected outcomes — plus non-blocking warnings on SUCCESSFUL ops — as warning lines for
+ * the reply. Ok-outcome details are log-only, so a caution must ride the `warning` field to ever
+ * reach the channel. */
 export function opWarnings(outcomes: OpOutcome[]): string[] {
-  return outcomes.filter((o) => !o.ok).map((o) => `⚠️ ${o.op}: ${o.detail}`);
+  const rejected = outcomes.filter((o) => !o.ok).map((o) => `⚠️ ${o.op}: ${o.detail}`);
+  const cautions = outcomes
+    .filter((o) => o.ok && o.warning !== undefined)
+    .map((o) => `⚠️ ${o.op}: ${o.warning}`);
+  return [...rejected, ...cautions];
 }

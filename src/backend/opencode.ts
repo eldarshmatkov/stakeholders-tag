@@ -71,6 +71,7 @@ import { isWriteLeftover } from "../attachments.ts";
 import { ATTACHED_FILES_HINT } from "../prompt.ts";
 import {
   buildWorkspaceConfigJson,
+  findRelativeRemotes,
   mapWorkspaceTools,
   prepareWorktree,
   runGit,
@@ -80,6 +81,7 @@ import {
 } from "./opencode-workspace.ts";
 import { errMessage } from "../log.ts";
 import type { Logger } from "../log.ts";
+import { defangGroupMentions } from "../project.ts";
 
 /** The primary agent every call runs as; defined fresh in each per-call config file. */
 export const OPENCODE_AGENT = "stakeholders-tag";
@@ -463,11 +465,28 @@ export class OpencodeBackend implements Backend {
     tools: string[];
     mcpServerNames: string[];
     skills?: string[];
-  }): Promise<{ ok: true } | { ok: false; reason: string }> {
+  }): Promise<{ ok: true; warning?: string } | { ok: false; reason: string }> {
     const mapped = mapWorkspaceTools(request);
     if (!mapped.ok) return { ok: false, reason: mapped.reason };
     const root = await validateWorkspaceRoot(request.cwd);
     if (!root.ok) return { ok: false, reason: root.reason };
+    // Relative remote URLs resolve against the isolation worktree's location, not the bound repo's,
+    // so pushes from workspace turns fail there. A warning, not a decline: read-only/no-push
+    // channels are unaffected, and the fix is the operator's one-liner (git remote set-url).
+    const relativeRemotes = await findRelativeRemotes(root.realRoot);
+    if (relativeRemotes.length > 0) {
+      // The names/URLs come from the repo's git config, which a Bash-granted worktree turn can
+      // write — this string lands in a daemon-authored channel post, so cap and defang it like
+      // every other repo/model-sourced text the daemon reposts.
+      const shown = relativeRemotes.slice(0, 3).map((r) => defangGroupMentions(r.slice(0, 120)));
+      const more = relativeRemotes.length > 3 ? ` and ${relativeRemotes.length - 3} more` : "";
+      return {
+        ok: true,
+        warning:
+          `this repo has relative-path remote URL(s) (${shown.join("; ")}${more}) — pushes from the isolated ` +
+          `worktree will fail to resolve them; switch to absolute URLs (git remote set-url) if this channel should push`,
+      };
+    }
     return { ok: true };
   }
 
@@ -548,6 +567,7 @@ export class OpencodeBackend implements Backend {
     let configJson: string;
     let runCwd: string;
     let workspaceNote = "";
+    let redetachNote = "";
     if (args.workspace !== undefined) {
       // A grant that isn't runnable here fails EVERY turn including the chat `workspace_clear` that
       // would undo it (ops enact only after a successful call). `workspace_set` runs this same check
@@ -585,7 +605,23 @@ export class OpencodeBackend implements Backend {
               .filter((k) => k !== "*")
               .join(",")}`
           : "";
+      // Base note built first — the redetach note (if any) is APPENDED below, never assigned over.
+      // A prior version assigned `workspaceNote = ...` after already setting it for the redetach
+      // case, silently discarding it from the debug log (live e2e caught this: the worktree really
+      // re-detached and the model really got the prompt note, but the log line never showed it).
       workspaceNote = `, workspace cwd=${runCwd}, tools=${Object.keys(mapped.config.toolMap).filter((t) => t !== "*").join(",") || "none"}${skillNote}`;
+      // The reuse re-detach displaced a parked branch (a prior turn's own `git checkout`). A
+      // resumed session's context still says it is ON that branch, so without this note the model
+      // edits the repo-tip tree believing it is continuing the branch — splitting the work across
+      // divergent lines with no signal to anyone. Daemon-authored, prepended to the turn's prompt.
+      if (wt.redetachedFrom !== undefined) {
+        const branch = wt.redetachedFrom.slice(0, 100);
+        redetachNote =
+          `[workspace note: the worktree was re-detached from branch "${branch}" onto the repo's current HEAD ` +
+          `before this turn. That branch and its commits are intact — run \`git checkout ${branch}\` first if you ` +
+          `are resuming work on it.]\n\n`;
+        workspaceNote += `, re-detached from ${branch}`;
+      }
     } else {
       runCwd = this.defaultCwd;
       // Strip the shared tool-less cwd on EVERY spawn, not just at construction: a Bash-granted
@@ -666,7 +702,7 @@ export class OpencodeBackend implements Backend {
       // unlinks the per-call config on a wipe failure). Serialized with all calls → TOCTOU-free.
       await this.wipeHomeIso();
       ({ stdout } = await runCli(this.bin, argv, {
-        stdinData: args.prompt,
+        stdinData: redetachNote + args.prompt,
         cwd: runCwd,
         env,
         timeoutSec: args.timeoutSec,

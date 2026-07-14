@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, realpathSync, existsSync, mkdirSync, chmodSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import {
   OPENCODE_AGENT,
   OpencodeBackend,
@@ -111,6 +112,46 @@ test("buildOpencodeEnv: a real exported XDG redirect survives the HOME pin (auth
     realXdgDataHome: "",
   });
   assert.equal(emptyValue.XDG_DATA_HOME, "/Users/bot/.local/share");
+});
+
+test("validateWorkspaceGrant: a runnable grant on a repo with a relative remote returns ok WITH the warning; absolute-only stays warning-free", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-grantwarn-"));
+  const repo = mkdtempSync(join(tmpdir(), "oc-grantrepo-"));
+  try {
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+    const run = (argv: string[]) => spawnSync("git", argv, { cwd: repo, env });
+    run(["init", "-q"]);
+    run(["config", "user.email", "t@t.co"]);
+    run(["config", "user.name", "t"]);
+    writeFileSync(join(repo, "README.md"), "hi\n");
+    run(["add", "-A"]);
+    run(["commit", "-qm", "init"]);
+
+    const backend = new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+    const request = { cwd: repo, tools: ["Read", "Bash"], mcpServerNames: [] };
+
+    const clean = await backend.validateWorkspaceGrant(request);
+    assert.equal(clean.ok, true);
+    if (clean.ok) assert.equal(clean.warning, undefined, "no remotes → no warning");
+
+    run(["remote", "add", "origin", "../up.git"]);
+    const warned = await backend.validateWorkspaceGrant(request);
+    assert.equal(warned.ok, true, "a relative remote is a warning, never a decline");
+    if (warned.ok) {
+      assert.notEqual(warned.warning, undefined, "the relative-remote footgun is reported");
+      assert.match(warned.warning ?? "", /relative-path remote URL/);
+      assert.match(warned.warning ?? "", /origin → \.\.\/up\.git/);
+    }
+
+    run(["remote", "set-url", "origin", resolve(repo, "..", "abs.git")]);
+    const fixed = await backend.validateWorkspaceGrant(request);
+    assert.equal(fixed.ok, true);
+    if (fixed.ok) assert.equal(fixed.warning, undefined, "absolute URL → warning clears");
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 test("workspaceSessionCwd: returns the isolation-worktree path (so a DATA_DIR move invalidates the session record)", () => {

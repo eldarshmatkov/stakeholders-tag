@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveModel, enactOps } from "./ops.ts";
+import { resolveModel, enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import { buildAliases } from "./config.ts";
 import { StateStore } from "./state.ts";
@@ -298,6 +298,46 @@ test("workspace_set: a ceiling-valid grant the BACKEND can't run is rejected bef
     );
     assert.equal(accepted[0].ok, true);
     assert.notEqual(ctx.workspace.get("chan1"), undefined, "a runnable grant persists");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace_set: a preflight WARNING on a runnable grant reaches the POSTED reply via opWarnings (bind not blocked)", async () => {
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+  });
+  try {
+    ctx.validateWorkspaceGrant = async () => ({
+      ok: true,
+      warning: "this repo has relative-path remote URL(s) (origin → ../up.git) — pushes from the isolated worktree will fail",
+    });
+    const outcomes = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(outcomes[0].ok, true, "a warning never blocks the bind");
+    assert.match(outcomes[0].detail, /workspace bound to "app-a"/);
+    assert.equal(outcomes[0].warning !== undefined, true, "warning rides the outcome, not the log-only detail");
+    // Delivery is what matters: ok-op details never reach the channel, opWarnings lines do —
+    // this is the exact line bot.ts appends to the posted reply.
+    const lines = opWarnings(outcomes);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^⚠️ workspace_set: this repo has relative-path remote URL/);
+    assert.notEqual(ctx.workspace.get("chan1"), undefined, "grant persisted despite the warning");
+
+    // And the no-warning path stays silent: no ⚠️ line, no warning field.
+    ctx.workspace.clear("chan1");
+    ctx.validateWorkspaceGrant = async () => ({ ok: true });
+    const clean = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(clean[0].ok, true);
+    assert.equal(clean[0].warning, undefined);
+    assert.deepEqual(opWarnings(clean), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

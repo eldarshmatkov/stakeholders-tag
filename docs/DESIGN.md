@@ -410,9 +410,20 @@ paths instead.
    spawn — so no committed-or-planted config re-enables tools and no plugin auto-executes. Tracked
    strip entries are first marked `skip-worktree`, so a repo that COMMITS `AGENTS.md`/`opencode.json`
    never shows the strip as a `deleted:` the model's own `git add -A && git commit` would stage
-   (merging that would silently remove real files). A reused worktree is advanced to the repo's
-   current HEAD whenever it is clean and strictly behind — a long-lived read-only channel keeps
-   seeing fresh code, while uncommitted model work is never clobbered. The bound root must be the
+   (merging that would silently remove real files). A CLEAN reused worktree is re-detached at the
+   repo's current HEAD whenever it is strictly behind OR a prior turn's own `git checkout` left it
+   parked on a branch — the branch ref keeps those commits reachable, and without the re-detach
+   every later turn on the repo silently answers from that branch instead of the repo tip (found
+   live: a "test count on main" question answered from an unmerged feature branch created two
+   turns earlier). Only a detached HEAD carrying commits no ref knows stays put — it is the sole
+   pointer to that work, and moving it would orphan them; uncommitted model work is likewise never
+   clobbered. When the re-detach displaces a branch, the turn's prompt gets a daemon-authored
+   `[workspace note: …]` naming it — a resumed session whose context says "I am on feature/x"
+   would otherwise silently edit the repo-tip tree, splitting the work across divergent lines. One operational footgun is surfaced as a WARNING on the `workspace_set` confirmation
+   (never a decline): a bound repo whose remote URL is a RELATIVE path (`../origin.git`) — git
+   resolves those against the process cwd, so pushes succeed from the repo itself but fail from
+   the isolation worktree (`findRelativeRemotes`; read-only channels are unaffected, hence warn
+   not block). The bound root must be the
    repo **toplevel** (a subdir root would check out — and expose — the entire repository; claude
    confines the same grant to the subdir, so subdir roots are claude-only). A second
    axis matters: opencode resolves TOOL file operations from the **`PWD` env var**, not `getcwd()`
