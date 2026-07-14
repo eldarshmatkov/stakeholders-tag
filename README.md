@@ -175,6 +175,10 @@ You need:
 - the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), installed and signed in
   with an active subscription
 
+Using the `opencode` backend instead? The Claude CLI and subscription are not needed: install the
+[opencode CLI](https://opencode.ai), authenticate once with `opencode auth login --provider openai`,
+and set `BACKEND=opencode` in `.env` — see [Backends](#backends).
+
 Then:
 
 ```bash
@@ -201,7 +205,7 @@ provisioning step. If the Claude CLI is installed somewhere outside `PATH`, set 
 | Need | What Stakeholders Tag does |
 |---|---|
 | Continue a conversation | One mention joins the thread; later replies resume the same CLI session without another mention |
-| Work with real artifacts | Downloads thread attachments and grants Claude read access only to that thread's size-capped files; images and PDFs are supported |
+| Work with real artifacts | Downloads thread attachments and grants Claude read access only to that thread's size-capped files; images and PDFs are supported (PDF support on opencode depends on the selected model — see [Backends](#backends)) |
 | Preserve decisions | Adds, lists, corrects, and removes curated channel memory through conversation |
 | Coordinate across a project | Shares ordered tasks, dependencies, stakeholder questions, and recorded decisions across all channels in a Mattermost team |
 | Reach the right owner | Routes questions using admin-defined stakeholder roles and zones of responsibility; identities are verified by the daemon |
@@ -236,8 +240,9 @@ See [SECURITY.md](SECURITY.md) and [docs/DESIGN.md](docs/DESIGN.md) for the full
 
 Backend processes are also started without `BOT_TOKEN` or variables the daemon loaded from `.env`.
 Variables already exported by the daemon's parent process remain available, so run it under a
-dedicated account with a minimal environment and keep provider/deployment secrets in `.env` rather
-than a shell profile.
+dedicated account with a minimal environment and keep unrelated provider/deployment secrets in
+`.env` rather than a shell profile. The same scrub means `.env` cannot deliver a backend's own
+credentials — see [Backends](#backends) for how the opencode backend authenticates.
 
 ## Workspaces
 
@@ -307,7 +312,9 @@ Durable state is stored under `DATA_DIR`:
 
 The backend CLIs also store resumable session transcripts on the daemon host: `claude` under
 `~/.claude/projects/`, `opencode` in its SQLite store under `~/.local/share/opencode/` (or
-`OPENCODE_DATA_DIR`). Keep `DATA_DIR` and the daemon account's home directory on storage that
+`OPENCODE_DATA_DIR`). On opencode this persistence is not optional: the CLI has no stateless
+mode, so even with sessions disabled (`SESSIONS_ENABLED=false`) every call leaves a never-resumed
+session in its store. Keep `DATA_DIR` and the daemon account's home directory on storage that
 matches your retention requirements.
 
 ## Backends
@@ -317,12 +324,31 @@ matches your retention requirements.
 | `claude` (default) | Claude Code subscription OAuth | Yes | Yes |
 | `opencode` | OpenAI OAuth (`opencode auth login --provider openai`) or any opencode-supported provider | Yes | Yes — via isolated git worktrees |
 
-The `opencode` backend expects a `provider/model` identifier (e.g. `openai/gpt-5.5`) — set
-`ALLOWED_MODELS` to matching ids. Model availability is never faked or substituted: if the
-configured backend cannot serve the request, the bot reports the error. Every tool-less opencode
-call runs as a daemon-defined agent with all tools disabled, and calls are serialized (the
-opencode CLI's shared SQLite store rejects concurrent processes). If you set `OPENCODE_DATA_DIR`,
-note it relocates `auth.json` too — log in under that same data dir.
+The `opencode` backend requires the [opencode CLI](https://opencode.ai) installed on the daemon
+host (set `OPENCODE_BIN` if it is outside `PATH`). The adapter is verified against opencode CLI
+1.17.18; other versions are untested, and the isolation and permission handling described below
+depend on version-specific CLI behavior. It also requires `git` on the daemon host: the daemon
+maintains the isolated git-repo directory that tool-less calls run in and the per-repo worktrees
+that workspace calls run in. Without git the daemon still starts (with a logged warning), but
+every opencode call is declined with an explicit error because the config isolation cannot be
+established, and every workspace bind is refused.
+
+The backend expects a `provider/model` identifier (e.g. `openai/gpt-5.5`) — set `ALLOWED_MODELS`
+to matching ids. Model availability is never faked or substituted: if the configured backend
+cannot serve the request, the bot reports the error. Attachments are delivered by attaching the
+thread's files to the message (`-f`) rather than through a scoped Read grant, so what the model
+can read depends on the model itself: images worked on every model tested, but PDFs need a
+PDF-capable model such as `openai/gpt-5.5` — `openai/gpt-5.4-mini` declines them (verified live).
+If PDF workflows matter, pick `OPENCODE_MODEL` and the `ALLOWED_MODELS` entries accordingly; an
+unsupported attachment is declined with an explicit reply, never silently dropped.
+
+Every tool-less opencode call runs as a daemon-defined agent with all tools disabled, and calls
+are serialized (the opencode CLI's shared SQLite store rejects concurrent processes). If you set
+`OPENCODE_DATA_DIR`, note it relocates `auth.json` too — log in under that same data dir.
+Credentials are supplied through `opencode auth login` (they live in opencode's `auth.json`) or a
+variable exported in the daemon's own shell — `.env`-loaded variables are scrubbed from backend
+subprocesses, so a provider API key placed in `.env` (e.g. `OPENAI_API_KEY`) never reaches the
+opencode CLI.
 
 Workspace (tool-using) channels run on opencode via **physical repo isolation**: opencode
 discovers and merges a project `opencode.json`/`.opencode/` (and auto-runs
@@ -331,9 +357,11 @@ daemon's per-call config — so each workspace call runs inside a dedicated **gi
 bound repo that is stripped of every config/plugin file and re-verified before every spawn, with
 the subprocess `HOME` and `PWD` pinned to it (a granted `Bash` tool can still `cd` out — the same
 inherent power a Bash-granted claude workspace has; the operator ceiling gates whether `Bash` is
-granted at all). A reused worktree is fast-forwarded to the repo's latest commit whenever it is
-clean and strictly behind, and commits the model makes are visible in the repo's shared ref store.
-A few grant shapes opencode cannot
+granted at all). That strip includes the bound repo's own `AGENTS.md`: repo-authored opencode
+instructions and config never apply to workspace turns — use per-channel instructions
+(`yarn admin set-channel-instructions`) for standing guidance instead. A reused worktree is
+fast-forwarded to the repo's latest commit whenever it is clean and strictly behind, and commits
+the model makes are visible in the repo's shared ref store. A few grant shapes opencode cannot
 express safely — scoped tool patterns like `Bash(git *)`, MCP servers, `Skill` without an
 explicit skills allowlist, or a root that is not a git-repo toplevel — are **declined explicitly**
 when the grant is requested (and re-checked per call), never silently narrowed; use the claude
