@@ -373,6 +373,74 @@ test("buildOpencodeArgv: files ride -f pairs at the END (a positional after -f w
 });
 
 // ---------------------------------------------------------------------------
+// Presets: agent/params/variant plumbing (see presets.ts)
+// ---------------------------------------------------------------------------
+
+test("the default agent is the built-in @chat preset name", () => {
+  assert.equal(OPENCODE_AGENT, "chat");
+});
+
+test("argv --agent always equals the config's SOLE agent key (default and preset agent alike)", () => {
+  for (const agentName of [undefined, "grok-hard"]) {
+    const argv = buildOpencodeArgv({ model: "m/x", agent: agentName });
+    const cfg = JSON.parse(buildOpencodeConfigJson({ system: "sys", agent: agentName })) as {
+      agent: Record<string, unknown>;
+    };
+    const keys = Object.keys(cfg.agent);
+    assert.equal(keys.length, 1);
+    assert.equal(valueAfter(argv, "--agent"), keys[0]);
+  }
+});
+
+test("buildOpencodeConfigJson: params spread into the agent; omitted params keep the config byte-identical", () => {
+  const withParams = JSON.parse(
+    buildOpencodeConfigJson({
+      system: "sys",
+      agent: "grok-hard",
+      params: { reasoningEffort: "high", textVerbosity: "low", temperature: 0.2, top_p: 0.9, variant: "high" },
+    }),
+  ) as { agent: Record<string, Record<string, unknown>> };
+  const agent = withParams.agent["grok-hard"];
+  assert.equal(agent.reasoningEffort, "high");
+  assert.equal(agent.textVerbosity, "low");
+  assert.equal(agent.temperature, 0.2);
+  assert.equal(agent.top_p, 0.9);
+  // variant rides the argv, never the config.
+  assert.equal(agent.variant, undefined);
+  // The tool-less guarantee is untouched by params.
+  assert.deepEqual(agent.tools, { "*": false });
+  // No agent/params args = byte-identical to an explicit default-agent, param-less call.
+  assert.equal(buildOpencodeConfigJson({ system: "sys" }), buildOpencodeConfigJson({ system: "sys", agent: OPENCODE_AGENT }));
+});
+
+test("buildOpencodeArgv: --variant added only when set, re-validated against the known levels", () => {
+  const argv = buildOpencodeArgv({ model: "m/x", variant: "xhigh" });
+  assert.equal(valueAfter(argv, "--variant"), "xhigh");
+  assert.equal(buildOpencodeArgv({ model: "m/x" }).includes("--variant"), false);
+  // An unvalidated variant like "-f" would be yargs-parsed as a flag — must throw, never spawn.
+  assert.throws(() => buildOpencodeArgv({ model: "m/x", variant: "-f" }), /not a supported level/);
+  assert.throws(() => buildOpencodeArgv({ model: "m/x", variant: "ultra" }), /not a supported level/);
+});
+
+test("both builders reject a non-normalized agent name (config key + argv value safety)", () => {
+  for (const bad of ["Grok", "has space", "star*", "-lead", ""]) {
+    assert.throws(() => buildOpencodeArgv({ model: "m/x", agent: bad }), /not a valid opencode agent name/);
+    assert.throws(() => buildOpencodeConfigJson({ system: "s", agent: bad }), /not a valid opencode agent name/);
+  }
+});
+
+test("buildOpencodeConfigJson: invalid params (hand-edited store shapes) throw instead of serializing", () => {
+  assert.throws(
+    () => buildOpencodeConfigJson({ system: "s", params: { temperature: Infinity } }),
+    /invalid call params/,
+  );
+  assert.throws(
+    () => buildOpencodeConfigJson({ system: "s", params: { reasoningEffort: "ULTRA" } as never }),
+    /invalid call params/,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Attachment enumeration
 // ---------------------------------------------------------------------------
 

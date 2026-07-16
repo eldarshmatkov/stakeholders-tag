@@ -219,7 +219,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
       : "info";
 
   const claudeModel = env.CLAUDE_MODEL ?? "claude-opus-4-8";
-  const opencodeModel = env.OPENCODE_MODEL ?? "openai/gpt-5.5";
+  const opencodeModel = env.OPENCODE_MODEL ?? "openai/gpt-5.6-terra";
   const botTimeoutSec = intOr("BOT_TIMEOUT_SEC", env.BOT_TIMEOUT_SEC, 300);
 
   return {

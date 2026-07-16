@@ -20,6 +20,8 @@ import { BackendError, SessionResumeError, sanitizeOps } from "./types.ts";
 import type { Backend, BackendReply, BackendResult, SessionSpec, WorkspaceInvocation } from "./types.ts";
 import { runCli } from "./subprocess.ts";
 import { bareToolName, listWorkspaceSkills, computeSkillOverrides, workspaceGrantsTool } from "../workspace.ts";
+import { hasAnyParam } from "../presets.ts";
+import type { CallParams } from "../presets.ts";
 import type { Logger } from "../log.ts";
 
 /** Extract {reply, ops} from the claude CLI JSON envelope (tolerates both shapes). */
@@ -194,6 +196,10 @@ export class ClaudeBackend implements Backend {
   supportsSessions = true;
   supportsAttachments = true;
   supportsWorkspaces = true;
+  /** The claude CLI has no per-call variant/reasoning/temperature knobs — preset_set rejects
+   * params on this backend and bot.ts declines an @preset carrying them; complete() below throws
+   * as the last-resort backstop (a hand-edited presets.json row must fail loudly, never spawn). */
+  supportsCallParams = false;
   /** Attachments arrive via a scoped Read GRANT, so workspace channels only get them when the
    * operator grant already includes bare Read (see Backend.attachmentsViaReadGrant). */
   attachmentsViaReadGrant = true;
@@ -218,7 +224,17 @@ export class ClaudeBackend implements Backend {
     workspace?: WorkspaceInvocation;
     session?: SessionSpec;
     attachmentsDir?: string;
+    callParams?: CallParams;
+    /** Accepted and ignored — claude has no agent concept (see Backend.complete). */
+    agentName?: string;
   }): Promise<BackendResult> {
+    // Backstop, BEFORE any spawn: bot.ts/ops.ts already gate params on supportsCallParams, so the
+    // only way here is a hand-edited presets.json — decline explicitly, never silently drop them.
+    if (hasAnyParam(args.callParams)) {
+      throw new BackendError(
+        "call params (variant/reasoning/verbosity/temperature) are not supported on the claude backend",
+      );
+    }
     // Workspace calls get a --settings JSON that (a) removes host bundled skills and (b) enforces
     // the grant's skill allowlist by turning catalog-minus-grant skills off (see claude.ts notes).
     const settingsJson =

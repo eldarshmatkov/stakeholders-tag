@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  ClaudeBackend,
   buildClaudeArgv,
   workspaceAllowedTools,
   parseClaudeEnvelope,
@@ -8,6 +12,7 @@ import {
   isSessionShapedCliError,
 } from "./claude.ts";
 import type { WorkspaceInvocation } from "./types.ts";
+import { Logger } from "../log.ts";
 
 /** Read the value that follows `flag` in an argv, or undefined if the flag is absent. */
 function valueAfter(argv: string[], flag: string): string | undefined {
@@ -208,4 +213,19 @@ test("buildClaudeArgv: a workspace WITHOUT bare Read drops the attachments grant
   const scopedRead: WorkspaceInvocation = { cwd: "/srv/app", tools: ["Read(src/**)"], mcpServerNames: [] };
   const argv2 = buildClaudeArgv({ model: "m", system: "s", workspace: scopedRead, attachmentsDir: "/data/att/r1" });
   assert.ok((valueAfter(argv2, "--allowedTools") ?? "").includes("Read(//data/att/r1/**)"));
+});
+
+test("complete(): non-empty callParams throw BEFORE any spawn (backstop for a hand-edited presets.json)", async () => {
+  // bin points at nothing runnable — the throw must happen before the CLI is ever invoked.
+  const backend = new ClaudeBackend({ bin: "/nonexistent/claude", dataDir: mkdtempSync(join(tmpdir(), "ctm-claude-")), log: new Logger("error") });
+  await assert.rejects(
+    backend.complete({ system: "s", prompt: "p", model: "m", timeoutSec: 5, callParams: { variant: "high" } }),
+    /not supported on the claude backend/,
+  );
+  // Empty params object = nothing requested; must NOT trip the backstop (it fails later on the
+  // missing bin instead, proving the guard is about substance, not presence).
+  await assert.rejects(
+    backend.complete({ system: "s", prompt: "p", model: "m", timeoutSec: 5, callParams: {} }),
+    (err: Error) => !/not supported on the claude backend/.test(err.message),
+  );
 });

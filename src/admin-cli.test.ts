@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nonEmpty, mattermostId, mmUsername, sanitizeForTerminal, collectChannelRows } from "./admin-cli.ts";
+import { nonEmpty, mattermostId, mmUsername, parseParamsArg, sanitizeForTerminal, collectChannelRows } from "./admin-cli.ts";
 import type { AdminConfig } from "./admin.ts";
 import type { MattermostClient } from "./mattermost.ts";
 import { MemoryStore } from "./memory.ts";
@@ -150,6 +150,123 @@ test("set-task-status via the real CLI: an invalid status is rejected before any
     });
     assert.equal(run.status, 1);
     assert.match(run.stderr, /status must be one of/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Named model presets (set-preset / remove-preset / list-presets)
+// ---------------------------------------------------------------------------
+
+test("parseParamsArg: '-'/empty = none; k=v pairs parse with numeric temperature/top_p", () => {
+  assert.equal(parseParamsArg(undefined), undefined);
+  assert.equal(parseParamsArg("-"), undefined);
+  assert.equal(parseParamsArg("  "), undefined);
+  assert.deepEqual(parseParamsArg("variant=high,temperature=0.2"), { variant: "high", temperature: 0.2 });
+  assert.deepEqual(parseParamsArg("top_p=1"), { top_p: 1 });
+});
+
+test("preset commands via the real CLI: bind, list, update, remove round-trip (opencode backend)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-cli-"));
+  try {
+    const run = (...cliArgs: string[]) =>
+      spawnSync(process.execPath, [ADMIN_CLI_PATH, ...cliArgs], {
+        env: {
+          ...process.env,
+          BOT_TOKEN: "",
+          DATA_DIR: dir,
+          BACKEND: "opencode",
+          ALLOWED_MODELS: "openai/gpt-5.6-terra,xai/grok-4.5",
+        },
+        encoding: "utf8",
+      });
+
+    const bound = run("set-preset", "Grok-Hard", "xai/grok-4.5", "variant=high,temperature=0.1", "grok,", "hard", "thinking");
+    assert.equal(bound.status, 0);
+    assert.match(bound.stdout, /preset "@grok-hard" bound; model: xai\/grok-4\.5; params: variant=high, temperature=0\.1/);
+
+    const list = run("list-presets");
+    assert.equal(list.status, 0);
+    assert.match(list.stdout, /@chat \(built-in\)/);
+    assert.match(list.stdout, /@grok-hard — model xai\/grok-4\.5; variant=high, temperature=0\.1 — grok, hard thinking/);
+
+    // Update MERGES: omitted params ("-") and description keep their stored values.
+    const updated = run("set-preset", "grok-hard", "openai/gpt-5.6-terra", "-");
+    assert.equal(updated.status, 0);
+    assert.match(updated.stdout, /updated; model: openai\/gpt-5\.6-terra; params: variant=high, temperature=0\.1/);
+    assert.match(
+      run("list-presets").stdout,
+      /@grok-hard — model openai\/gpt-5\.6-terra; variant=high, temperature=0\.1 — grok, hard thinking/,
+    );
+
+    const removed = run("remove-preset", "grok-hard");
+    assert.equal(removed.status, 0);
+    const missing = run("remove-preset", "grok-hard");
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /no preset named/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset commands via the real CLI: rejections — reserved/bad names, off-allowlist model, params on claude, bad params", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-cli-"));
+  try {
+    const run = (env: Record<string, string>, ...cliArgs: string[]) =>
+      spawnSync(process.execPath, [ADMIN_CLI_PATH, ...cliArgs], {
+        env: { ...process.env, BOT_TOKEN: "", DATA_DIR: dir, ...env },
+        encoding: "utf8",
+      });
+    const opencodeEnv = { BACKEND: "opencode", ALLOWED_MODELS: "openai/gpt-5.6-terra" };
+
+    const reserved = run(opencodeEnv, "set-preset", "chat", "openai/gpt-5.6-terra");
+    assert.equal(reserved.status, 1);
+    assert.match(reserved.stderr, /reserved preset name/);
+
+    const badName = run(opencodeEnv, "set-preset", "has space", "openai/gpt-5.6-terra");
+    assert.equal(badName.status, 1);
+    assert.match(badName.stderr, /not a valid preset name/);
+
+    const offList = run(opencodeEnv, "set-preset", "g", "xai/grok-9000");
+    assert.equal(offList.status, 1);
+    assert.match(offList.stderr, /not on the allowlist/);
+
+    // BACKEND pinned explicitly — the repo's .env may set BACKEND=opencode for unset vars.
+    const claudeParams = run({ BACKEND: "claude" }, "set-preset", "hard", "-", "variant=high");
+    assert.equal(claudeParams.status, 1);
+    assert.match(claudeParams.stderr, /claude backend does not support call params/);
+
+    const badParams = run(opencodeEnv, "set-preset", "g", "openai/gpt-5.6-terra", "variant=ultra");
+    assert.equal(badParams.status, 1);
+    assert.match(badParams.stderr, /invalid params/);
+
+    const substanceless = run(opencodeEnv, "set-preset", "g", "-", "-");
+    assert.equal(substanceless.status, 1);
+    assert.match(substanceless.stderr, /needs a model and\/or params/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("set-preset via the real CLI: empty numeric param value fails loudly (Number('') would be 0); '-' keeps existing fields on update", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-cli-"));
+  try {
+    const run = (...cliArgs: string[]) =>
+      spawnSync(process.execPath, [ADMIN_CLI_PATH, ...cliArgs], {
+        env: { ...process.env, BOT_TOKEN: "", DATA_DIR: dir, BACKEND: "opencode", ALLOWED_MODELS: "openai/gpt-5.6-terra,xai/grok-4.5" },
+        encoding: "utf8",
+      });
+
+    const emptyVal = run("set-preset", "fast", "openai/gpt-5.6-terra", "temperature=");
+    assert.equal(emptyVal.status, 1);
+    assert.match(emptyVal.stderr, /non-empty value/);
+
+    // Merge semantics: model-only update via "-" params keeps the stored params (and vice versa).
+    assert.equal(run("set-preset", "grok-hard", "xai/grok-4.5", "variant=high").status, 0);
+    const updated = run("set-preset", "grok-hard", "openai/gpt-5.6-terra", "-");
+    assert.equal(updated.status, 0);
+    assert.match(updated.stdout, /updated; model: openai\/gpt-5\.6-terra; params: variant=high/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

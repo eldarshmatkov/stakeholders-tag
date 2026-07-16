@@ -39,6 +39,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { BackendError } from "./types.ts";
+import { validateCallParams } from "../presets.ts";
+import type { CallParams } from "../presets.ts";
 
 /** Canonicalize a path through the OS realpath (`realpathSync.native`), which resolves symlinks AND
  * folds case on a case-insensitive filesystem — unlike the JS `realpathSync`, which preserves the
@@ -191,6 +194,28 @@ export function mapWorkspaceTools(workspace: {
 }
 
 /**
+ * Re-validate call params at the SPAWN layer and map them to agent-level config entries (this
+ * file so both config builders share one implementation without an opencode.ts import cycle).
+ * The extra validation is defense against a hand-edited presets.json reaching the builders:
+ * Infinity would JSON-serialize to null, and only enum/[0,1] values are ever emitted. The four
+ * keys are opencode agent config: temperature/top_p are first-class, reasoningEffort/textVerbosity
+ * ride the agent-level provider passthrough (agent config overrides per-model provider options).
+ * `variant` deliberately does NOT map here — it rides the argv (`--variant`), never the config.
+ * Returns {} when there is nothing to set, keeping a param-less config byte-identical to today's.
+ */
+export function callParamsAgentEntries(params: CallParams | undefined): Record<string, string | number> {
+  if (params === undefined) return {};
+  const validated = validateCallParams(params);
+  if (!validated.ok) throw new BackendError(`invalid call params: ${validated.reason}`);
+  const entries: Record<string, string | number> = {};
+  if (validated.params.temperature !== undefined) entries.temperature = validated.params.temperature;
+  if (validated.params.top_p !== undefined) entries.top_p = validated.params.top_p;
+  if (validated.params.reasoningEffort !== undefined) entries.reasoningEffort = validated.params.reasoningEffort;
+  if (validated.params.textVerbosity !== undefined) entries.textVerbosity = validated.params.textVerbosity;
+  return entries;
+}
+
+/**
  * Build the per-call OPENCODE_CONFIG for a workspace turn: the granted tools/permission, plus the
  * system prompt out-of-band and interpolation-neutralized (same as the tool-less config). Pure so
  * the granted-tools-only invariant is unit-testable. `neutralize` is injected to reuse
@@ -201,6 +226,8 @@ export function buildWorkspaceConfigJson(args: {
   system: string;
   config: OpencodeToolConfig;
   neutralize: (text: string) => string;
+  /** Validated call params for a preset turn (see presets.ts); omitted = byte-identical config. */
+  params?: CallParams;
 }): string {
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
@@ -210,9 +237,11 @@ export function buildWorkspaceConfigJson(args: {
         mode: "primary",
         prompt: args.neutralize(args.system),
         tools: args.config.toolMap,
+        ...callParamsAgentEntries(args.params),
         // AGENT-level is load-bearing: a top-level permission.skill map validates but is
         // neutralized by a system-appended trailing `skill/*/allow` rule (last match wins) —
         // verified live 1.17.18. Omitted entirely for skill-less grants (byte-identical config).
+        // Placed AFTER the params spread so no passthrough key could ever collide with it.
         ...(args.config.skillPermission !== undefined ? { permission: { skill: args.config.skillPermission } } : {}),
       },
     },

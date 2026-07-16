@@ -3,6 +3,7 @@
 // reply footers.
 
 import type { Op } from "../prompt.ts";
+import type { CallParams } from "../presets.ts";
 
 /** Structured model output before the adapter stamps the model that served it. */
 export interface BackendReply {
@@ -73,6 +74,11 @@ export interface Backend {
    * decline every one of its turns (and could no longer be chat-cleared). Adapters that support
    * workspaces but not every ceiling-valid grant refine this via validateWorkspaceGrant. */
   supportsWorkspaces: boolean;
+  /** True when the adapter honors per-call CallParams (presets.ts) — opencode maps them onto
+   * `--variant` + agent-level config passthrough. False (claude) makes ops.ts reject a preset_set
+   * carrying params and bot.ts decline an `@preset` reference whose stored row carries them; the
+   * adapter additionally throws on non-empty callParams as a backstop (hand-edited presets.json). */
+  supportsCallParams: boolean;
   /**
    * Optional adapter-specific preflight for a workspace grant about to be PERSISTED (ops.ts's
    * workspace_set). The operator ceiling says what is ALLOWED; this says whether THIS adapter can
@@ -135,6 +141,14 @@ export interface Backend {
      * adapter-specific: claude grants Read scoped to exactly this dir (backend/claude.ts); opencode
      * pushes the dir's files onto the message via `-f` with no tool (backend/opencode.ts). */
     attachmentsDir?: string;
+    /** Validated call params for THIS call (a resolved `@preset` reference — see presets.ts).
+     * Only ever set when supportsCallParams; adapters re-validate values before they touch argv
+     * or config (defense vs a hand-edited store) and claude throws on any non-empty value. */
+    callParams?: CallParams;
+    /** Agent name override for THIS call (opencode: the config agent key AND `--agent` value —
+     * a preset turn runs as its preset's name; claude ignores it, no agent concept). Must be a
+     * normalizePresetName-shaped token; adapters treat anything else as a BackendError. */
+    agentName?: string;
   }): Promise<BackendResult>;
 }
 

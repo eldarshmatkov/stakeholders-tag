@@ -47,6 +47,7 @@ public docs:
 | Channel memory (add/list/correct/remove via chat) | Per-channel memory file; LLM emits `memory_add`/`memory_remove` ops; memory injected into every prompt in that channel | ✅ parity |
 | Public-channel memory shared workspace-wide | Per-channel only | ⚠️ deviation (simplicity) |
 | Per-thread + channel-default model switching | `set_thread_model` / `set_channel_default_model` ops, validated against `ALLOWED_MODELS`; unknown model → explicit decline, no substitution | ✅ parity |
+| Named model presets (`@grok-hard` one-message switches) | Admin-gated `preset_set`/`preset_remove` ops + `yarn admin set-preset`; a LEADING `@<name>` in a message is a deterministic daemon parse (never an op) applying the preset's model/params to that one turn; params ride opencode's `--variant` + agent-config passthrough; footer names the preset | ➕ extension (see "Named model presets") |
 | Routines (NL cron schedules) | `routine_create` / `routine_set_enabled` / `routine_delete` ops → 5-field cron scheduler in-process; results posted to the channel; list via chat | ✅ parity (schedules only; no PR/channel watches) |
 | Quieting (mention-only mode; self re-engage on mention) | `quiet_mode` op per channel; mention always answers | ✅ parity |
 | First-join intro with suggested tasks | On `user_added` (bot) → reads recent channel history → posts intro; skipped when the channel already has memory or was already introduced | ✅ parity |
@@ -375,7 +376,7 @@ paths instead.
    everything else without ever prompting or hanging, and that `--json-schema` structured output
    survives a multi-turn tool-use loop.
 2. **`opencode`**: `OPENCODE_CONFIG=<per-call config> opencode run --format json --agent
-   stakeholders-tag --model openai/gpt-5.5 [--session <ses_id>] [-f <attachment>]…` with the user
+   chat --model openai/gpt-5.6-terra [--variant <level>] [--session <ses_id>] [-f <attachment>]…` with the user
    prompt on stdin, authenticated once via `opencode auth login --provider openai` (OpenAI OAuth /
    ChatGPT plan). Selected with `BACKEND=opencode`. The daemon authors a fresh config file per
    call defining a primary agent whose `prompt` is the system prompt (out-of-band — resumed
@@ -481,6 +482,49 @@ default. Children are spawned with `BOT_TOKEN` and every `.env`-sourced key scru
 environment (`src/config.ts`'s `dotenvKeys` tracks exactly which keys `.env` supplied), so a
 Bash-granted workspace can't exfiltrate operator secrets held in `.env`; variables the operator
 exported in their own shell are preserved, since the CLI needs `HOME`/`PATH`.
+
+### Named model presets (`src/presets.ts`)
+
+An admin binds a short name to a model and/or a `CallParams` bundle (`variant`, `reasoningEffort`,
+`textVerbosity` — enum-locked; `temperature`, `top_p` — finite [0,1]); anyone can then invoke it
+for a SINGLE message by starting the message with `@<name>` (optionally after the bot's own
+mention). Registry: `DATA_DIR/presets.json` (WorkspaceStore pattern — fresh read per use, atomic
+rewrite, malformed rows dropped; daemon and `yarn admin set-preset`/`remove-preset`/`list-presets`
+both write). Capped at `MAX_PRESETS` (20) with 500-char, collapse/cap/defanged descriptions —
+the same injection bounds as role descriptions, since every row renders into every system prompt's
+"Model presets" section.
+
+Trust shape, in the established tiers:
+
+- **Binding is admin-gated** (`preset_set`/`preset_remove` in ops.ts): live `getUserFresh` +
+  `system_admin` re-check of the real requester, exactly like `workspace_set`/`role_set`; the
+  stored model is the RESOLVED `ALLOWED_MODELS` id, and params are rejected outright on a backend
+  whose `Backend.supportsCallParams` is false (claude). Reserved names (`chat`, opencode's
+  built-in agents) and the bot's own username never bind. A name colliding with a real Mattermost
+  username binds with a visible warning (advisory lookup, never authorization).
+- **Referencing is a daemon parse, never an op**: `findPresetReference` (bot.ts) matches only a
+  LEADING `@<name>` token — a mid-sentence "as @grok-hard said…" can never hijack the turn — and
+  `resolvePresetForUse` re-validates the row at use time (allowlist membership, param shape,
+  backend support). Any failure patches the placeholder with an explicit `❌ @name: reason` and
+  makes ZERO backend calls — never a silent fallback to the default model (the F1 no-substitution
+  invariant). Nothing is written to thread state; the next message reverts. `@chat` is built in:
+  the configured default model, params-less — a one-message escape from a thread override.
+- **Enactment re-validates a third time at the spawn layer**: the opencode builders re-check every
+  value (an unvalidated variant like `-f` would be yargs-parsed as a flag; `Infinity`
+  JSON-serializes to `null`) and the preset name must be `normalizePresetName`-shaped because it
+  becomes BOTH the per-call config's sole agent key and the `--agent` argv value — one local
+  computes both, since drift between them would run opencode's default full-tool `build` agent.
+  `variant` rides `--variant`; `temperature`/`top_p`/`reasoningEffort`/`textVerbosity` are
+  agent-level config passthrough (agent config overrides per-model provider options — opencode
+  docs). `ClaudeBackend.complete` throws on any non-empty params as the hand-edited-store
+  backstop. The reply footer appends `· @<preset>[ · variant:<v>]` so every parameter-affected
+  turn is observable in-channel.
+
+The default opencode agent (and built-in preset name) is `chat`; a preset turn runs as its own
+agent name for that call. Resumed sessions accept per-invocation flag changes on claude (verified
+live); resuming an opencode session under a DIFFERENT `--agent` than it was created with is
+pending live verification (e2e) — the designed fallback is running preset turns stateless, since
+sessions are a cost optimization and rebuild is the designed recovery.
 
 ### Session model: thread = resumable CLI session, thread transcript = source of truth
 

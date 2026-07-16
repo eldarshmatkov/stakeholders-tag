@@ -14,6 +14,7 @@ import { AdminStore } from "./admin.ts";
 import { WorkspaceStore } from "./workspace.ts";
 import { ProjectStore } from "./project.ts";
 import { SessionStore } from "./sessions.ts";
+import { PresetStore } from "./presets.ts";
 import { pruneAttachments } from "./attachments.ts";
 import { ClaudeBackend } from "./backend/claude.ts";
 import { OpencodeBackend } from "./backend/opencode.ts";
@@ -45,13 +46,14 @@ async function main(): Promise<void> {
   const workspace = new WorkspaceStore(cfg.dataDir);
   const project = new ProjectStore(cfg.dataDir);
   const sessions = new SessionStore(cfg.dataDir);
+  const presets = new PresetStore(cfg.dataDir);
 
   const backend: Backend =
     cfg.backend === "claude"
       ? new ClaudeBackend({ bin: cfg.claudeBin, dataDir: cfg.dataDir, log })
       : new OpencodeBackend({ bin: cfg.opencodeBin, dataDir: cfg.dataDir, opencodeDataDir: cfg.opencodeDataDir, log });
 
-  const bot = new Bot({ cfg, mm, state, memory, routines, admin, workspace, project, sessions, backend, log });
+  const bot = new Bot({ cfg, mm, state, memory, routines, admin, workspace, project, sessions, presets, backend, log });
 
   // Idle-thread attachment dirs age out on the same 30-day TTL as sessions/thread state.
   const pruneAttachmentsSafely = (): void => {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hasMention, isPolicyExemptChannel, Bot } from "./bot.ts";
+import { findPresetReference, hasMention, isPolicyExemptChannel, Bot } from "./bot.ts";
 import type { MattermostClient, MmChannel, MmPost, MmUser } from "./mattermost.ts";
 import { StateStore } from "./state.ts";
 import { MemoryStore } from "./memory.ts";
@@ -13,6 +13,7 @@ import { AdminStore } from "./admin.ts";
 import { WorkspaceStore } from "./workspace.ts";
 import { ProjectStore } from "./project.ts";
 import { SessionStore } from "./sessions.ts";
+import { PresetStore } from "./presets.ts";
 import { Logger } from "./log.ts";
 import { buildAliases } from "./config.ts";
 import type { Config } from "./config.ts";
@@ -207,6 +208,9 @@ interface FakeBackendArgs {
   prompt?: string;
   session?: SessionSpec;
   attachmentsDir?: string;
+  model?: string;
+  callParams?: unknown;
+  agentName?: string;
 }
 
 function makeBot(
@@ -216,6 +220,7 @@ function makeBot(
     supportsAttachments?: boolean;
     supportsWorkspaces?: boolean;
     attachmentsViaReadGrant?: boolean;
+    supportsCallParams?: boolean;
   } = {},
 ): {
   bot: Bot;
@@ -226,6 +231,7 @@ function makeBot(
   project: ProjectStore;
   state: StateStore;
   sessions: SessionStore;
+  presets: PresetStore;
   cfg: Config;
 } {
   const me: MmUser = { id: "bot1", username: "claude" };
@@ -237,12 +243,14 @@ function makeBot(
   const workspace = new WorkspaceStore(dataDir);
   const project = new ProjectStore(dataDir);
   const sessions = new SessionStore(dataDir);
+  const presets = new PresetStore(dataDir);
   const cfg = buildTestConfig(dataDir);
   const backend: Backend & { calls: number; lastArgs?: FakeBackendArgs; allArgs: FakeBackendArgs[] } = {
     name: "fake",
     supportsSessions: opts.supportsSessions ?? false,
     supportsAttachments: opts.supportsAttachments ?? false,
     supportsWorkspaces: opts.supportsWorkspaces ?? true,
+    supportsCallParams: opts.supportsCallParams ?? false,
     attachmentsViaReadGrant: opts.attachmentsViaReadGrant,
     defaultCwd: opts.supportsSessions === true ? "/fake/claude-cwd" : undefined,
     calls: 0,
@@ -264,10 +272,11 @@ function makeBot(
     workspace,
     project,
     sessions,
+    presets,
     backend,
     log: new Logger("error"),
   });
-  return { bot, mm, backend, admin, workspace, project, state, sessions, cfg };
+  return { bot, mm, backend, admin, workspace, project, state, sessions, presets, cfg };
 }
 
 interface BotInternals {
@@ -1883,6 +1892,214 @@ test("close sweep: one reminder after the window, then disarm after the TTL", as
     await bot.sweepQuestionNudges(Date.now() + 49 * 60 * 60_000);
     assert.equal(project.hasClosePendingForThread("root1"), false, "disarmed after the TTL");
     assert.equal(project.getTask("team1", task.id)?.status, "todo", "TTL disarm NEVER auto-closes");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// @preset references (named model presets — presets.ts)
+// ---------------------------------------------------------------------------
+
+test("findPresetReference: leading position only, case-folded, punctuation-tolerant, bot-name excluded", () => {
+  const names = ["grok-hard", "grok-ins"];
+  assert.equal(findPresetReference("@grok-hard review this", names, "claude"), "grok-hard");
+  assert.equal(findPresetReference("  @Grok-Hard, what do you think?", names, "claude"), "grok-hard");
+  // Mid-sentence quotes must never hijack the turn.
+  assert.equal(findPresetReference("please use @grok-hard for this", names, "claude"), undefined);
+  assert.equal(findPresetReference("as @grok-ins said earlier", names, "claude"), undefined);
+  // One leading bot mention may precede the reference; the bot mention alone is not a preset.
+  assert.equal(findPresetReference("@claude @grok-hard review this", names, "claude"), "grok-hard");
+  assert.equal(findPresetReference("@claude review this", names, "claude"), undefined);
+  // Built-in @chat needs no registry entry; unknown names never match.
+  assert.equal(findPresetReference("@chat plain default please", [], "claude"), "chat");
+  assert.equal(findPresetReference("@grok-hard hi", [], "claude"), undefined);
+  // A preset named like the bot is excluded — @bot keeps meaning "address the bot".
+  assert.equal(findPresetReference("@claude hi", ["claude"], "claude"), undefined);
+  assert.equal(findPresetReference("", names, "claude"), undefined);
+  // Trailing periods must strip like the other punctuation ("." is also legal INSIDE a bot
+  // username, so the name capture is lazy — a greedy one absorbed the period and silently missed).
+  assert.equal(findPresetReference("@grok-hard. review this", names, "claude"), "grok-hard");
+  assert.equal(findPresetReference("@grok-hard... go", names, "claude"), "grok-hard");
+  assert.equal(findPresetReference("@claude. @grok-hard go", names, "claude"), "grok-hard");
+  assert.equal(findPresetReference("@bot.name @grok-hard go", names, "bot.name"), "grok-hard");
+});
+
+test("@preset one-off: backend gets preset model+params+agentName; footer names it; next turn reverts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, presets, state } = makeBot(dir, { supportsCallParams: true });
+    presets.set("grok-hard", { model: "claude-sonnet-5", params: { variant: "high" } });
+    mm.channels.set("dm1", { id: "dm1", type: "D", name: "dm", display_name: "DM", team_id: "" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u1", channel_id: "dm1", message: "@grok-hard review this" }),
+    );
+    assert.equal(backend.calls, 1);
+    assert.equal(backend.lastArgs?.model, "claude-sonnet-5");
+    assert.deepEqual(backend.lastArgs?.callParams, { variant: "high" });
+    assert.equal(backend.lastArgs?.agentName, "grok-hard");
+    const reply = mm.posts[mm.posts.length - 1];
+    assert.match(reply.message, /· @grok-hard · variant:high · fake_/);
+    // One message only: no thread-state write.
+    assert.equal(state.getThread("p1").model, undefined);
+
+    // Next turn in the same thread reverts to the default model, params-less, default agent.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p2", user_id: "u1", channel_id: "dm1", root_id: "p1", message: "and without the preset?" }),
+    );
+    assert.equal(backend.calls, 2);
+    assert.equal(backend.lastArgs?.model, "claude-haiku-4-5-20251001");
+    assert.equal(backend.lastArgs?.callParams, undefined);
+    assert.equal(backend.lastArgs?.agentName, undefined);
+    const reply2 = mm.posts[mm.posts.length - 1];
+    assert.doesNotMatch(reply2.message, /@grok-hard/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@preset one-off: the system prompt carries the Model presets section", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, presets } = makeBot(dir, { supportsCallParams: true });
+    presets.set("grok-ins", { model: "claude-sonnet-5", description: "instant mode" });
+    mm.channels.set("dm1", { id: "dm1", type: "D", name: "dm", display_name: "DM", team_id: "" });
+    await bot.init();
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u1", channel_id: "dm1", message: "what presets exist?" }),
+    );
+    assert.match(backend.lastArgs?.system ?? "", /## Model presets/);
+    assert.match(backend.lastArgs?.system ?? "", /@grok-ins — model claude-sonnet-5 — instant mode/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@preset declines: off-allowlist model / params on a non-param backend -> ❌ patch, ZERO backend calls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    // supportsCallParams defaults to false here — the params decline path.
+    const { bot, mm, backend, presets } = makeBot(dir);
+    presets.set("gone", { model: "xai/grok-9000" }); // not on the allowlist anymore
+    presets.set("hard", { params: { variant: "high" } }); // params on a non-param backend
+    mm.channels.set("dm1", { id: "dm1", type: "D", name: "dm", display_name: "DM", team_id: "" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u1", channel_id: "dm1", message: "@gone hi" }),
+    );
+    assert.equal(backend.calls, 0);
+    const patched1 = mm.posts[mm.posts.length - 1];
+    assert.match(patched1.message, /^❌ @gone: /);
+    assert.match(patched1.message, /not on the current allowlist/);
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p2", user_id: "u1", channel_id: "dm1", message: "@hard hi" }),
+    );
+    assert.equal(backend.calls, 0);
+    const patched2 = mm.posts[mm.posts.length - 1];
+    assert.match(patched2.message, /^❌ @hard: /);
+    assert.match(patched2.message, /does not support/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@chat built-in: one-message escape back to the default model over a thread override", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, state } = makeBot(dir);
+    mm.channels.set("dm1", { id: "dm1", type: "D", name: "dm", display_name: "DM", team_id: "" });
+    await bot.init();
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u1", channel_id: "dm1", message: "hello" }),
+    );
+    state.setThreadModel("p1", "claude-sonnet-5");
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p2", user_id: "u1", channel_id: "dm1", root_id: "p1", message: "@chat answer plainly" }),
+    );
+    assert.equal(backend.lastArgs?.model, "claude-haiku-4-5-20251001");
+    // The override itself is untouched — the NEXT turn uses it again.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p3", user_id: "u1", channel_id: "dm1", root_id: "p1", message: "and now?" }),
+    );
+    assert.equal(backend.lastArgs?.model, "claude-sonnet-5");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@preset + read_channel: the follow-up call ALSO carries the preset's model/params/agentName", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, presets } = makeBot(dir, { supportsCallParams: true });
+    presets.set("grok-hard", { model: "claude-sonnet-5", params: { variant: "high" } });
+    mm.channels.set("chanO", { id: "chanO", type: "O", name: "general", display_name: "General", team_id: "team1" });
+    mm.channels.set("chan2", { id: "chan2", type: "O", name: "eng-updates", display_name: "Eng Updates", team_id: "team1" });
+    mm.channelMembers.set("chan2", new Set(["user1"]));
+    mm.posts.push({ id: "other1", create_at: 1, user_id: "user2", channel_id: "chan2", root_id: "", message: "deploy window is Friday 5pm", type: "" });
+    await bot.init();
+
+    let call = 0;
+    const original = backend.complete.bind(backend);
+    backend.complete = async (args) => {
+      call++;
+      await original(args); // keep allArgs/lastArgs recording
+      if (call === 1) {
+        return { reply: "checking", ops: [{ op: "read_channel", channel: "eng-updates" }], modelUsed: "claude-sonnet-5" };
+      }
+      return { reply: "the deploy window is Friday 5pm", ops: [], modelUsed: "claude-sonnet-5" };
+    };
+
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "user1", channel_id: "chanO", message: "@claude @grok-hard what's the deploy window?" }),
+    );
+    assert.equal(call, 2, "expected the one-hop follow-up");
+    // The follow-up IS the turn's real answer — the footer names the preset, so the call must
+    // actually run under it (a dropped pass-through here would be a silent substitution).
+    const followUpArgs = backend.allArgs.at(-1);
+    assert.equal(followUpArgs?.model, "claude-sonnet-5");
+    assert.deepEqual(followUpArgs?.callParams, { variant: "high" });
+    assert.equal(followUpArgs?.agentName, "grok-hard");
+    assert.match(mm.posts.at(-1)?.message ?? "", /· @grok-hard · variant:high · fake_/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@preset decline in session mode queues the ❌ patch for replay into the next delta", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctm-bot-"));
+  try {
+    const { bot, mm, backend, presets, sessions } = makeBot(dir, { supportsSessions: true });
+    mm.channels.set("dm1", { id: "dm1", type: "D", name: "dm", display_name: "DM", team_id: "" });
+    backend.complete = async (args) => {
+      backend.calls++;
+      backend.lastArgs = args;
+      backend.allArgs.push(args);
+      return { reply: "ok", ops: [], modelUsed: "claude-haiku-4-5-20251001", sessionId: "ses_test1" };
+    };
+    await bot.init();
+
+    // Turn 1 establishes a session record for the thread.
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p1", user_id: "u1", channel_id: "dm1", message: "hello" }),
+    );
+    assert.equal(sessions.get("p1")?.sessionId, "ses_test1");
+
+    // Turn 2: a declined preset reference — the ❌ patch is bot-authored, so without the replay
+    // mark the resumed session would see the REQUEST but never the decline, and answer it later
+    // on the default model (silently overriding the decline).
+    presets.set("gone", { model: "xai/not-allowed" });
+    await (bot as unknown as BotInternals).handlePosted(
+      postedEvent({ id: "p2", user_id: "u1", channel_id: "dm1", root_id: "p1", message: "@gone hi" }),
+    );
+    assert.equal(backend.calls, 1, "decline makes no backend call");
+    const record = sessions.get("p1");
+    assert.equal(record?.pendingReplay?.length, 1, "the patched placeholder is queued for replay");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

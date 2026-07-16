@@ -26,8 +26,10 @@ import {
   formatTranscript,
   appendExternalChannelContext,
 } from "./prompt.ts";
-import { enactOps, opWarnings } from "./ops.ts";
+import { enactOps, opWarnings, resolveModel } from "./ops.ts";
 import type { OpContext, OpOutcome } from "./ops.ts";
+import { BUILTIN_PRESET_NAME, resolvePresetForUse } from "./presets.ts";
+import type { CallParams, PresetStore, ResolvedPreset } from "./presets.ts";
 import type { WorkspaceStore, WorkspaceCeiling, WorkspaceConfig } from "./workspace.ts";
 import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
 import type { ProjectStore, Question, Task } from "./project.ts";
@@ -76,6 +78,37 @@ export function hasMention(message: string, username: string): boolean {
   return re.test(message);
 }
 
+/** One whitespace-delimited `@name` token (trailing sentence punctuation tolerated, like
+ * hasMention); loose enough to also match a bot username carrying dots. Lowercased name or
+ * undefined. The name capture is LAZY: "." is in both the name class (dotted bot usernames) and
+ * the punctuation tail, and a greedy capture would absorb a trailing period into the name —
+ * "@grok-hard." captured "grok-hard.", silently missing the registry (adversarial review). Lazy +
+ * the $ anchor keeps interior dots ("@john.doe" → "john.doe") while trailing ones strip. */
+function leadingAtToken(token: string | undefined): string | undefined {
+  if (token === undefined) return undefined;
+  const m = /^@([A-Za-z0-9][A-Za-z0-9._-]*?)[.,:;!?]*$/.exec(token);
+  return m === null ? undefined : m[1].toLowerCase();
+}
+
+/**
+ * Detect a `@<preset>` reference in a triggering message (pure, exported for tests). Position is
+ * the authorization: only the START of the message — optionally after ONE leading mention of the
+ * bot itself ("@bot @grok-hard …") — counts. A mid-sentence "as @grok-hard suggested…" must never
+ * hijack the turn's model: transcripts quote people, and a reference anywhere would let any
+ * quoted text flip models. Case-insensitive; candidates are the live registry ∪ the built-in
+ * @chat, minus the bot's own username (a leading @bot alone keeps meaning "address the bot").
+ * Returns the (registry-cased, already-normalized) name or undefined.
+ */
+export function findPresetReference(message: string, presetNames: string[], botUsername: string): string | undefined {
+  const bot = botUsername.toLowerCase();
+  const candidates = new Set([BUILTIN_PRESET_NAME, ...presetNames.map((n) => n.toLowerCase())]);
+  candidates.delete(bot);
+  const tokens = message.trim().split(/\s+/);
+  let name = leadingAtToken(tokens[0]);
+  if (name === bot) name = leadingAtToken(tokens[1]);
+  return name !== undefined && candidates.has(name) ? name : undefined;
+}
+
 export interface BotDeps {
   cfg: Config;
   mm: MattermostClient;
@@ -86,6 +119,7 @@ export interface BotDeps {
   workspace: WorkspaceStore;
   project: ProjectStore;
   sessions: SessionStore;
+  presets: PresetStore;
   backend: Backend;
   log: Logger;
 }
@@ -127,6 +161,7 @@ export class Bot {
   private workspace: WorkspaceStore;
   private project: ProjectStore;
   private sessions: SessionStore;
+  private presets: PresetStore;
   private backend: Backend;
   private log: Logger;
   private me: MmUser | null;
@@ -158,6 +193,7 @@ export class Bot {
     this.workspace = deps.workspace;
     this.project = deps.project;
     this.sessions = deps.sessions;
+    this.presets = deps.presets;
     this.backend = deps.backend;
     this.log = deps.log;
     this.me = null;
@@ -173,8 +209,12 @@ export class Bot {
     return this.me;
   }
 
-  private footer(modelUsed: string): string {
-    return `\n\n---\n_🤖 ${modelUsed} · ${this.backend.name}_`;
+  /** Transparency footer: always the model that ACTUALLY served, plus — on a preset turn — the
+   * preset name and any variant, so every parameter-affected reply is observable in-channel. */
+  private footer(modelUsed: string, presetName?: string, variant?: string): string {
+    const presetNote = presetName !== undefined ? ` · @${presetName}` : "";
+    const variantNote = variant !== undefined ? ` · variant:${variant}` : "";
+    return `\n\n---\n_🤖 ${modelUsed}${presetNote}${variantNote} · ${this.backend.name}_`;
   }
 
   /**
@@ -201,6 +241,9 @@ export class Bot {
       backendSupportsWorkspaces: this.backend.supportsWorkspaces,
       validateWorkspaceGrant: this.backend.validateWorkspaceGrant?.bind(this.backend),
       project: this.project,
+      presets: this.presets,
+      backendSupportsCallParams: this.backend.supportsCallParams,
+      botUsername: this.me?.username ?? "",
     };
   }
 
@@ -534,6 +577,12 @@ export class Bot {
     prefix?: string;
     /** Opt into per-thread CLI session resume (respond() only; intros/routines stay stateless). */
     useSession?: boolean;
+    /** Validated call params for a `@preset` turn (see presets.ts) — this turn only. */
+    callParams?: CallParams;
+    /** Backend agent-name override for a `@preset` turn (opencode runs the call as this agent). */
+    agentName?: string;
+    /** The resolved preset's name, for the transparency footer. */
+    presetName?: string;
     /**
      * `workspace` is deliver()'s OWN per-turn snapshot (ceiling + stored + resolved), handed down
      * so the build and the backend call can never disagree: re-resolving inside build() (which
@@ -622,6 +671,8 @@ export class Bot {
           workspace: resolvedWorkspace,
           session,
           attachmentsDir: built.attachmentsDir,
+          callParams: args.callParams,
+          agentName: args.agentName,
         });
       let result: BackendResult;
       try {
@@ -700,6 +751,7 @@ export class Bot {
           externalTranscript,
           enactedNotes,
         );
+        // The follow-up is the same turn's REAL answer, so a preset's params/agent apply to it too.
         const followUp = await this.backend.complete({
           system: followUpBase.system,
           prompt: followUpPrompt,
@@ -707,6 +759,8 @@ export class Bot {
           timeoutSec,
           workspace: resolvedWorkspace,
           attachmentsDir: followUpBase.attachmentsDir,
+          callParams: args.callParams,
+          agentName: args.agentName,
         });
         const followUpOps = followUp.ops.filter(
           (o) => o.op !== "read_channel" && !alreadyEnacted.has(JSON.stringify(o)),
@@ -732,7 +786,7 @@ export class Bot {
         finalResult.reply.trim() +
         (warnings.length > 0 ? "\n\n" + warnings.join("\n") : "") +
         this.waitingBlock(args.teamId, args.rootId) +
-        this.footer(finalResult.modelUsed);
+        this.footer(finalResult.modelUsed, args.presetName, args.callParams?.variant);
       const delivered = await args.sink(message);
       // A read_channel turn's REAL answer came from the stateless follow-up, so the session's own
       // assistant turn is only the pre-fetch "checking…" reply. Queue the delivered post for
@@ -952,8 +1006,42 @@ export class Bot {
       message: PLACEHOLDER,
     });
 
-    // Model: thread override -> channel default -> global default.
-    const model = threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
+    // Leading `@preset` reference (presets.ts): a deterministic daemon parse of the triggering
+    // post — never a model-emitted op — resolved against the live registry BEFORE model
+    // resolution. One message only: nothing is written to thread state, so the next turn reverts.
+    let preset: ResolvedPreset | undefined;
+    const presetRef = findPresetReference(post.message ?? "", this.presets.names(), me.username);
+    if (presetRef !== undefined) {
+      const resolution = resolvePresetForUse(presetRef, this.presets.get(presetRef), {
+        defaultModel: this.cfg.defaultModel,
+        resolveModel: (m) => resolveModel(m, this.cfg.allowedModels, this.cfg.modelAliases),
+        backendSupportsCallParams: this.backend.supportsCallParams,
+      });
+      if (!resolution.ok) {
+        // The user asked for a SPECIFIC configuration — declining beats silently answering with
+        // the default (a hidden substitution, F1). Zero backend calls on this path.
+        await this.mm
+          .patchPost(placeholder.id, `❌ @${presetRef}: ${resolution.reason}`)
+          .catch((err) => this.log.error("failed to patch preset decline", err));
+        // Session bookkeeping (adversarial review): the declined REQUEST enters the next delta
+        // (it's a user post past the watermark) but the daemon's ❌ patch would not (bot posts are
+        // excluded) — a resumed session would see an unanswered request and answer it on the
+        // default model, silently overriding the decline. Queue the patched placeholder for
+        // replay; no-ops when the thread has no session record. Best-effort like markReplay's
+        // other call site — the decline IS delivered at this point.
+        try {
+          this.sessions.markReplay(rootId, [placeholder.id]);
+        } catch (err) {
+          this.log.warn(`thread ${rootId}: failed to queue preset-decline replay — the session will lag the thread`, err);
+        }
+        return;
+      }
+      preset = resolution.preset;
+    }
+
+    // Model: preset one-off -> thread override -> channel default -> global default.
+    const model =
+      preset?.model ?? threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
 
     // ONE fresh-download budget for the whole turn: build() can run up to three times (initial,
     // resume-error rebuild, read_channel follow-up), and a per-call counter would multiply the
@@ -968,6 +1056,9 @@ export class Bot {
       model,
       errorLead: "I couldn't finish this",
       useSession: true,
+      callParams: preset?.params,
+      agentName: preset?.name,
+      presetName: preset?.name,
       sink: (message) => this.mm.patchPost(placeholder.id, message),
       build: async (mode, since, workspace) => {
         const useDelta = mode === "delta" && since !== undefined;
@@ -1038,6 +1129,11 @@ export class Bot {
           modelAliases: this.cfg.modelAliases,
           globalInstructions: admin.globalInstructions,
           channelInstructions: admin.channelInstructions[channel.id],
+          presets: {
+            bound: this.presets.list(),
+            defaultModel: this.cfg.defaultModel,
+            backendSupportsCallParams: this.backend.supportsCallParams,
+          },
           ...this.workspacePromptContext(workspace),
           ...this.projectPromptContext(channel.team_id, rootId),
         });

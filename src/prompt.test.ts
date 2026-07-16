@@ -69,7 +69,7 @@ test("formatTranscript: unresolved user falls back to unknown-user", () => {
   assert.equal(out, "[@unknown-user]: boo");
 });
 
-test("RESPONSE_SCHEMA: requires reply, ops covers all 18 op kinds", () => {
+test("RESPONSE_SCHEMA: requires reply, ops covers all 20 op kinds", () => {
   assert.deepEqual(RESPONSE_SCHEMA.required, ["reply"]);
   const props = RESPONSE_SCHEMA.properties as Record<string, { items?: { anyOf?: unknown[] } }>;
   const kinds = (props.ops.items?.anyOf ?? []).map(
@@ -79,6 +79,8 @@ test("RESPONSE_SCHEMA: requires reply, ops covers all 18 op kinds", () => {
     "ask_stakeholders",
     "memory_add",
     "memory_remove",
+    "preset_remove",
+    "preset_set",
     "questions_override",
     "quiet_mode",
     "read_channel",
@@ -364,4 +366,65 @@ test("buildUserPrompt/buildSessionDeltaPrompt: the Read-tool hint appears exactl
   assert.ok(delta.includes("[@u]: new msg"));
   assert.ok(delta.includes(ATTACHMENTS_HINT));
   assert.doesNotMatch(delta, /Thread transcript, oldest first/, "delta prompt never claims to be the full transcript");
+});
+
+// ---------------------------------------------------------------------------
+// Model presets section (presets.ts feature)
+// ---------------------------------------------------------------------------
+
+test("buildSystemPrompt: no presets arg -> no Model presets section (intros/routines stay byte-identical)", () => {
+  const system = buildSystemPrompt(BASE_PROMPT_ARGS);
+  assert.doesNotMatch(system, /## Model presets/);
+});
+
+test("buildSystemPrompt: presets section lists the built-in @chat, bound rows sorted, descriptions clipped in", () => {
+  const system = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    presets: {
+      bound: {
+        "grok-ins": { model: "xai/grok-4.5", params: { variant: "minimal" } },
+        "grok-hard": { model: "xai/grok-4.5", params: { variant: "high" }, description: "grok, hard thinking" },
+      },
+      defaultModel: "openai/gpt-5.6-terra",
+      backendSupportsCallParams: true,
+    },
+  });
+  assert.match(system, /## Model presets/);
+  assert.match(system, /@chat \(built-in\) — the default model \(openai\/gpt-5\.6-terra\)/);
+  assert.match(system, /- @grok-hard — model xai\/grok-4\.5; variant=high — grok, hard thinking/);
+  assert.match(system, /- @grok-ins — model xai\/grok-4\.5; variant=minimal/);
+  assert.ok(system.indexOf("@grok-hard") < system.indexOf("@grok-ins"), "rows sorted by name");
+  assert.doesNotMatch(system, /does NOT support call params/);
+});
+
+test("buildSystemPrompt: empty registry renders the built-in line + hint; non-param backend adds the warning", () => {
+  const system = buildSystemPrompt({
+    ...BASE_PROMPT_ARGS,
+    presets: { bound: {}, defaultModel: "claude-opus-4-8", backendSupportsCallParams: false },
+  });
+  assert.match(system, /no other presets bound yet/);
+  assert.match(system, /does NOT support call params/);
+});
+
+test("RESPONSE_SCHEMA: preset_set/preset_remove present, params sub-schema enum-locked and closed", () => {
+  interface SchemaNode {
+    const?: unknown;
+    enum?: unknown[];
+    maximum?: number;
+    additionalProperties?: boolean;
+    required?: string[];
+    properties?: Record<string, SchemaNode>;
+  }
+  const ops = (RESPONSE_SCHEMA as { properties: { ops: { items: { anyOf: SchemaNode[] } } } }).properties.ops.items
+    .anyOf;
+  const presetSet = ops.find((s) => s.properties?.op?.const === "preset_set");
+  const presetRemove = ops.find((s) => s.properties?.op?.const === "preset_remove");
+  assert.ok(presetSet !== undefined && presetRemove !== undefined);
+  assert.deepEqual(presetSet.required, ["op", "name"]);
+  const params = presetSet.properties?.params;
+  assert.ok(params !== undefined);
+  assert.equal(params.additionalProperties, false);
+  assert.deepEqual(params.properties?.variant?.enum, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(params.properties?.textVerbosity?.enum, ["low", "medium", "high"]);
+  assert.equal(params.properties?.temperature?.maximum, 1);
 });

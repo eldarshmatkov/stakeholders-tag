@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import {
   mapWorkspaceTools,
   buildWorkspaceConfigJson,
+  callParamsAgentEntries,
   findRelativeRemotes,
   prepareWorktree,
   protectTrackedStripEntries,
@@ -158,6 +159,39 @@ test("buildWorkspaceConfigJson: granted tools + neutralized prompt, no extra too
   // A skill-less grant must not emit an agent-level permission block at all (byte-shape guard:
   // the pre-skills config stays identical, and no accidental default ever rides along).
   assert.equal(cfg.agent["stakeholders-tag"].permission, undefined);
+});
+
+test("callParamsAgentEntries: validated per-key spread; variant excluded; invalid values throw", () => {
+  assert.deepEqual(callParamsAgentEntries(undefined), {});
+  assert.deepEqual(callParamsAgentEntries({}), {});
+  assert.deepEqual(
+    callParamsAgentEntries({ variant: "high", reasoningEffort: "xhigh", textVerbosity: "low", temperature: 0, top_p: 1 }),
+    { temperature: 0, top_p: 1, reasoningEffort: "xhigh", textVerbosity: "low" },
+  );
+  assert.throws(() => callParamsAgentEntries({ temperature: Infinity }), /invalid call params/);
+  assert.throws(() => callParamsAgentEntries({ reasoningEffort: "ultra" } as never), /invalid call params/);
+});
+
+test("buildWorkspaceConfigJson: params spread into the agent; skill permission map + key order untouched", () => {
+  const mapped = mapWorkspaceTools({ tools: ["Read", "Skill"], skills: ["alpha-report"] });
+  assert.equal(mapped.ok, true);
+  if (!mapped.ok) return;
+  const withParams = buildWorkspaceConfigJson({
+    agent: "grok-hard",
+    system: "sys",
+    config: mapped.config,
+    neutralize: (s) => s,
+    params: { reasoningEffort: "high", temperature: 0.1 },
+  });
+  const cfg = JSON.parse(withParams);
+  assert.equal(cfg.agent["grok-hard"].reasoningEffort, "high");
+  assert.equal(cfg.agent["grok-hard"].temperature, 0.1);
+  // The '*'-first skill rule map (pinned invariant) is unchanged by the params spread.
+  assert.deepEqual(cfg.agent["grok-hard"].permission, { skill: { "*": "deny", "alpha-report": "allow" } });
+  assert.deepEqual(Object.keys(cfg.agent["grok-hard"].permission.skill), ["*", "alpha-report"]);
+  // Omitted params = byte-identical config (the pre-preset shape).
+  const base = { agent: "grok-hard", system: "sys", config: mapped.config, neutralize: (s: string) => s };
+  assert.equal(buildWorkspaceConfigJson(base), buildWorkspaceConfigJson({ ...base, params: undefined }));
 });
 
 test("buildWorkspaceConfigJson: the skills allowlist lands at AGENT level with the '*' deny first", () => {

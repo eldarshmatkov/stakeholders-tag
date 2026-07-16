@@ -32,6 +32,16 @@ import {
   MAX_ACTIVE_TASKS,
   MAX_ROLE_DESCRIPTION_CHARS,
 } from "./project.ts";
+import type { CallParams, PresetStore, StoredPreset } from "./presets.ts";
+import {
+  MAX_PRESETS,
+  MAX_PRESET_DESCRIPTION_CHARS,
+  RESERVED_PRESET_NAMES,
+  describeCallParams,
+  hasAnyParam,
+  normalizePresetName,
+  validateCallParams,
+} from "./presets.ts";
 
 /** Resolve a model name or alias to an allowed model id, or null if not allowed. */
 export function resolveModel(
@@ -85,6 +95,14 @@ export interface OpContext {
     skills?: string[];
   }) => Promise<{ ok: true; warning?: string } | { ok: false; reason: string }>;
   project: ProjectStore;
+  /** Named model presets (presets.ts) — preset_set/preset_remove write here, admin-gated. */
+  presets: PresetStore;
+  /** Whether the active backend honors CallParams; false rejects a params-carrying preset_set
+   * up front so the store never holds params no call could use. */
+  backendSupportsCallParams: boolean;
+  /** The bot's own username — a preset may not shadow it (a leading @bot mention must keep
+   * meaning "address the bot", never "invoke a preset"). */
+  botUsername: string;
 }
 
 /**
@@ -157,6 +175,120 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       }
       ctx.state.setChannelDefaultModel(ctx.channelId, model);
       return { op: op.op, ok: true, detail: `channel default model set to ${model}` };
+    }
+    case "preset_set":
+    case "preset_remove": {
+      if (typeof op.name !== "string" || op.name.trim() === "") {
+        return { op: op.op, ok: false, detail: "preset name must be a non-empty string" };
+      }
+      const name = normalizePresetName(op.name);
+      if (name === null) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `"${op.name}" is not a valid preset name (1-32 chars: lowercase letters/digits/_/-, starting with a letter or digit)`,
+        };
+      }
+      // Reserved names can never be bound, so there is nothing legitimate to remove either.
+      if (RESERVED_PRESET_NAMES.includes(name)) {
+        return { op: op.op, ok: false, detail: `"${name}" is a reserved preset name (${RESERVED_PRESET_NAMES.join(", ")})` };
+      }
+      // Same live admin gate as workspace_set/role_set: the REAL requester's fresh roles, never
+      // model JSON; requesterId "" (routines/intros) fails closed.
+      const requester = await ctx.mm.getUserFresh(ctx.requesterId).catch(() => null);
+      if (requester === null || !isSystemAdmin(requester)) {
+        return { op: op.op, ok: false, detail: "only a Mattermost system admin can manage model presets" };
+      }
+      if (op.op === "preset_remove") {
+        const removed = ctx.presets.remove(name);
+        return removed
+          ? { op: op.op, ok: true, detail: `removed preset "@${name}"` }
+          : { op: op.op, ok: false, detail: `no preset named "@${name}"` };
+      }
+      // A preset shadowing the bot's own username would make a leading @bot mention ambiguous
+      // (address the bot vs invoke a preset) — findPresetReference excludes it defensively, but
+      // reject the binding here so the registry never holds a dead name.
+      if (name === ctx.botUsername.toLowerCase()) {
+        return { op: op.op, ok: false, detail: `"@${name}" is the bot's own name — choose a different preset name` };
+      }
+      if (op.model !== undefined && typeof op.model !== "string") {
+        return { op: op.op, ok: false, detail: "model must be a string when present" };
+      }
+      if (op.description !== undefined && typeof op.description !== "string") {
+        return { op: op.op, ok: false, detail: "description must be a string when present" };
+      }
+      // Store the RESOLVED allowlist id, never the raw alias — the row is re-checked against the
+      // live allowlist on every use, and a stored alias would silently re-resolve differently.
+      let model: string | undefined;
+      if (op.model !== undefined) {
+        const resolved = resolveModel(op.model, ctx.allowedModels, ctx.modelAliases);
+        if (resolved === null) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `model "${op.model}" is not on the allowlist (${ctx.allowedModels.join(", ")})`,
+          };
+        }
+        model = resolved;
+      }
+      let params: CallParams | undefined;
+      if (op.params !== undefined) {
+        const validated = validateCallParams(op.params);
+        if (!validated.ok) {
+          return { op: op.op, ok: false, detail: `invalid params: ${validated.reason}` };
+        }
+        if (hasAnyParam(validated.params)) {
+          if (!ctx.backendSupportsCallParams) {
+            return {
+              op: op.op,
+              ok: false,
+              detail: "the active backend does not support call params — bind a model-only preset instead",
+            };
+          }
+          params = validated.params;
+        }
+      }
+      // Same neutralization as role descriptions: this text renders into every system prompt and
+      // the CLI listing — collapse whitespace, cap the length, defang @channel/@all/@here.
+      const collapsedDesc = collapseStakeholderText(op.description ?? "");
+      if (collapsedDesc.length > MAX_PRESET_DESCRIPTION_CHARS) {
+        return { op: op.op, ok: false, detail: `preset description must be at most ${MAX_PRESET_DESCRIPTION_CHARS} characters` };
+      }
+      const description = defangGroupMentions(collapsedDesc);
+      const existing = ctx.presets.get(name);
+      // Cap total presets (updates exempt): every row renders into every prompt, and the registry
+      // is durable chat-writable state — the same injection-bounding posture as MAX_ACTIVE_TASKS.
+      if (existing === undefined && ctx.presets.count() >= MAX_PRESETS) {
+        return { op: op.op, ok: false, detail: `at most ${MAX_PRESETS} presets can be bound — remove one first` };
+      }
+      // UPDATE = MERGE: every omitted field keeps the stored value (role_set posture). A partial
+      // update ("point @grok-hard at the new model") must never silently drop the params or model
+      // it didn't mention — the adversarial review caught the earlier replace semantics losing
+      // durable state. The substance rule runs on the MERGED row, so a description-only update of
+      // an existing preset is fine while an empty NEW preset still rejects.
+      const row: StoredPreset = {
+        ...(model !== undefined ? { model } : existing?.model !== undefined ? { model: existing.model } : {}),
+        ...(params !== undefined ? { params } : existing?.params !== undefined ? { params: existing.params } : {}),
+        ...(description !== "" ? { description } : existing?.description !== undefined ? { description: existing.description } : {}),
+      };
+      if (row.model === undefined && !hasAnyParam(row.params)) {
+        return { op: op.op, ok: false, detail: "a preset needs a model and/or params — neither was given" };
+      }
+      // Advisory only, never authorization: a preset named like a real user makes a leading
+      // "@name" invoke the preset instead of reading as a mention — the binding admin should
+      // know, but a transient lookup failure must not block the bind.
+      const collidingUser = await ctx.mm.getUserByUsername(name).catch(() => undefined);
+      ctx.presets.set(name, row);
+      const modelNote = row.model !== undefined ? `; model: ${row.model}` : "";
+      const paramsNote = hasAnyParam(row.params) ? `; params: ${describeCallParams(row.params)}` : "";
+      return {
+        op: op.op,
+        ok: true,
+        detail: `preset "@${name}" ${existing !== undefined ? "updated" : "bound"}${modelNote}${paramsNote} — start a message with @${name} to use it once`,
+        ...(collidingUser !== undefined
+          ? { warning: `"@${name}" is also a Mattermost username — a message STARTING with @${name} will invoke the preset, not address that user` }
+          : {}),
+      };
     }
     case "routine_create": {
       if (typeof op.name !== "string" || op.name.trim() === "") {

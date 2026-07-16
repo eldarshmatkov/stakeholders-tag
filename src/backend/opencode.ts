@@ -2,11 +2,14 @@
 //
 // Invocation (empirically verified against opencode CLI 1.17.18):
 //   OPENCODE_CONFIG=<per-call config json> opencode run --format json \
-//     --agent stakeholders-tag --model <provider/model> [--session <ses_id>] [-f <file>]...
+//     --agent chat --model <provider/model> [--variant <level>] [--session <ses_id>] [-f <file>]...
 // with the user prompt written to stdin. The per-call config defines a primary
 // agent whose `prompt` is our system prompt (out-of-band — it never becomes
 // conversation content, so resumed sessions don't accumulate it) and whose
-// `tools` map is `{"*": false}` (no tool is offered to the model).
+// `tools` map is `{"*": false}` (no tool is offered to the model). A resolved
+// `@preset` turn (presets.ts) may rename the agent for that ONE call, add
+// `--variant`, and spread validated params into the agent config — the agent
+// name in the argv and the config's sole agent key always move together.
 //
 // TRUST BOUNDARY — read before changing:
 //   - The tool-less guarantee lives ENTIRELY in this per-call config's
@@ -71,6 +74,7 @@ import { isWriteLeftover } from "../attachments.ts";
 import { ATTACHED_FILES_HINT } from "../prompt.ts";
 import {
   buildWorkspaceConfigJson,
+  callParamsAgentEntries,
   findRelativeRemotes,
   mapWorkspaceTools,
   prepareWorktree,
@@ -79,12 +83,15 @@ import {
   validateWorkspaceRoot,
   worktreeKey,
 } from "./opencode-workspace.ts";
+import { EFFORT_LEVELS, describeCallParams, hasAnyParam, normalizePresetName } from "../presets.ts";
+import type { CallParams } from "../presets.ts";
 import { errMessage } from "../log.ts";
 import type { Logger } from "../log.ts";
 import { defangGroupMentions } from "../project.ts";
 
-/** The primary agent every call runs as; defined fresh in each per-call config file. */
-export const OPENCODE_AGENT = "stakeholders-tag";
+/** The default primary agent every call runs as; defined fresh in each per-call config file.
+ * Also the built-in `@chat` preset name (presets.ts) — a preset turn overrides it per call. */
+export const OPENCODE_AGENT = "chat";
 
 /** Total bytes of attachment files we will push via `-f` in a single call. The daemon caps
  * FRESH downloads per turn (ATTACHMENT_MAX_*), but a full rebuild re-attaches the whole thread
@@ -213,22 +220,35 @@ export function isOpencodeSessionShapedError(message: string): boolean {
   return /Session not found/i.test(message);
 }
 
+/** An agent name reaching argv/config must be exactly normalizePresetName-shaped (lowercase,
+ * no `-` lead, no `*`/`(`/spaces): the same string is a config object key AND an argv value, and
+ * anything else is a hand-edited-store or caller bug — fail loudly, never spawn with it. */
+function assertSafeAgentName(agent: string): void {
+  if (normalizePresetName(agent) !== agent) {
+    throw new BackendError(`"${agent}" is not a valid opencode agent name`);
+  }
+}
+
 /**
  * The per-call OPENCODE_CONFIG JSON. Pure and exported so the trust-boundary logic — tools off,
  * system prompt out-of-band and interpolation-neutralized, permissions denied — is unit-testable
  * without spawning. `tools: {"*": false}` removes every tool from the model (verified live: no
  * tool events, no tool definitions offered). This is the tool-less config; workspace (tool-using)
- * calls are declined by complete() before reaching here.
+ * calls are declined by complete() before reaching here. `agent`/`params` come from a resolved
+ * `@preset` reference; omitted, the JSON is byte-identical to the pre-preset shape.
  */
-export function buildOpencodeConfigJson(args: { system: string }): string {
+export function buildOpencodeConfigJson(args: { system: string; agent?: string; params?: CallParams }): string {
+  const agent = args.agent ?? OPENCODE_AGENT;
+  assertSafeAgentName(agent);
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
     permission: { bash: "deny", edit: "deny", webfetch: "deny" },
     agent: {
-      [OPENCODE_AGENT]: {
+      [agent]: {
         mode: "primary",
         prompt: neutralizeConfigInterpolation(args.system),
         tools: { "*": false },
+        ...callParamsAgentEntries(args.params),
       },
     },
   });
@@ -237,9 +257,26 @@ export function buildOpencodeConfigJson(args: { system: string }): string {
 /**
  * Build the full `opencode run` argv. Pure and exported (buildClaudeArgv precedent) so flag logic
  * stays unit-testable. The prompt is NOT here — it rides stdin (see the -f landmine above).
+ * `agent` MUST equal the per-call config's sole agent key (drift would run the CLI's DEFAULT
+ * build agent — full tools — instead of our tool-less one); `variant` is re-validated against the
+ * known effort levels because an unchecked value like "-f" would be yargs-parsed as a flag.
  */
-export function buildOpencodeArgv(args: { model: string; resumeId?: string; files?: string[] }): string[] {
-  const argv = ["run", "--format", "json", "--agent", OPENCODE_AGENT, "--model", args.model];
+export function buildOpencodeArgv(args: {
+  model: string;
+  resumeId?: string;
+  files?: string[];
+  agent?: string;
+  variant?: string;
+}): string[] {
+  const agent = args.agent ?? OPENCODE_AGENT;
+  assertSafeAgentName(agent);
+  const argv = ["run", "--format", "json", "--agent", agent, "--model", args.model];
+  if (args.variant !== undefined) {
+    if (!(EFFORT_LEVELS as readonly string[]).includes(args.variant)) {
+      throw new BackendError(`variant "${args.variant}" is not a supported level (${EFFORT_LEVELS.join(", ")})`);
+    }
+    argv.push("--variant", args.variant);
+  }
   if (args.resumeId !== undefined) argv.push("--session", args.resumeId);
   for (const f of args.files ?? []) argv.push("-f", f);
   return argv;
@@ -323,6 +360,10 @@ export class OpencodeBackend implements Backend {
   // (scoped Bash / MCP / Skill without an explicit allowlist) or a non-git root DECLINES the call
   // explicitly at runtime — never a silent tool-less downgrade.
   supportsWorkspaces = true;
+  /** CallParams (presets.ts) are honored: `variant` via `--variant` argv, temperature/top_p/
+   * reasoningEffort/textVerbosity as agent-level config passthrough — both re-validated at the
+   * builder layer (enum/[0,1] only) so nothing unvalidated ever reaches argv or config. */
+  supportsCallParams = true;
   /** Attachments are PUSHED as message files (-f), not offered via a Read grant — the hint the
    * prompt builders append must not promise a Read tool this backend never grants. */
   attachmentsHint = ATTACHED_FILES_HINT;
@@ -424,6 +465,8 @@ export class OpencodeBackend implements Backend {
     workspace?: WorkspaceInvocation;
     session?: SessionSpec;
     attachmentsDir?: string;
+    callParams?: CallParams;
+    agentName?: string;
   }): Promise<BackendResult> {
     // opencode models are "provider/model" ids. Anything else (e.g. a bare Claude model id from a
     // thread override) is not available here — decline explicitly, never substitute (F1).
@@ -558,7 +601,14 @@ export class OpencodeBackend implements Backend {
     workspace?: WorkspaceInvocation;
     session?: SessionSpec;
     attachmentsDir?: string;
+    callParams?: CallParams;
+    agentName?: string;
   }): Promise<BackendResult> {
+    // A preset turn renames the agent for this ONE call. The same local feeds BOTH the config's
+    // sole agent key and the argv's --agent below — drift between the two would run the CLI's
+    // default build agent (full tools) instead of ours, silently destroying the tool-less
+    // guarantee, so they must never be computed independently.
+    const agent = args.agentName ?? OPENCODE_AGENT;
     // Workspace (tool-using) turn: map the operator-validated grant to opencode tools + skill
     // permissions (declining anything opencode can't express safely — scoped Bash / MCP / Skill
     // without an explicit skills allowlist), then run in a stripped, isolated git worktree of the
@@ -594,10 +644,11 @@ export class OpencodeBackend implements Backend {
       }
       runCwd = wt.cwd;
       configJson = buildWorkspaceConfigJson({
-        agent: OPENCODE_AGENT,
+        agent,
         system: args.system,
         config: mapped.config,
         neutralize: neutralizeConfigInterpolation,
+        params: args.callParams,
       });
       const skillNote =
         mapped.config.skillPermission !== undefined
@@ -639,7 +690,7 @@ export class OpencodeBackend implements Backend {
             "— an ancestor opencode.json could re-enable tools; check git and DATA_DIR permissions",
         );
       }
-      configJson = buildOpencodeConfigJson({ system: args.system });
+      configJson = buildOpencodeConfigJson({ system: args.system, agent, params: args.callParams });
     }
 
     const allFiles = args.attachmentsDir !== undefined ? listAttachmentFiles(args.attachmentsDir) : [];
@@ -665,7 +716,13 @@ export class OpencodeBackend implements Backend {
 
     const configPath = join(this.configDir, `${randomUUID()}.json`);
     writeFileSync(configPath, configJson);
-    const argv = buildOpencodeArgv({ model: args.model, resumeId: args.session?.resumeId, files });
+    const argv = buildOpencodeArgv({
+      model: args.model,
+      resumeId: args.session?.resumeId,
+      files,
+      agent,
+      variant: args.callParams?.variant,
+    });
 
     // Deliberate overrides on top of runCli's scrubbed base env (see buildOpencodeEnv): PWD pinned
     // to runCwd (opencode reads tool cwd from PWD, not getcwd()), HOME/XDG_CONFIG_HOME pinned to the
@@ -690,8 +747,10 @@ export class OpencodeBackend implements Backend {
         : args.session !== undefined
           ? ", session=new:(cli-minted)"
           : "";
+    const paramsNote = hasAnyParam(args.callParams) ? `, params: ${describeCallParams(args.callParams)}` : "";
+    const agentNote = agent !== OPENCODE_AGENT ? `, agent=${agent}` : "";
     this.log.debug(
-      `opencode backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s${sessionNote}${workspaceNote}` +
+      `opencode backend: spawning ${this.bin} (model=${args.model}, timeout=${args.timeoutSec}s${agentNote}${paramsNote}${sessionNote}${workspaceNote}` +
         (files.length > 0 ? `, attaching ${files.length} file(s)` : "") +
         ")",
     );

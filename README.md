@@ -211,7 +211,7 @@ provisioning step. If the Claude CLI is installed somewhere outside `PATH`, set 
 | Reach the right owner | Routes questions using admin-defined stakeholder roles and zones of responsibility; identities are verified by the daemon |
 | Automate recurring work | Turns natural-language schedules into channel routines and lets channel members list, disable, or remove them |
 | Bring in another channel | Reads a channel only when both the requester and the bot are members; DMs cannot be pulled into channel context |
-| Choose the right model | Supports per-thread and per-channel model selection against an operator allowlist; every reply reports the model used |
+| Choose the right model | Supports per-thread and per-channel model selection against an operator allowlist, plus admin-bound named presets (start a message with `@grok-hard`) for one-message model/parameter switches; every reply reports the model used |
 | Control attention | Supports channel quiet mode while keeping mentions and pending stakeholder answers responsive |
 | Work in code | Runs real Claude Code in a channel bound to one approved root with an explicit tool, MCP, and skill grant |
 | Keep completion accountable | Tracks project work and requires the task owner—not the model—to confirm terminal status |
@@ -306,7 +306,7 @@ source of truth.
 
 Durable state is stored under `DATA_DIR`:
 
-- JSON for thread state, channel memory, routines, sessions, workspace grants, and admin config
+- JSON for thread state, channel memory, routines, sessions, workspace grants, model presets, and admin config
 - `stakeholders.db` for team roles, project tasks, questions, and decisions
 - per-thread downloaded files under `attachments/`
 
@@ -316,6 +316,29 @@ The backend CLIs also store resumable session transcripts on the daemon host: `c
 mode, so even with sessions disabled (`SESSIONS_ENABLED=false`) every call leaves a never-resumed
 session in its store. Keep `DATA_DIR` and the daemon account's home directory on storage that
 matches your retention requirements.
+
+### Named model presets
+
+Admins can bind short names to a model and/or call parameters; anyone can then invoke one for a
+single message by starting it with `@<name>`:
+
+```bash
+yarn admin set-preset grok-hard xai/grok-4.5 variant=high grok with hard reasoning
+yarn admin set-preset grok-ins xai/grok-4.5 variant=minimal grok, instant answers
+yarn admin list-presets
+yarn admin remove-preset grok-ins
+```
+
+The same binding works in chat through the `preset_set`/`preset_remove` ops, gated on the
+requester being a real Mattermost system admin — verified live by the daemon, exactly like
+workspace and role changes. A message starting with `@grok-hard …` runs that one turn on the
+preset's model and parameters and reverts on the next message; the reply footer names the preset
+(and any variant), so a switched turn is always observable. `@chat` is built in and always maps
+to the configured default model. Call parameters — reasoning-effort `variant`/`reasoningEffort`
+(`none`–`xhigh`, `max`), `textVerbosity`, `temperature`, `top_p` — are supported on the opencode
+backend; on claude a preset can pin a model only. A preset whose model has left `ALLOWED_MODELS`
+declines explicitly: the turn is never silently served by a different configuration. Presets live
+in `DATA_DIR/presets.json`; CLI and chat edits apply live.
 
 ## Backends
 
@@ -333,7 +356,7 @@ that workspace calls run in. Without git the daemon still starts (with a logged 
 every opencode call is declined with an explicit error because the config isolation cannot be
 established, and every workspace bind is refused.
 
-The backend expects a `provider/model` identifier (e.g. `openai/gpt-5.5`) — set `ALLOWED_MODELS`
+The backend expects a `provider/model` identifier (e.g. `openai/gpt-5.6-terra`, the default) — set `ALLOWED_MODELS`
 to matching ids. Model availability is never faked or substituted: if the configured backend
 cannot serve the request, the bot reports the error. Attachments are delivered by attaching the
 thread's files to the message (`-f`) rather than through a scoped Read grant, so what the model
