@@ -1,5 +1,92 @@
 # E2E Results
 
+## Run 2026-07-16 (opencode, gpt-5.6-terra) — coverage-completion scenarios 75–92, first live pass
+
+**Scope.** The 18 coverage-completion scenarios (75–92) added to `e2e/README.md` in the prior
+session had never been driven live. Ran all 18, one at a time, against the real Docker Mattermost
+stack on `BACKEND=opencode`, `OPENCODE_MODEL=openai/gpt-5.6-terra` (added to `ALLOWED_MODELS`;
+OpenAI OAuth credential). Driven via direct REST (a small Python driver, `mm.py`, replacing
+playwright-cli for speed — posts/uploads/thread reads only, no UI-level interaction claims).
+304/304 unit tests + typecheck clean before and after.
+
+**One genuine finding (scenario 82, not a regression — a documented-guarantee edge case):**
+reassigning a stakeholder role that has dropped to **zero current holders** (e.g. right after
+`role_remove`) makes the model re-ask the admin for a description that already exists on file.
+Root cause in `src/prompt.ts`'s `buildProjectBlock`: the "Stakeholder roles" prompt section is
+built by iterating `project.stakeholderRoles` (the **roles** table — current holders only); a
+role with zero holders never appears in that block at all, not even a "(no description on file)"
+placeholder, so the model has no way to know a description exists. Verified the **daemon layer
+itself is correct**: `ops.ts`'s `role_set` only requires a description when
+`ctx.project.getRoleDescription(...)` (which reads `role_descriptions` directly, independent of
+current holders) returns `undefined` AND the supplied text is empty; the write is guarded by
+`if (description !== "") ctx.project.setRoleDescription(...)`, so an omitted/empty description on
+a later call never overwrites an existing one. Confirmed the stored description text stayed
+byte-identical across the churn. This differs from scenario 68 (reassigning a *second* holder to
+an *already-held* role, which stays prompt-visible and doesn't hit the gap) — a real, previously
+untested seam. Low severity (no data loss, no security implication — one extra round-trip), worth
+a small follow-up (surface holder-less-but-described roles in the prompt block, or at minimum
+render a "(described, currently unheld)" note) but not urgent.
+
+**Infra built for this run, reusable for future opencode e2e passes:**
+- `ws_proxy.py` (scratchpad) — a raw TCP proxy for scenario 86's reconnect-catch-up test.
+  Transparently forwards all traffic to the real Mattermost server; peeks at each new connection's
+  first bytes to detect a `/api/v4/websocket` upgrade and tracks that one persistent socket
+  separately from ordinary short-lived REST connections. Supports `kill` (close the tracked WS
+  socket once) and `pause_and_kill` / `resume` (refuse *new* WS upgrade attempts entirely, holding
+  the daemon genuinely disconnected for a controlled multi-second window — the daemon's own
+  exponential backoff reconnects almost instantly otherwise, too fast to sequence a "reply during
+  the outage" step by hand). REST calls made directly against `:8065` (not through the proxy) stay
+  unaffected throughout, matching the scenario's "UI/REST stay direct" requirement.
+- Learned: **opencode workspace calls run in a stripped git worktree of the bound repo — an
+  UNTRACKED file in the source repo's working tree is invisible to the model.** Scenario 80's
+  first attempt (an untracked marker file) silently failed to read; committing the marker file
+  fixed it. Worth remembering for any future opencode-workspace-marker test authoring.
+- PDF generation for scenario 88 used macOS `cupsfilter` (plain text → real PDF via the printing
+  pipeline) since `textutil` doesn't support a `pdf` output format directly; verified via
+  `pdftotext` that the marker lives in the actual (non-greppable, FlateDecode-compressed) content
+  stream, not raw bytes — a genuine PDF-parsing test, not a grep shortcut.
+
+| # | Scenario | Verdict | Evidence |
+|---|---|---|---|
+| 75 | Memory correction + removal round trip | **PASS** | Log shows the exact sequential `op memory_remove: ok [id]` then `op memory_add: ok [new-id]`; `memory/<chan>.json` held only KINGFISHER-75 after correction, `[]` after forget; new-thread recall correct at each step, final query surfaced neither codename |
+| 76 | Channel-default model + thread override precedence | **PASS** | Channel default → gpt-5.4-mini (two fresh threads both used it); one thread overridden to gpt-5.5 (footer confirmed), sibling thread stayed gpt-5.4-mini; a wholly separate channel stayed on the process default gpt-5.6-terra |
+| 77 | Routine disable → quiet interval → re-enable | **PASS** | First marker fired ~26s after creation; disabled via chat (`enabled:false` in routines.json), >2min disabled window produced zero additional posts; re-enabled, a new marker posted, still the same single routine row (no duplicate); list/delete both accurate |
+| 78 | Quiet mode can be turned back off | **PASS** | `quiet:true` → mentioned "resume normal mode" → `quiet:false` persisted; unmentioned follow-up in the same thread answered normally with NO restart/re-invite |
+| 79 | Team allowlist + DM exemption | **PASS** | Created Team B; policy=allowlist + allow-team(A); Team-A channel (never individually allowlisted) answered via the team grant; fresh Team-B channel got the disabled notice at invite time and zero reply to a later mention; DM answered despite the allowlist (policy-exempt); `list-channels` matched exactly |
+| 80 | Workspace clear is admin-gated and restores tool-less mode | **PASS** | Non-admin (marta) clear attempt → exact `⚠️ workspace_clear: only a Mattermost system admin…`, binding untouched; confirmed real marker read pre-clear (committed file — untracked files are invisible in the opencode worktree, a real finding for test authoring); admin clear removed the binding; post-clear turn explicitly declined a second, never-seen marker (no hallucination) |
+| 81 | MCP grant works only through the operator catalog | **PASS (opencode leg only)** | Catalog file with one throwaway server; opencode `workspace_set` requesting it → exact preflight decline `⚠️ workspace_set: the active backend cannot run this grant: MCP servers are not supported on the opencode backend (granted: cov81-echo)`, no binding persisted. Claude-backend leg (the server actually launching + returning its marker) not run — out of scope for this session's opencode-only driver |
+| 82 | Role removal + description survives holder churn | **PASS overall, with one real finding (see above)** | marta removed from design immediately (roles table); description survived in `role_descriptions`; reassigning sofia hit the holder-less-role prompt-visibility gap (model re-asked) but the DAEMON layer was proven correct by source inspection; description text stayed byte-identical after reassignment; design-routed decision correctly targeted @sofia, not marta |
+| 83 | Ordered task list + detail/status progression | **PASS** | Created A/B/C; moved C to GLOBAL position 1 (16-task list); B updated to `blocked` with the exact detail text; a second channel on the same team saw the identical top-of-list ordering and B's exact status/detail |
+| 84 | Task dependencies are persisted and validated | **PASS** | `integration` created with `deps=[foundation-id]` (real); a fabricated-dependency request was declined by the model (no `task_create` op logged, no row created); the real dependency was visible with correct status from a second channel on the same team |
+| 85 | Both exceptional terminal-status paths are accountable | **PASS** | marta's cancel attempt on eldar's task: model never emitted a cancel op (only a non-owner-gated in_progress transition succeeded); eldar's own cancel succeeded (log: `status: cancelled`); operator `set-task-status … done` CLI path closed a second task directly, bypassing the guard by construction as documented |
+| 86 | Reconnect catch-up honors quiet pending-answer threads | **PASS** | Custom TCP proxy (see above) held the daemon's WS genuinely down for several seconds (proxy log: repeated "PAUSED: refusing WS upgrade attempt", daemon backoff climbing 2s→4s→8s); posted the role-holder's (sofia's) unmentioned answer during the outage; on resume, catch-up logged "checking 20 recent thread(s)…", recorded the answer (`status=answered`, correct `answered_by`) despite quiet mode, and produced exactly ONE resume spawn (grep count=1, no duplicate turn) |
+| 87 | Cross-channel answer is continuous on the resumed session | **PASS** | Grounded `read_channel` answer delivered (one stateless follow-up spawn, no `session=` tag); unmentioned in-thread follow-up ("the answer you just gave…") correctly recalled it via `session=resume:<original id>` with NO second `read_channel` op — pendingReplay confirmed working |
+| 88 | PDF attachment is read from content | **PASS (opencode leg, PDF-capable model)** | Real PDF (marker in the actual content stream, verified via `pdftotext`, not raw-byte-greppable) — first turn extracted the exact marker (no filename guess); resumed page-specific follow-up answered correctly from the same file with zero re-attach (one "attaching 1 file(s)" line total across both turns). Cheap-model decline leg not re-verified this run (already covered in a prior dated run) |
+| 89 | Per-turn attachment file-count cap is explicit | **PASS** | Restarted `ATTACHMENT_MAX_FILES=2`; 4 files in one prompt → exactly 2 correctly answered, the other 2 explicitly named as inaccessible due to the cap (no fabricated markers); thread dir + spawn log (`attaching 2 file(s)`) both match the 2-file budget |
+| 90 | Workspace attachments do not widen a claude Read grant | **PASS (opencode analogue leg)** | Channel bound with `Write,Edit` only (no Read) — uploaded file still readable; spawn log confirms `-f` delivery (`tools=write,edit, attaching 1 file(s)`) is fully independent of the tool grant, matching the documented opencode analogue exactly. Claude-specific leg (Read-grant actually gating the read) not run — out of scope for this session |
+| 91 | Workspace rebind invalidates the old cwd-scoped session | **PASS** | Distinct committed markers per root (lemonade=LEMONADE-91, sandbox=SANDBOX-91); 2-turn session established on root A (`session=resume` confirmed genuine continuity); rebind mid-thread to root B → correct new marker returned, log showed the exact documented transition `session cwd changed (...); starting a fresh session` followed by a genuinely NEW session id (never attempted resume); `sessions.json` confirmed the new id + cwd |
+| 92 | `read_channel` also respects the target's admin policy | **PASS** | Allowlist policy, source channel allowed, target channel NOT allowed (both bot and requester genuine members of both) → exact rejection `⚠️ read_channel: channel "..." is not enabled under the current admin policy`, zero content leaked; after allowlisting the target, the identical membership-authorized read succeeded — membership alone cannot bypass the operator control plane |
+
+**Notes.** (1) `yarn admin` CLI commands were used for every operator-side action (bind/clear
+workspace, role/task CLI, policy changes) alongside chat-driven ops, per the suite's established
+convention. (2) admin.json was snapshotted and restored after both scenarios that changed the
+site-wide channel policy (79, 92) so the daemon's baseline state is unchanged by this run.
+(3) A couple of daemon restarts intermittently returned an odd shell exit code (144) from the
+`kill && sleep && nohup … &` one-liner while still leaving no process running — re-running the
+`nohup … &` launch as its own isolated command reliably worked; noting this as a harness quirk,
+not a daemon bug. (4) The claude-backend legs of scenarios 81 and 90 were deliberately deferred —
+this run's explicit brief was to drive scenarios via opencode + `openai/gpt-5.6-terra` as the
+Mattermost AI agent driver, not to switch backends mid-run.
+
+### Environment
+- Backend `opencode`, model `openai/gpt-5.6-terra` (added to `ALLOWED_MODELS` for this run);
+  OpenAI credential: OAuth. opencode CLI 1.17.18.
+- Workspace roots: `lemonade` (real dogfood repo, gained two small test-marker commits this run)
+  and `sandbox` (throwaway repo, gained several test-marker commits this run).
+- 304/304 unit tests + typecheck clean at both the start and end of this run.
+- Nothing in `src/` changed this run — purely a live-driving pass over already-committed scenario
+  text; the one finding (82) is a documentation-worthy behavior note, not a code change made here.
+
 ## Run 2026-07-13 (opencode, part 3) — per-channel skills on opencode (scenarios 51–56, previously claude-only)
 
 **Scope.** Closed the `docs/BACKLOG.md` item "Per-channel skills on the opencode backend": the
