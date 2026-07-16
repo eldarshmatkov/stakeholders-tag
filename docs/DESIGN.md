@@ -509,6 +509,11 @@ Trust shape, in the established tiers:
   makes ZERO backend calls — never a silent fallback to the default model (the F1 no-substitution
   invariant). Nothing is written to thread state; the next message reverts. `@chat` is built in:
   the configured default model, params-less — a one-message escape from a thread override.
+  Scope note: only names in the LIVE registry (∪ `@chat`) are references at all — a REMOVED
+  preset's leading token is an ordinary mention token again and the turn runs normally (a leading
+  `@name` may be a human teammate; unknown names must never decline). The ❌ "no preset named"
+  reason covers the narrow parse→resolve race, not removed-then-referenced names; the footer's
+  model line is the observability for that case (verified live, e2e 135).
 - **Enactment re-validates a third time at the spawn layer**: the opencode builders re-check every
   value (an unvalidated variant like `-f` would be yargs-parsed as a flag; `Infinity`
   JSON-serializes to `null`) and the preset name must be `normalizePresetName`-shaped because it
@@ -521,10 +526,15 @@ Trust shape, in the established tiers:
   turn is observable in-channel.
 
 The default opencode agent (and built-in preset name) is `chat`; a preset turn runs as its own
-agent name for that call. Resumed sessions accept per-invocation flag changes on claude (verified
-live); resuming an opencode session under a DIFFERENT `--agent` than it was created with is
-pending live verification (e2e) — the designed fallback is running preset turns stateless, since
-sessions are a cost optimization and rebuild is the designed recovery.
+agent name for that call. Resumed sessions accept per-invocation flag changes on BOTH backends:
+claude `--model`/`--tools`/`--system-prompt` (verified live), and opencode `--agent`/`--variant`/
+agent-config params — a session created under agent `chat` resumed cleanly as `grok-hard` and
+back, keeping full context across the round trip (verified live 1.17.18, e2e 136, 2026-07-16), so
+preset turns stay on the thread's session. Provider-layer asymmetry worth knowing when binding
+params (verified live, e2e 138): a `reasoningEffort` level the model doesn't support fails
+EXPLICITLY (provider 400 → the daemon's ❌ reply), but a `--variant` NAME outside the model's
+variant catalog is SILENTLY IGNORED by opencode (exit 0, default effort, footer still names the
+requested variant) — operators who need loud failure should bind `reasoningEffort`, not `variant`.
 
 ### Session model: thread = resumable CLI session, thread transcript = source of truth
 

@@ -1479,3 +1479,44 @@ touched.
 - 304/304 unit tests, typecheck clean, at both the start and end of this run
 - Nothing committed — all fixes (including the newly-found redetach-log bug fix) remain in the
   working tree
+
+# Run 2026-07-16 — named model presets, scenarios 130–139 (opencode, gpt-5.6-terra, OpenAI OAuth)
+
+First live run of the preset scenarios, REST-driven (users `eldar`/`marta`/`sysadmin`), fresh
+channel `presets-e2e-130`. **10/10 PASS** (135 with a criteria correction — see finding 1).
+
+| # | Verdict | Evidence |
+|---|---|---|
+| 130 | PASS | marta's chat bind → `⚠️ preset_set: only a Mattermost system admin can manage model presets`, `presets.json` untouched; sysadmin's bind → op ok, store row holds the RESOLVED model + `variant=high` + neutralized description; `list-presets` shows `@chat` built-in + the row; `@build` → reserved-name rejection listing the full reserved set (incl. the group mentions `channel`/`all`/`here`); `@claude` → "bot's own name" rejection |
+| 131 | PASS | `@grok-hard` turn: spawn line `agent=grok-hard, params: variant=high, session=resume:ses_094c…`, footer `openai/gpt-5.6-terra · @grok-hard · variant:high · opencode`, answer used turn-1 session context (lucky number 8127 was NOT in the delta); next plain turn reverted (default footer, no params); `state.json` shows no thread-model write |
+| 132 | PASS | mid-sentence `@grok-hard` and a `>`-quoted `@grok-hard` both ran on the default model (no preset footer); `@claude @grok-hard …` (bot mention first) switched — position, not presence, triggers |
+| 133 | PASS | `@gone` (model dropped from a shrunk `ALLOWED_MODELS` after restart) → `❌ @gone: … not on the current allowlist — an admin can rebind it`, ZERO spawns (log count unchanged); on `BACKEND=claude`: hand-edited params row → `❌ @hard: … carries call params, which the active backend does not support` (no spawn), and a chat bind with params → `⚠️ preset_set: the active backend does not support call params` at bind time |
+| 134 | PASS | thread switched to gpt-5.4-mini; `@chat` turn served by the default terra with `· @chat` footer; next plain turn back on gpt-5.4-mini — override never mutated |
+| 135 | PASS* | CLI `set-preset quick … variant=minimal` applied on the very next message (footer `gpt-5.4-mini · @quick · variant:minimal`), `remove-preset` likewise. *Criteria corrected: a REMOVED preset's leading token is no longer a reference — the turn runs normally on the default model (deliberate: a leading `@name` may be an ordinary user mention; footer transparency is the observability). The ❌ "no preset named" decline covers only the parse→resolve race. e2e/README 135 + CLAUDE.md/DESIGN.md wording fixed this run |
+| 136 | **PASS — the open CLI question is answered** | An opencode session CREATED under agent `chat` RESUMED cleanly under `--agent grok-hard --variant high` (spawn line shows `session=resume:` + the preset agent) and back under `chat` next turn; context held across the full round trip (8127 → ×3 → −381 chain). No hang, no session error, no fallback needed — preset turns stay on the thread's session |
+| 137 | PASS | In the lemonade workspace channel (tools `Read,Bash,Glob,Grep,Skill`, skills `[alpha-report]`): `@claude @grok-hard` turn ran with ONE spawn line carrying `agent=grok-hard, params: variant=high, workspace cwd=…/opencode-worktrees/…, tools=read,bash,glob,grep,skill, skills=alpha-report`; granted skill returned its exact marker `ALPHA-REPORT-READY (marker A1-lemonade)`; `beta-report` reported unavailable — the agent-level `permission.skill` gate holds under the RENAMED agent |
+| 138 | PASS | Direct probe (daemon-shaped config, isolated git cwd): agent-level `temperature`/`top_p`/`reasoningEffort`/`textVerbosity` accepted, no validation error; reasoning tokens scale with effort (high=32 → `--variant xhigh`=94 on gpt-5.4-mini). Two provider-layer behaviors recorded: `reasoningEffort: "minimal"` on gpt-5.4-mini → EXPLICIT provider 400 ("Unsupported value… Supported values are: none, low, medium, high, xhigh"), exit 1; `--variant minimal` on the same model → SILENTLY IGNORED (exit 0, default-effort reasoning) — see finding 2 |
+| 139 | PASS | `.env` without `OPENCODE_MODEL`: startup banner + every footer name `openai/gpt-5.6-terra` (the code default); PDF probe: uploaded a body-marker PDF, bot returned the exact `PDF-MARKER-139-KIWI` — the README PDF-capability claim now holds for the new default (previously verified on gpt-5.5) |
+
+### Findings (both documentation-level; no code behavior changed)
+
+1. **Removed-preset references fall through, deliberately.** Scenario 135's original criteria
+   ("a removed preset's reference declines explicitly") overpromised: `findPresetReference` only
+   matches names in the LIVE registry, so a fully-removed name is an ordinary leading mention
+   token again and the turn runs normally. Declining on unknown leading `@names` would break
+   ordinary "@teammate can you…" messages. Docs corrected (e2e/README 135, CLAUDE.md, DESIGN.md).
+2. **`--variant` is a silent no-op for names outside the model's variant catalog** (opencode
+   1.17.18, verified live), while the same level via agent-config `reasoningEffort` fails with an
+   explicit provider 400 (→ the daemon's ❌ reply). A preset bound with `variant=minimal` on
+   gpt-5.4-mini "works" but does nothing, footer notwithstanding. Documented in presets.ts
+   (EFFORT_LEVELS), README, CLAUDE.md, DESIGN.md, and scenario 138's criteria: bind
+   `reasoningEffort` when loud failure matters.
+
+### Environment
+- Backend `opencode` 1.17.18, model `openai/gpt-5.6-terra` (code default verified in 139); OpenAI OAuth
+- Daemon restarted 5×, all planned: new-code pickup, shrunk-allowlist (133a), `BACKEND=claude`
+  (133b), restore, `OPENCODE_MODEL` unset (139) + final restore — `.env` byte-identical at start/end
+- `presets.json` left holding only `@grok-hard` (model openai/gpt-5.6-terra, variant=high) as a
+  standing example; probe rows (`quick`, `gone`, `hard`, `deep`-rejected) all removed/never bound
+- lemonade repo untouched (read-only skill turn); channel `presets-e2e-130` + threads left in place
+- 355/355 unit tests + typecheck clean before the run; re-run after the doc fixes at commit time

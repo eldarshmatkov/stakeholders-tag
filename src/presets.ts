@@ -20,8 +20,12 @@ import { join } from "node:path";
 import { atomicWriteJson, readJsonOr } from "./state.ts";
 
 /** Reasoning-effort values accepted for `variant`/`reasoningEffort` — the union of opencode's
- * built-in variant names (OpenAI none…xhigh; Anthropic high/max). A provider that doesn't support
- * a level rejects the call with its own explicit error — never a silent substitution. */
+ * built-in variant names (OpenAI none…xhigh; Anthropic high/max). The two keys FAIL DIFFERENTLY
+ * on a level the model doesn't support (verified live, opencode 1.17.18 + gpt-5.4-mini):
+ * `reasoningEffort` passes through to the provider API, which rejects it EXPLICITLY (400 → the
+ * daemon's ❌ reply); `--variant` with a name the model's variant catalog doesn't define is
+ * SILENTLY IGNORED (exit 0, default effort — the footer still shows the requested variant).
+ * Operators who need loud failure should bind `reasoningEffort`, not `variant`. */
 export const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const VERBOSITY_LEVELS = ["low", "medium", "high"] as const;
 

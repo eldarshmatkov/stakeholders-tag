@@ -338,7 +338,10 @@ to the configured default model. Call parameters — reasoning-effort `variant`/
 (`none`–`xhigh`, `max`), `textVerbosity`, `temperature`, `top_p` — are supported on the opencode
 backend; on claude a preset can pin a model only. A preset whose model has left `ALLOWED_MODELS`
 declines explicitly: the turn is never silently served by a different configuration. Presets live
-in `DATA_DIR/presets.json`; CLI and chat edits apply live.
+in `DATA_DIR/presets.json`; CLI and chat edits apply live. One provider-layer nuance (verified
+live): a `reasoningEffort` level the model doesn't support fails loudly, while a `variant` name
+outside the model's variant catalog is silently ignored by the opencode CLI — prefer
+`reasoningEffort` when you need a hard guarantee.
 
 ## Backends
 
