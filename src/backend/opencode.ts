@@ -59,7 +59,19 @@
 //     event stream (every event carries `sessionID`), returned to bot.ts via
 //     BackendResult.sessionId. SessionSpec.createId is deliberately unused.
 
-import { mkdirSync, readdirSync, writeFileSync, unlinkSync, statSync, existsSync, realpathSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -98,6 +110,18 @@ export const OPENCODE_AGENT = "chat";
  * dir; beyond this ceiling we fail EXPLICITLY (never a silent drop) rather than emit a request the
  * provider rejects with an opaque error. Generous — a normal thread never approaches it. */
 export const MAX_ATTACH_TOTAL_BYTES = 64 * 1024 * 1024;
+
+/** Per-call configs contain the full system prompt; workspace/cwd state can contain private repo
+ * material. Do not rely on the daemon's ambient umask: it is operator-controlled and may be 0022.
+ * chmod is deliberate because mkdir's mode only applies when it creates the final directory —
+ * existing directories from an older release must be tightened on reuse too. */
+const PRIVATE_DIR_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
+
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  chmodSync(dir, PRIVATE_DIR_MODE);
+}
 
 /**
  * Neutralize opencode's `{file:/path}` / `{env:VAR}` prompt interpolation by breaking the token's
@@ -408,7 +432,7 @@ export class OpencodeBackend implements Backend {
     this.bin = args.bin;
     this.opencodeDataDir = args.opencodeDataDir;
     this.defaultCwd = resolve(join(args.dataDir, "opencode-cwd"));
-    mkdirSync(this.defaultCwd, { recursive: true });
+    ensurePrivateDir(this.defaultCwd);
     // Barrier against opencode's project-config walk-up: a real `.git` in the cwd stops discovery
     // here (verified live — a bare `.git` file/dir does NOT; opencode requires a valid repo), so
     // no opencode.json/AGENTS.md sitting above DATA_DIR can re-enable tools on a tool-less call.
@@ -433,7 +457,9 @@ export class OpencodeBackend implements Backend {
     // Per-call OPENCODE_CONFIG files live here (each carries that call's system prompt). They are
     // deleted after every call; sweep leftovers from crashes at startup so the dir cannot grow.
     this.worktreesDir = resolve(join(args.dataDir, "opencode-worktrees"));
+    ensurePrivateDir(this.worktreesDir);
     this.homeIso = resolve(join(args.dataDir, "opencode-home"));
+    ensurePrivateDir(this.homeIso);
     this.realHome = process.env.HOME !== undefined && process.env.HOME !== "" ? process.env.HOME : homedir();
     // Only honor a REAL (shell-exported) XDG redirect. A value that came FROM .env is in
     // dotenvKeys and is scrubbed from every subprocess env (subprocess.ts) — re-injecting it would
@@ -446,7 +472,9 @@ export class OpencodeBackend implements Backend {
     this.realXdgCacheHome = realXdg("XDG_CACHE_HOME");
     this.realXdgStateHome = realXdg("XDG_STATE_HOME");
     this.configDir = resolve(join(args.dataDir, "opencode-configs"));
-    mkdirSync(this.configDir, { recursive: true });
+    // Tighten the directory BEFORE sweeping crash leftovers: even if one cannot be unlinked, an
+    // old world-readable config is no longer reachable through this daemon-owned path.
+    ensurePrivateDir(this.configDir);
     for (const name of readdirSync(this.configDir)) {
       try {
         unlinkSync(join(this.configDir, name));
@@ -575,7 +603,9 @@ export class OpencodeBackend implements Backend {
     } catch {
       /* verified below — a partial wipe is caught by the emptiness check and fails closed */
     }
-    mkdirSync(this.homeIso, { recursive: true });
+    // Recreate at an explicit mode on every call (and repair the mode if a partial wipe left the
+    // old directory behind). HOME/XDG_CONFIG_HOME may hold config written by the CLI during a run.
+    ensurePrivateDir(this.homeIso);
     let residue: string[];
     try {
       residue = readdirSync(this.homeIso);
@@ -627,6 +657,9 @@ export class OpencodeBackend implements Backend {
       const wedgeHint = "— if the channel is stuck, clear it with `yarn admin clear-channel-workspace <channelId>` or rebind";
       const mapped = mapWorkspaceTools(args.workspace);
       if (!mapped.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${mapped.reason} ${wedgeHint}`);
+      // A prior Bash-granted turn can chmod this sibling. Re-assert the private parent before a
+      // reused or newly-created worktree exposes any repository/session material beneath it.
+      ensurePrivateDir(this.worktreesDir);
       const wt = await prepareWorktree({ repoRoot: args.workspace.cwd, worktreesDir: this.worktreesDir });
       if (!wt.ok) throw new BackendError(`workspace not runnable on the opencode backend: ${wt.reason} ${wedgeHint}`);
       // A freshly (re)created worktree cannot be the cwd any existing session was created under,
@@ -675,6 +708,8 @@ export class OpencodeBackend implements Backend {
       }
     } else {
       runCwd = this.defaultCwd;
+      // As with the worktree parent, a prior Bash-granted turn can widen this sibling's mode.
+      ensurePrivateDir(runCwd);
       // Strip the shared tool-less cwd on EVERY spawn, not just at construction: a Bash-granted
       // workspace turn (running in a sibling worktree under DATA_DIR) is arbitrary shell and can
       // plant an opencode.json / .opencode/plugin here that would OUTRANK our tools:{"*":false} or
@@ -714,8 +749,12 @@ export class OpencodeBackend implements Backend {
       );
     }
 
+    // Config files contain the complete system prompt. Re-assert the directory on every call (a
+    // Bash-granted workspace can chmod siblings under DATA_DIR), then use exclusive creation so an
+    // unexpected collision/symlink is a loud failure rather than an overwrite. fchmod makes 0600
+    // exact even under an unusually restrictive or permissive ambient umask.
+    ensurePrivateDir(this.configDir);
     const configPath = join(this.configDir, `${randomUUID()}.json`);
-    writeFileSync(configPath, configJson);
     const argv = buildOpencodeArgv({
       model: args.model,
       resumeId: args.session?.resumeId,
@@ -756,7 +795,18 @@ export class OpencodeBackend implements Backend {
     );
 
     let stdout: string;
+    let configFd: number | undefined;
+    let ownsConfigPath = false;
     try {
+      // Open first so ownership is unambiguous for cleanup: if `wx` fails on an existing path,
+      // finally must NOT unlink a file this call did not create. Once open succeeds, every later
+      // failure (write, HOME wipe, spawn, timeout) closes and removes our config.
+      configFd = openSync(configPath, "wx", PRIVATE_FILE_MODE);
+      ownsConfigPath = true;
+      fchmodSync(configFd, PRIVATE_FILE_MODE);
+      writeFileSync(configFd, configJson, "utf8");
+      closeSync(configFd);
+      configFd = undefined;
       // Fail-closed HOME wipe immediately before the spawn (inside the try so the finally still
       // unlinks the per-call config on a wipe failure). Serialized with all calls → TOCTOU-free.
       await this.wipeHomeIso();
@@ -775,10 +825,19 @@ export class OpencodeBackend implements Backend {
       }
       throw err;
     } finally {
-      try {
-        unlinkSync(configPath);
-      } catch {
-        /* best-effort — the startup sweep catches crash leftovers */
+      if (configFd !== undefined) {
+        try {
+          closeSync(configFd);
+        } catch {
+          /* best-effort — unlink below removes the path even if close already happened */
+        }
+      }
+      if (ownsConfigPath) {
+        try {
+          unlinkSync(configPath);
+        } catch {
+          /* best-effort — the private directory + startup sweep contain crash leftovers */
+        }
       }
     }
 

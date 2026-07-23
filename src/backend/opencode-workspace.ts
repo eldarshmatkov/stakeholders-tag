@@ -40,6 +40,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { BackendError } from "./types.ts";
+import { dotenvKeys } from "../config.ts";
 import { validateCallParams } from "../presets.ts";
 import type { CallParams } from "../presets.ts";
 
@@ -254,19 +255,71 @@ export function worktreeKey(realRepoRoot: string): string {
   return createHash("sha256").update(realRepoRoot).digest("hex").slice(0, 16);
 }
 
-/** Run git with GIT_* stripped from the env (an ambient GIT_DIR/GIT_WORK_TREE would silently
- * relocate operations) and repo hooks disabled (`-c core.hooksPath=` pointed at a path that holds
- * none): `worktree add` does a full checkout, which would otherwise execute the BOUND repo's own
- * committed post-checkout hooks (husky/git-lfs) as the daemon user — and a slow hook would eat the
- * timeout into a delete/re-add loop. Async spawn, NOT spawnSync: these run on the request path of
- * a single-process daemon, and a slow/locked repo would otherwise stall every channel, the WS
- * heartbeat, and the sweeps for up to the timeout (callers are queue-serialized, so ordering is
- * preserved). Resolves {status, stdout, stderr}; status !== 0 (or spawn failure/timeout) is a
- * caller-handled failure, never a throw or a rejection. */
-function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<{ status: number; stdout: string; stderr: string }> {
+type GitResult = { status: number; stdout: string; stderr: string };
+
+/** Fixed config appended after every repository config. These are the executable surfaces reachable
+ * from this module's command set: hooks during checkout/worktree add, fsmonitor during status, and
+ * recursive submodule updates (whose update strategy may be `!command`). Auto-maintenance is off
+ * too: bookkeeping commands never need it, and it has its own hook/helper surface. Filter drivers
+ * need per-NAME overrides and are added dynamically below. */
+type GitConfigEntry = readonly [key: string, value: string];
+
+const SAFE_GIT_CONFIG: GitConfigEntry[] = [
+  ["core.hooksPath", "/dev/null"],
+  ["core.fsmonitor", "false"],
+  ["submodule.recurse", "false"],
+  ["fetch.recurseSubmodules", "false"],
+  ["maintenance.auto", "false"],
+  ["gc.auto", "0"],
+];
+
+/**
+ * Build the environment for the daemon's OWN git bookkeeping processes.
+ *
+ * This matches runCli's credential boundary: BOT_TOKEN is always removed and every key actually
+ * loaded from `.env` is removed, while a same-named value exported before loadDotEnv stays usable.
+ * All ambient GIT_* controls are removed too — especially GIT_DIR/GIT_WORK_TREE (relocation) and
+ * GIT_CONFIG_COUNT (command-bearing config injection).
+ *
+ * Global and system config are then deliberately disabled. These helpers need no user identity,
+ * aliases, credentials, or LFS executable; an LFS-style `.gitattributes` with no active driver
+ * safely checks out pointer bytes (Git's documented optional-filter behavior). Local filter
+ * definitions are neutralized separately because ordinary git commands cannot ignore repo config
+ * wholesale.
+ *
+ * Exported/pure for the security regression test; production callers use the defaults.
+ */
+export function buildGitEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  loadedDotenvKeys: ReadonlySet<string> = dotenvKeys,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...source };
+  delete env.BOT_TOKEN;
+  for (const key of loadedDotenvKeys) delete env[key];
+  for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  return env;
+}
+
+/** Add highest-precedence command-scope config through Git's KEY/VALUE env pairs (the same internal
+ * representation as repeated `git -c`). Keeping keys separate from values is security-critical:
+ * filter subsection names may legally contain "="; spelling `-c filter.foo=bar.smudge=` would
+ * split at the FIRST "=" and leave the real `filter.foo=bar.smudge` attacker command active. */
+function withGitConfig(env: NodeJS.ProcessEnv, entries: GitConfigEntry[]): NodeJS.ProcessEnv {
+  const configured: NodeJS.ProcessEnv = { ...env, GIT_CONFIG_COUNT: String(entries.length) };
+  for (let i = 0; i < entries.length; i++) {
+    configured[`GIT_CONFIG_KEY_${i}`] = entries[i][0];
+    configured[`GIT_CONFIG_VALUE_${i}`] = entries[i][1];
+  }
+  return configured;
+}
+
+/** One timeout-bounded git spawn with an already-sanitized environment. Kept below the policy
+ * wrapper so the filter-config discovery command cannot recursively discover itself. */
+function spawnGit(cwd: string, argv: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<GitResult> {
   return new Promise((resolvePromise) => {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
     let child;
     try {
       // `detached: true` puts the child in its OWN process group. A mutating git command
@@ -275,7 +328,7 @@ function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<{ status:
       // keep populating the working tree AFTER we've moved on — the orphan could rewrite a
       // committed opencode.json/.opencode/plugin past the strip+verify that already declared the
       // cwd clean (verified live via GIT_TRACE). Killing the whole group (negative pid) reaps them.
-      child = spawn("git", ["-c", "core.hooksPath=/dev/null", ...argv], {
+      child = spawn("git", argv, {
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -315,14 +368,99 @@ function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<{ status:
     }, timeoutMs);
     timer.unref();
     child.on("error", (err) => done({ status: 1, stdout: "", stderr: err.message }));
-    child.on("close", (code) => done({ status: code ?? 1, stdout, stderr }));
+    child.on("close", (code, signal) => {
+      if (code === null) {
+        // Load-bearing distinction: `git config --get-regexp` legitimately returns exit 1 with
+        // EMPTY stderr for "no matches". A signal-terminated discovery used to collapse to that
+        // same shape, so the policy wrapper proceeded to the real command WITHOUT filter
+        // neutralizers. Always add an explicit termination diagnostic, even if Git wrote stderr.
+        const termination =
+          signal === null ? "git subprocess closed without an exit code" : `git subprocess terminated by signal ${signal}`;
+        done({ status: 1, stdout, stderr: stderr === "" ? termination : `${stderr.trimEnd()}\n${termination}` });
+        return;
+      }
+      done({ status: code, stdout, stderr });
+    });
   });
 }
 
-/** Exported alias of the internal git runner (GIT_*-scrubbed, hooks-off, timeout-bounded,
- * process-group-killed, never throws). Lets the opencode backend re-assert the tool-less cwd's
- * `.git` isolation barrier per spawn with the same safe subprocess discipline used here. */
-export function runGit(cwd: string, argv: string[], timeoutMs?: number): Promise<{ status: number; stdout: string; stderr: string }> {
+/** Extract each configured filter-driver prefix from `git config --name-only` output. A driver
+ * subsection may contain dots, so strip only the known terminal field rather than splitting on
+ * ".". Every discovered driver gets ALL command fields disabled plus `required=false`: a config
+ * defining only `process`, or only `required`, is still safely converted to passthrough. */
+function filterNeutralizerConfig(stdout: string): GitConfigEntry[] {
+  const prefixes = new Set<string>();
+  for (const key of stdout.split("\0")) {
+    const match = key.match(/^(filter\..+)\.(?:clean|smudge|process|required)$/i);
+    if (match !== null) prefixes.add(match[1]);
+  }
+  const entries: GitConfigEntry[] = [];
+  for (const prefix of prefixes) {
+    entries.push(
+      [`${prefix}.clean`, ""],
+      [`${prefix}.smudge`, ""],
+      [`${prefix}.process`, ""],
+      [`${prefix}.required`, "false"],
+    );
+  }
+  return entries;
+}
+
+/**
+ * Run one daemon-internal git command with secrets/ambient Git controls scrubbed, global+system
+ * config disabled, and every executable local checkout/status surface neutralized.
+ *
+ * Git has no wildcard override for `filter.<driver>.*`, so immediately before EACH command we
+ * enumerate effective local driver keys using a non-index-reading `git config` call, then append
+ * per-driver command-scope overrides through Git's highest-precedence config env. This covers
+ * arbitrary driver names (including "=") and config included from repo config. Invalid/unreadable
+ * config, or an override Git cannot parse, declines the operation; it never falls back to an
+ * unsafe spawn.
+ *
+ * TOCTOU boundary: workspace calls are serialized per common git dir, so a model turn cannot race
+ * its own follow-up bookkeeping. A separate process already running as the SAME daemon OS user can
+ * rewrite `.git/config` in the tiny scan→spawn window; that actor already has the exact arbitrary
+ * command authority this guard prevents passive repo config from gaining. We still re-scan per
+ * command (rather than cache per turn) to keep that window as narrow as practical.
+ *
+ * Async spawn, NOT spawnSync: these run on the request path of a single-process daemon, and a
+ * slow/locked repo must not stall every channel, the WS heartbeat, or sweeps. Non-zero status
+ * (including config discovery failure, spawn failure, or timeout) is caller-handled, never thrown.
+ */
+async function git(cwd: string, argv: string[], timeoutMs = 15_000): Promise<GitResult> {
+  const env = buildGitEnv();
+  const startedAt = Date.now();
+  const remaining = (): number => Math.max(1, timeoutMs - (Date.now() - startedAt));
+  const configuredFilters = await spawnGit(
+    cwd,
+    [
+      "--no-pager",
+      "config",
+      "--null",
+      "--name-only",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|smudge|process|required)$",
+    ],
+    withGitConfig(env, SAFE_GIT_CONFIG),
+    remaining(),
+  );
+  // `git config --get-regexp` exits 1 with empty stderr when there were simply no matches.
+  if (configuredFilters.status !== 0 && !(configuredFilters.status === 1 && configuredFilters.stderr.trim() === "")) {
+    return {
+      status: 1,
+      stdout: "",
+      stderr: `could not inspect repository filter config safely: ${configuredFilters.stderr.trim() || "git config failed"}`,
+    };
+  }
+  const filters = configuredFilters.status === 0 ? filterNeutralizerConfig(configuredFilters.stdout) : [];
+  return spawnGit(cwd, ["--no-pager", ...argv], withGitConfig(env, [...SAFE_GIT_CONFIG, ...filters]), remaining());
+}
+
+/** Exported alias of the internal git runner (credentials/GIT_* scrubbed, global+system config off,
+ * executable repo config neutralized, timeout-bounded, process-group-killed, never throws). Lets
+ * the opencode backend re-assert the tool-less cwd's `.git` isolation barrier per spawn with the
+ * same safe subprocess discipline used here. */
+export function runGit(cwd: string, argv: string[], timeoutMs?: number): Promise<GitResult> {
   return git(cwd, argv, timeoutMs);
 }
 

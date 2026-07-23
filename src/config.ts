@@ -77,10 +77,12 @@ export class ConfigError extends Error {
 
 /**
  * Keys that loadDotEnv actually populated from the .env file (i.e. were absent from the real
- * environment before load). Backend subprocesses scrub these — see src/backend/subprocess.ts —
- * so a Bash-granted workspace can't exfiltrate operator secrets kept in .env (e.g. an opencode
- * provider key). Keys the operator exported in their own shell are NOT recorded and NOT scrubbed
- * (they were set deliberately and the CLI may need them). Populated once at startup.
+ * environment before load). Backend subprocesses scrub these from their inherited environment —
+ * see src/backend/subprocess.ts — which blocks direct `printenv` exposure. This is NOT filesystem
+ * isolation: a Bash-granted workspace runs as the daemon's OS account and can read an accessible
+ * `.env` file or other same-user credentials. Keys the operator exported in their own shell are
+ * NOT recorded and NOT scrubbed (they were set deliberately and the CLI may need them). Populated
+ * once at startup.
  */
 export const dotenvKeys = new Set<string>();
 

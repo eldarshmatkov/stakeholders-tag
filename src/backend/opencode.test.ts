@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, realpathSync, existsSync, mkdirSync, chmodSync, readdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -24,6 +35,19 @@ import { Logger } from "../log.ts";
 function valueAfter(argv: string[], flag: string): string | undefined {
   const i = argv.indexOf(flag);
   return i === -1 ? undefined : argv[i + 1];
+}
+
+function modeBits(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+/** Tiny executable standing in for `opencode`; source is plain CommonJS so it runs outside this
+ * repo's package boundary and can inspect the config while the backend has it open for the call. */
+function writeFakeOpencode(dir: string, source: string): string {
+  const bin = join(dir, "fake-opencode.cjs");
+  writeFileSync(bin, `#!/usr/bin/env node\n${source}\n`, "utf8");
+  chmodSync(bin, 0o700);
+  return bin;
 }
 
 // A realistic LDJSON event line as emitted by opencode 1.17.18 --format json (verified live).
@@ -176,6 +200,114 @@ test("workspaceSessionCwd: returns the isolation-worktree path (so a DATA_DIR mo
 // is re-asserted/recreated per spawn (findings #2 and #3).
 // ---------------------------------------------------------------------------
 
+test("constructor repairs every daemon-controlled opencode directory to 0700 and sweeps crash-leftover configs", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-private-dirs-"));
+  const names = ["opencode-cwd", "opencode-worktrees", "opencode-home", "opencode-configs"];
+  try {
+    // Simulate directories made by an older release under a permissive umask.
+    for (const name of names) {
+      const dir = join(dataDir, name);
+      mkdirSync(dir, { recursive: true });
+      chmodSync(dir, 0o777);
+    }
+    const staleConfig = join(dataDir, "opencode-configs", "crashed-call.json");
+    writeFileSync(staleConfig, '{"agent":{"chat":{"prompt":"private"}}}');
+    chmodSync(staleConfig, 0o644);
+
+    new OpencodeBackend({ bin: "opencode", dataDir, log: new Logger("error") });
+
+    for (const name of names) {
+      assert.equal(modeBits(join(dataDir, name)), 0o700, `${name} mode repaired on reuse`);
+    }
+    assert.equal(existsSync(staleConfig), false, "startup sweep removes a config left by a crash");
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("complete: per-call config and containing state stay private, then config is unlinked", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-private-config-"));
+  const reportPath = join(dataDir, "observed.json");
+  try {
+    const bin = writeFakeOpencode(
+      dataDir,
+      `
+const fs = require("node:fs");
+const path = require("node:path");
+const configPath = process.env.OPENCODE_CONFIG;
+fs.writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({
+  configPath,
+  configMode: fs.statSync(configPath).mode & 0o777,
+  configDirMode: fs.statSync(path.dirname(configPath)).mode & 0o777,
+  homeMode: fs.statSync(process.env.HOME).mode & 0o777,
+  cwdMode: fs.statSync(process.cwd()).mode & 0o777
+}));
+const text = JSON.stringify({ reply: "ok", ops: [] });
+process.stdout.write(JSON.stringify({
+  type: "text",
+  sessionID: "ses_fake",
+  part: { id: "prt_fake", type: "text", text }
+}) + "\\n");
+`,
+    );
+    const backend = new OpencodeBackend({ bin, dataDir, log: new Logger("error") });
+    const result = await backend.complete({
+      system: "PRIVATE SYSTEM PROMPT",
+      prompt: "hello",
+      model: "fake/model",
+      timeoutSec: 5,
+    });
+    assert.equal(result.reply, "ok");
+
+    const observed = JSON.parse(readFileSync(reportPath, "utf8")) as {
+      configPath: string;
+      configMode: number;
+      configDirMode: number;
+      homeMode: number;
+      cwdMode: number;
+    };
+    assert.equal(observed.configMode, 0o600, "config carrying the system prompt is owner-only");
+    assert.equal(observed.configDirMode, 0o700);
+    assert.equal(observed.homeMode, 0o700);
+    assert.equal(observed.cwdMode, 0o700);
+    assert.equal(existsSync(observed.configPath), false, "successful calls unlink their per-call config");
+    assert.deepEqual(readdirSync(join(dataDir, "opencode-configs")), []);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("complete: a crashed CLI still unlinks its private per-call config", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oc-private-fail-"));
+  const reportPath = join(dataDir, "failed-config-path.txt");
+  try {
+    const bin = writeFakeOpencode(
+      dataDir,
+      `
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(reportPath)}, process.env.OPENCODE_CONFIG);
+process.stderr.write("simulated crash");
+process.exit(23);
+`,
+    );
+    const backend = new OpencodeBackend({ bin, dataDir, log: new Logger("error") });
+    await assert.rejects(
+      backend.complete({
+        system: "PRIVATE SYSTEM PROMPT",
+        prompt: "hello",
+        model: "fake/model",
+        timeoutSec: 5,
+      }),
+      /opencode exited with code 23: simulated crash/,
+    );
+    const configPath = readFileSync(reportPath, "utf8");
+    assert.equal(existsSync(configPath), false, "failed calls unlink the config observed by the child");
+    assert.deepEqual(readdirSync(join(dataDir, "opencode-configs")), []);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("wipeHomeIso: wipes a planted plugin dir and leaves the pinned HOME empty", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "oc-wipe-ok-"));
   try {
@@ -192,7 +324,7 @@ test("wipeHomeIso: wipes a planted plugin dir and leaves the pinned HOME empty",
   }
 });
 
-test("wipeHomeIso: throws (fail CLOSED) when the pinned HOME can't be emptied â€” never spawns into a surviving plugin", async () => {
+test("wipeHomeIso: a failed wipe fails CLOSED and still unlinks the already-created per-call config", async () => {
   if (process.getuid?.() === 0) return; // root bypasses the perm barrier this test relies on
   const dataDir = mkdtempSync(join(tmpdir(), "oc-wipe-fail-"));
   const homeIso = resolve(dataDir, "opencode-home");
@@ -204,9 +336,19 @@ test("wipeHomeIso: throws (fail CLOSED) when the pinned HOME can't be emptied â€
     // for `chflags uchg` / `chmod 000`). The prior code swallowed this and spawned anyway.
     chmodSync(homeIso, 0o000);
     await assert.rejects(
-      (backend as unknown as { wipeHomeIso(): Promise<void> }).wipeHomeIso(),
+      backend.complete({
+        system: "PRIVATE SYSTEM PROMPT",
+        prompt: "must not spawn",
+        model: "fake/model",
+        timeoutSec: 5,
+      }),
       /could not be (wiped|verified)/,
       "a non-empty pinned HOME must fail closed, not spawn",
+    );
+    assert.deepEqual(
+      readdirSync(join(dataDir, "opencode-configs")),
+      [],
+      "wipe failure still cleans the system-prompt config",
     );
   } finally {
     try {

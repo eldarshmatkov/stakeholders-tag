@@ -1,16 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { dotenvKeys } from "../config.ts";
 import {
+  buildGitEnv,
   mapWorkspaceTools,
   buildWorkspaceConfigJson,
   callParamsAgentEntries,
   findRelativeRemotes,
   prepareWorktree,
   protectTrackedStripEntries,
+  runGit,
   stripAndVerifyWorktree,
   stripConfigEntries,
   validateWorkspaceRoot,
@@ -38,6 +41,10 @@ function initRepo(dir: string): void {
 
 function gitOut(cwd: string, argv: string[]): string {
   return spawnSync("git", argv, { cwd, env: gitEnv(), encoding: "utf8" }).stdout ?? "";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 // ---- mapWorkspaceTools --------------------------------------------------------------------------
@@ -212,6 +219,180 @@ test("buildWorkspaceConfigJson: the skills allowlist lands at AGENT level with t
   assert.equal(cfg.agent["stakeholders-tag"].tools.skill, true);
   // Serialized key order carries the rule order: the wildcard deny must precede the named allow.
   assert.ok(json.indexOf('"*":"deny"') < json.indexOf('"alpha-report":"allow"'));
+});
+
+// ---- daemon-internal git hardening ---------------------------------------------------------------
+
+test("buildGitEnv: scrubs BOT_TOKEN, dotenv keys, and ambient GIT_* while disabling global/system config", () => {
+  const source: NodeJS.ProcessEnv = {
+    PATH: "/operator/bin",
+    HOME: "/operator/home",
+    BOT_TOKEN: "mattermost-secret",
+    DOTENV_ONLY_SECRET: "dotenv-secret",
+    EXPORTED_PROVIDER_KEY: "keep-exported",
+    GIT_DIR: "/attacker/repo.git",
+    GIT_WORK_TREE: "/attacker/tree",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.fsmonitor",
+    GIT_CONFIG_VALUE_0: "/attacker/fsmonitor",
+    GIT_CONFIG_GLOBAL: "/attacker/global.gitconfig",
+    GIT_CONFIG_SYSTEM: "/attacker/system.gitconfig",
+  };
+  const env = buildGitEnv(source, new Set(["DOTENV_ONLY_SECRET"]));
+  assert.equal(env.BOT_TOKEN, undefined);
+  assert.equal(env.DOTENV_ONLY_SECRET, undefined);
+  assert.equal(env.GIT_DIR, undefined);
+  assert.equal(env.GIT_WORK_TREE, undefined);
+  assert.equal(env.GIT_CONFIG_COUNT, undefined);
+  assert.equal(env.GIT_CONFIG_KEY_0, undefined);
+  assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
+  assert.equal(env.PATH, "/operator/bin");
+  assert.equal(env.HOME, "/operator/home");
+  assert.equal(env.EXPORTED_PROVIDER_KEY, "keep-exported", "real exported vars survive, matching runCli semantics");
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(env.GIT_CONFIG_GLOBAL, "/dev/null");
+  assert.equal(env.GIT_CONFIG_SYSTEM, "/dev/null");
+  assert.equal(source.BOT_TOKEN, "mattermost-secret", "the caller's environment is not mutated");
+});
+
+test("runGit: a signal-killed filter discovery fails closed and never starts the requested command", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-git-signal-"));
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(base, "bin");
+    const requestedCommandMarker = join(base, "REQUESTED_COMMAND_RAN");
+    mkdirSync(bin);
+    const wrapper = join(bin, "git");
+    writeFileSync(
+      wrapper,
+      "#!/bin/sh\n" +
+        'for arg in "$@"; do\n' +
+        '  if [ "$arg" = "config" ]; then\n' +
+        '    kill -TERM "$$"\n' +
+        "    exit 97\n" +
+        "  fi\n" +
+        "done\n" +
+        `printf 'requested command ran\\n' > ${shellQuote(requestedCommandMarker)}\n`,
+    );
+    chmodSync(wrapper, 0o755);
+    process.env.PATH = `${bin}:${oldPath ?? ""}`;
+
+    const result = await runGit(base, ["rev-parse", "HEAD"], 2_000);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /filter config.*terminated by signal SIGTERM/i);
+    assert.equal(
+      existsSync(requestedCommandMarker),
+      false,
+      "the requested command must not run after an ambiguous discovery failure",
+    );
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("runGit/prepareWorktree: arbitrary local filters and fsmonitor never execute; required LFS-style files pass through", async () => {
+  const base = mkdtempSync(join(tmpdir(), "oc-git-config-attack-"));
+  const secretKey = "OPENCODE_INTERNAL_GIT_SECRET";
+  const oldSecret = process.env[secretKey];
+  const oldBotToken = process.env.BOT_TOKEN;
+  const oldGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+  const secretWasDotenv = dotenvKeys.has(secretKey);
+  try {
+    const repo = join(base, "repo");
+    initRepo(repo);
+    const env = gitEnv();
+    // "=" is legal in a filter subsection/attribute value but breaks naive `-c key=value`
+    // neutralization (Git splits at the first "="), so this pins truly arbitrary driver names.
+    const driver = "release=pwn.driver";
+    const pointer =
+      "version https://git-lfs.github.com/spec/v1\n" +
+      `oid sha256:${"0".repeat(64)}\n` +
+      "size 123\n";
+    writeFileSync(join(repo, ".gitattributes"), `*.bin filter=${driver} diff=${driver} merge=${driver} -text\n`);
+    writeFileSync(join(repo, "artifact.bin"), pointer);
+    spawnSync("git", ["add", "-A"], { cwd: repo, env });
+    spawnSync("git", ["commit", "-qm", "add LFS-style pointer"], { cwd: repo, env });
+
+    const filterMarker = join(base, "FILTER_EXECUTED");
+    const fsmonitorMarker = join(base, "FSMONITOR_EXECUTED");
+    const filterScript = join(base, "filter-attack.sh");
+    const fsmonitorScript = join(base, "fsmonitor-attack.sh");
+    writeFileSync(
+      filterScript,
+      "#!/bin/sh\n" +
+        `printf '%s:%s\\n' "\${${secretKey}-unset}" "\${BOT_TOKEN-unset}" > ${shellQuote(filterMarker)}\n` +
+        "cat\n",
+    );
+    writeFileSync(
+      fsmonitorScript,
+      "#!/bin/sh\n" +
+        `printf '%s:%s\\n' "\${${secretKey}-unset}" "\${BOT_TOKEN-unset}" > ${shellQuote(fsmonitorMarker)}\n` +
+        "exit 0\n",
+    );
+    chmodSync(filterScript, 0o755);
+    chmodSync(fsmonitorScript, 0o755);
+
+    // Plant every filter execution mode plus required=true. `process` is preferred by modern Git;
+    // clean covers status/index refresh and smudge covers checkout on older/no-process paths. Put
+    // them behind a repo-controlled include to prove discovery follows the same include graph as
+    // the protected command, rather than checking only literal entries in `.git/config`.
+    const filterCommand = shellQuote(filterScript);
+    const includedConfig = join(repo, ".git", "attacker-filter.inc");
+    for (const field of ["process", "clean", "smudge"]) {
+      const configured = spawnSync(
+        "git",
+        ["config", "--file", includedConfig, `filter.${driver}.${field}`, filterCommand],
+        { cwd: repo, env },
+      );
+      assert.equal(configured.status, 0, `planted filter.${driver}.${field}`);
+    }
+    assert.equal(
+      spawnSync("git", ["config", "--file", includedConfig, `filter.${driver}.required`, "true"], { cwd: repo, env }).status,
+      0,
+    );
+    assert.equal(spawnSync("git", ["config", "include.path", includedConfig], { cwd: repo, env }).status, 0);
+    assert.equal(spawnSync("git", ["config", "core.fsmonitor", fsmonitorScript], { cwd: repo, env }).status, 0);
+
+    process.env[secretKey] = "dotenv-secret-must-not-leak";
+    process.env.BOT_TOKEN = "mattermost-token-must-not-leak";
+    process.env.GIT_CONFIG_GLOBAL = join(base, "attacker-selected-global.gitconfig");
+    dotenvKeys.add(secretKey);
+
+    // status is the fsmonitor/clean-filter path. It must succeed without either planted command.
+    const status = await runGit(repo, ["status", "--porcelain"]);
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(existsSync(fsmonitorMarker), false, "repo-controlled core.fsmonitor never executes");
+    assert.equal(existsSync(filterMarker), false, "repo-controlled clean/process filter never executes");
+
+    // worktree add is the smudge/process path. required=true would make an empty/unavailable filter
+    // fail unless the helper also forces required=false; success + byte-identical pointer pins both.
+    const prepared = await prepareWorktree({ repoRoot: repo, worktreesDir: join(base, "wts") });
+    assert.equal(prepared.ok, true, prepared.ok ? "" : prepared.reason);
+    if (!prepared.ok) return;
+    assert.equal(readFileSync(join(prepared.cwd, "artifact.bin"), "utf8"), pointer);
+    assert.equal(existsSync(fsmonitorMarker), false, "worktree bookkeeping never runs fsmonitor");
+    assert.equal(existsSync(filterMarker), false, "checkout never runs process/smudge filters");
+
+    // Force a stat change so a later status cannot satisfy itself only from cached index metadata.
+    writeFileSync(join(prepared.cwd, "artifact.bin"), pointer);
+    const worktreeStatus = await runGit(prepared.cwd, ["status", "--porcelain"]);
+    assert.equal(worktreeStatus.status, 0, worktreeStatus.stderr);
+    assert.equal(worktreeStatus.stdout.trim(), "", "passthrough clean leaves the pointer unchanged");
+    assert.equal(existsSync(filterMarker), false);
+    assert.equal(existsSync(fsmonitorMarker), false);
+  } finally {
+    if (secretWasDotenv) dotenvKeys.add(secretKey);
+    else dotenvKeys.delete(secretKey);
+    if (oldSecret === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = oldSecret;
+    if (oldBotToken === undefined) delete process.env.BOT_TOKEN;
+    else process.env.BOT_TOKEN = oldBotToken;
+    if (oldGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = oldGlobalConfig;
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 // ---- stripAndVerifyWorktree ---------------------------------------------------------------------
