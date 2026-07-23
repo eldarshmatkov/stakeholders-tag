@@ -88,3 +88,42 @@ test("queue: entry survives while a newer task is still queued", async () => {
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(q.size, 0);
 });
+
+test("queue: run returns the task's own value (generic result, no closure smuggling needed)", async () => {
+  const q = new KeyedQueue();
+  const value = await q.run("k", async () => ({ answer: 42 }));
+  assert.deepEqual(value, { answer: 42 });
+});
+
+test("queue: acquire holds the key until release; queued work and holders stay FIFO", async () => {
+  const q = new KeyedQueue();
+  const events: string[] = [];
+
+  const release1 = await q.acquire("k");
+  events.push("held-1");
+  const laterTask = q.run("k", async () => {
+    events.push("task");
+  });
+  const laterHold = q.acquire("k").then((release2) => {
+    events.push("held-2");
+    return release2;
+  });
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, ["held-1"], "nothing runs while the lock is held");
+
+  release1();
+  release1(); // idempotent — a double release must not unlock the NEXT holder early
+  await laterTask;
+  const release2 = await laterHold;
+  assert.deepEqual(events, ["held-1", "task", "held-2"]);
+  release2();
+});
+
+test("queue: acquire on different keys does not serialize", async () => {
+  const q = new KeyedQueue();
+  const releaseA = await q.acquire("a");
+  const releaseB = await q.acquire("b"); // must resolve while "a" is still held
+  releaseA();
+  releaseB();
+});

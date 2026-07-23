@@ -27,6 +27,13 @@ export function isTaskStatus(value: string): value is TaskStatus {
 /** Statuses that count as "in flight" for relevance context and duplicate-title checks. */
 const ACTIVE_STATUSES = ["todo", "in_progress", "blocked"] as const;
 
+/** A status outside ACTIVE_STATUSES — the task is (or is becoming) closed. The ONE definition of
+ * "terminal", shared by ops.ts's owner-close guard, updateTask's disarm, and bot.ts's auto-close
+ * candidate filter, so the three can never drift. */
+export function isTerminalStatus(status: TaskStatus): boolean {
+  return status === "done" || status === "cancelled";
+}
+
 /** Injection-spam bounds enforced by ops.ts when enacting ask_stakeholders. */
 export const MAX_PENDING_PER_THREAD = 5;
 export const MAX_PENDING_PER_ROLE_IN_THREAD = 3;
@@ -548,7 +555,7 @@ export class ProjectStore {
     if (existing === undefined) return undefined;
     // Closing (done/cancelled) also disarms any pending close-confirmation — a closed task must never
     // stay armed (the wake-gate, sweep, and short-circuit all key off close_pending_at IS NOT NULL).
-    const closing = patch.status === "done" || patch.status === "cancelled";
+    const closing = patch.status !== undefined && isTerminalStatus(patch.status);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // COALESCE(?, col) writes ONLY the patched columns, reading the rest from the live row inside

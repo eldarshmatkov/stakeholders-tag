@@ -2,7 +2,7 @@
   "name": "stakeholders-tag",
   "version": "0.1.0",
   "private": true,
-  "description": "Self-hosted AI teammate for Mattermost — @claude in any channel, powered by your Claude Code subscription. Channel memory, cron routines, admin-gated coding workspaces. Zero dependencies.",
+  "description": "Self-hosted AI teammate for Mattermost — @claude in any channel, powered by a Claude Code or ChatGPT subscription. Channel memory, cron routines, admin-gated coding workspaces. Zero dependencies.",
   "license": "MIT",
   "author": "Eldar Shmatkov",
   "repository": {
@@ -17,6 +17,8 @@
     "mattermost",
     "claude",
     "claude-code",
+    "opencode",
+    "openai",
     "bot",
     "ai",
     "chatops"

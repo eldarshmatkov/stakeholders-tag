@@ -26,7 +26,9 @@ export interface RunCliOptions {
 
 export function runCli(bin: string, argv: string[], opts: RunCliOptions): Promise<{ stdout: string }> {
   // Never hand the Mattermost credential — or any secret we loaded from .env — to the
-  // model-running child. A Bash-granted workspace could otherwise `printenv` them into a channel.
+  // model-running child as an inherited variable. A Bash-granted workspace could otherwise
+  // `printenv` them into a channel. This is not a filesystem boundary: Bash still runs as the
+  // daemon's OS account and can read an accessible .env file or other same-user credentials.
   // .env keys that merely shadowed a pre-existing real env var are not in dotenvKeys, so operator-
   // exported vars the CLI genuinely needs (HOME, PATH, ...) are preserved.
   const env: NodeJS.ProcessEnv = { ...process.env };

@@ -1,15 +1,19 @@
-// Per-thread Claude CLI session registry: DATA_DIR/sessions.json, keyed by thread rootId.
+// Per-thread backend CLI session registry: DATA_DIR/sessions.json, keyed by thread rootId.
 //
 // The registry is the daemon's HALF of session continuity — the other half is the CLI's own
-// jsonl under ~/.claude/projects/<cwd-slug>/<sessionId>.jsonl, which the daemon never touches.
-// The Mattermost thread stays the source of truth: losing this file (or the CLI's jsonl — its
-// cleanupPeriodDays GC deletes old sessions) costs one full-transcript rebuild, never data.
+// storage (claude: jsonl under ~/.claude/projects/<cwd-slug>/<sessionId>.jsonl; opencode: its
+// SQLite store), which the daemon never touches. The Mattermost thread stays the source of
+// truth: losing this file (or the CLI's own copy — claude's cleanupPeriodDays GC deletes old
+// sessions) costs one full-transcript rebuild, never data. `sessionId` is an opaque string:
+// a daemon-minted UUID on claude, a CLI-minted `ses_…` id on opencode (reported back via
+// BackendResult.sessionId).
 //
 // Verified live against claude CLI 2.1.207 (see docs/DESIGN.md):
 //   - `--session-id <uuid>` creates a session under our chosen id; reusing an id errors
 //     ("Session ID ... is already in use"), so every create mints a fresh UUID.
 //   - `--resume <id>` finds sessions ONLY under the same cwd slug — that's why `cwd` is stored
-//     here and a cwd mismatch (workspace rebind) invalidates the record up front.
+//     here and a cwd mismatch (workspace rebind) invalidates the record up front. (opencode's
+//     `--session` is cwd-scoped too — a foreign-cwd resume HANGS; see backend/opencode.ts.)
 
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
@@ -73,7 +77,9 @@ export function isValidSessionRecord(value: unknown): value is SessionRecord {
   );
 }
 
-/** Fresh v4 UUID for `--session-id`; never reuse an old id (verified: reuse is a hard CLI error). */
+/** Fresh v4 UUID for claude's `--session-id`; never reuse an old id (verified: reuse is a hard
+ * CLI error). On opencode this minted id is unused — the CLI mints its own and bot.ts persists
+ * the id reported in BackendResult.sessionId instead. */
 export function newSessionId(): string {
   return randomUUID();
 }

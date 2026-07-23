@@ -26,17 +26,20 @@ import {
   formatTranscript,
   appendExternalChannelContext,
 } from "./prompt.ts";
-import { enactOps, opWarnings } from "./ops.ts";
+import { enactOps, opWarnings, resolveModel } from "./ops.ts";
 import type { OpContext, OpOutcome } from "./ops.ts";
+import { BUILTIN_PRESET_NAME, resolvePresetForUse } from "./presets.ts";
+import type { CallParams, PresetStore, ResolvedPreset } from "./presets.ts";
 import type { WorkspaceStore, WorkspaceCeiling, WorkspaceConfig } from "./workspace.ts";
 import { resolveWorkspace, ceilingFromConfig, listWorkspaceSkills, workspaceGrantsTool } from "./workspace.ts";
 import type { ProjectStore, Question, Task } from "./project.ts";
-import { defangGroupMentions } from "./project.ts";
+import { defangGroupMentions, isTerminalStatus } from "./project.ts";
 import type { SessionRecord, SessionStore, SessionWatermark } from "./sessions.ts";
 import { mergeWatermarks, newSessionId, postsAfterWatermark, watermarkOf } from "./sessions.ts";
 import { fetchAttachments, existingAttachmentsDir } from "./attachments.ts";
 import type { AttachmentsResult } from "./attachments.ts";
-import { readBranchTips, diffTips } from "./git.ts";
+import { readRepoTips, diffRepoTips, readGitCommonDir } from "./git.ts";
+import type { RepoTips } from "./git.ts";
 import { KeyedQueue } from "./queue.ts";
 
 const PLACEHOLDER = "🤔 _Thinking…_";
@@ -75,6 +78,37 @@ export function hasMention(message: string, username: string): boolean {
   return re.test(message);
 }
 
+/** One whitespace-delimited `@name` token (trailing sentence punctuation tolerated, like
+ * hasMention); loose enough to also match a bot username carrying dots. Lowercased name or
+ * undefined. The name capture is LAZY: "." is in both the name class (dotted bot usernames) and
+ * the punctuation tail, and a greedy capture would absorb a trailing period into the name —
+ * "@grok-hard." captured "grok-hard.", silently missing the registry (adversarial review). Lazy +
+ * the $ anchor keeps interior dots ("@john.doe" → "john.doe") while trailing ones strip. */
+function leadingAtToken(token: string | undefined): string | undefined {
+  if (token === undefined) return undefined;
+  const m = /^@([A-Za-z0-9][A-Za-z0-9._-]*?)[.,:;!?]*$/.exec(token);
+  return m === null ? undefined : m[1].toLowerCase();
+}
+
+/**
+ * Detect a `@<preset>` reference in a triggering message (pure, exported for tests). Position is
+ * the authorization: only the START of the message — optionally after ONE leading mention of the
+ * bot itself ("@bot @grok-hard …") — counts. A mid-sentence "as @grok-hard suggested…" must never
+ * hijack the turn's model: transcripts quote people, and a reference anywhere would let any
+ * quoted text flip models. Case-insensitive; candidates are the live registry ∪ the built-in
+ * @chat, minus the bot's own username (a leading @bot alone keeps meaning "address the bot").
+ * Returns the (registry-cased, already-normalized) name or undefined.
+ */
+export function findPresetReference(message: string, presetNames: string[], botUsername: string): string | undefined {
+  const bot = botUsername.toLowerCase();
+  const candidates = new Set([BUILTIN_PRESET_NAME, ...presetNames.map((n) => n.toLowerCase())]);
+  candidates.delete(bot);
+  const tokens = message.trim().split(/\s+/);
+  let name = leadingAtToken(tokens[0]);
+  if (name === bot) name = leadingAtToken(tokens[1]);
+  return name !== undefined && candidates.has(name) ? name : undefined;
+}
+
 export interface BotDeps {
   cfg: Config;
   mm: MattermostClient;
@@ -85,6 +119,7 @@ export interface BotDeps {
   workspace: WorkspaceStore;
   project: ProjectStore;
   sessions: SessionStore;
+  presets: PresetStore;
   backend: Backend;
   log: Logger;
 }
@@ -126,6 +161,7 @@ export class Bot {
   private workspace: WorkspaceStore;
   private project: ProjectStore;
   private sessions: SessionStore;
+  private presets: PresetStore;
   private backend: Backend;
   private log: Logger;
   private me: MmUser | null;
@@ -135,13 +171,17 @@ export class Bot {
   private inflight: Map<Promise<void>, string>;
   /** ms epoch of the newest posted event seen; reconnect catch-up baseline (F7). */
   private lastEventAt: number;
-  /** Workspace-wide turn serialization for commit detection. Per-thread serialization is not
-   * enough when several Mattermost threads share one checkout: without this lock, thread B's
-   * commit can land between thread A's pre/post snapshots and falsely arm A's task. */
-  private workspaceTurnTails: Map<string, Promise<void>>;
-  /** Injectable read-only git branch-tip reader (auto-close commit detection). Defaults to the real
-   * peek; overridable in tests so the propose path can be driven without a live repo. */
-  private gitBranchTips: (cwd: string, timeoutMs?: number) => Promise<Map<string, string> | undefined> = readBranchTips;
+  /** Workspace-wide turn serialization for commit detection, keyed by the repo TOPLEVEL (not the
+   * bound root path — two roots can point into one repo and share its ref store). Per-thread
+   * serialization is not enough when several Mattermost threads share one repo: without this
+   * lock, thread B's commit can land between thread A's pre/post snapshots and falsely arm A's
+   * task. */
+  private workspaceLocks: KeyedQueue;
+  /** Injectable read-only git activity reader (auto-close commit detection: branch tips + every
+   * worktree's HEAD, so a detached-HEAD commit in the opencode isolation worktree still counts).
+   * Defaults to the real peek; overridable in tests so the propose path can be driven without a
+   * live repo. */
+  private gitRepoTips: (cwd: string, timeoutMs?: number) => Promise<RepoTips | undefined> = readRepoTips;
 
   constructor(deps: BotDeps) {
     this.cfg = deps.cfg;
@@ -153,32 +193,14 @@ export class Bot {
     this.workspace = deps.workspace;
     this.project = deps.project;
     this.sessions = deps.sessions;
+    this.presets = deps.presets;
     this.backend = deps.backend;
     this.log = deps.log;
     this.me = null;
     this.queue = new KeyedQueue();
     this.inflight = new Map();
     this.lastEventAt = 0;
-    this.workspaceTurnTails = new Map();
-  }
-
-  /** Acquire the per-checkout turn lock. Returns an idempotent release callback; callers MUST
-   * release in a finally block. Different workspace roots still run concurrently. */
-  private async acquireWorkspaceTurn(cwd: string): Promise<() => void> {
-    const previous = this.workspaceTurnTails.get(cwd) ?? Promise.resolve();
-    let unlock = (): void => {};
-    const current = new Promise<void>((resolvePromise) => {
-      unlock = resolvePromise;
-    });
-    this.workspaceTurnTails.set(cwd, current);
-    await previous;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      unlock();
-      if (this.workspaceTurnTails.get(cwd) === current) this.workspaceTurnTails.delete(cwd);
-    };
+    this.workspaceLocks = new KeyedQueue();
   }
 
   /** Resolve the bot's own account; must run before events are handled. */
@@ -187,8 +209,12 @@ export class Bot {
     return this.me;
   }
 
-  private footer(modelUsed: string): string {
-    return `\n\n---\n_🤖 ${modelUsed} · ${this.backend.name}_`;
+  /** Transparency footer: always the model that ACTUALLY served, plus — on a preset turn — the
+   * preset name and any variant, so every parameter-affected reply is observable in-channel. */
+  private footer(modelUsed: string, presetName?: string, variant?: string): string {
+    const presetNote = presetName !== undefined ? ` · @${presetName}` : "";
+    const variantNote = variant !== undefined ? ` · variant:${variant}` : "";
+    return `\n\n---\n_🤖 ${modelUsed}${presetNote}${variantNote} · ${this.backend.name}_`;
   }
 
   /**
@@ -212,7 +238,12 @@ export class Bot {
       admin: this.admin,
       workspace: this.workspace,
       workspaceCeiling: this.ceiling(),
+      backendSupportsWorkspaces: this.backend.supportsWorkspaces,
+      validateWorkspaceGrant: this.backend.validateWorkspaceGrant?.bind(this.backend),
       project: this.project,
+      presets: this.presets,
+      backendSupportsCallParams: this.backend.supportsCallParams,
+      botUsername: this.me?.username ?? "",
     };
   }
 
@@ -546,6 +577,12 @@ export class Bot {
     prefix?: string;
     /** Opt into per-thread CLI session resume (respond() only; intros/routines stay stateless). */
     useSession?: boolean;
+    /** Validated call params for a `@preset` turn (see presets.ts) — this turn only. */
+    callParams?: CallParams;
+    /** Backend agent-name override for a `@preset` turn (opencode runs the call as this agent). */
+    agentName?: string;
+    /** The resolved preset's name, for the transparency footer. */
+    presetName?: string;
     /**
      * `workspace` is deliver()'s OWN per-turn snapshot (ceiling + stored + resolved), handed down
      * so the build and the backend call can never disagree: re-resolving inside build() (which
@@ -573,8 +610,15 @@ export class Bot {
       const timeoutSec = resolvedWorkspace !== undefined ? this.cfg.workspaceTimeoutSec : this.cfg.botTimeoutSec;
 
       // Sessions are cwd-scoped (verified live) — the effective cwd is part of the record's
-      // identity, so a workspace (re)bind invalidates the thread's session up front.
-      const callCwd = resolvedWorkspace?.cwd ?? this.backend.defaultCwd;
+      // identity, so a workspace (re)bind invalidates the thread's session up front. For a
+      // workspace turn the session actually lives under the backend's run cwd, which may differ
+      // from the bound root (opencode uses an isolation worktree derived from DATA_DIR): use
+      // workspaceSessionCwd so a DATA_DIR move — which changes that path but not the bound root —
+      // invalidates the record instead of hanging on a foreign-cwd resume.
+      const callCwd =
+        resolvedWorkspace !== undefined
+          ? (this.backend.workspaceSessionCwd?.(resolvedWorkspace) ?? resolvedWorkspace.cwd)
+          : this.backend.defaultCwd;
       const sessionsOn =
         args.useSession === true &&
         this.cfg.sessionsEnabled &&
@@ -588,16 +632,29 @@ export class Bot {
         record = undefined;
       }
 
-      // Auto-close: serialize the WHOLE workspace turn for a shared cwd, then snapshot branch tips
-      // before any backend call. Per-thread serialization alone permits two threads on the same repo
-      // to overlap, making one thread's commit look like the other's. A failed peek is `undefined`,
-      // distinct from a valid empty repository, and therefore disables the proposal for this turn.
-      const proposeClosure = resolvedWorkspace !== undefined && callCwd !== undefined && args.teamId !== "" && args.rootId !== "";
+      // Auto-close: serialize the WHOLE workspace turn for a shared repo, then snapshot its
+      // activity tips before any backend call. Per-thread serialization alone permits two threads
+      // on the same repo to overlap, making one thread's commit look like the other's. A failed
+      // peek is `undefined`, distinct from a valid empty repository, and therefore disables the
+      // proposal for this turn.
+      const proposeClosure = resolvedWorkspace !== undefined && args.teamId !== "" && args.rootId !== "";
       // Every tool-enabled turn takes the lock, including routines/intros that cannot themselves
       // propose closure: they can still run Git and must not move a branch inside another turn's
-      // observation window.
-      if (resolvedWorkspace !== undefined) releaseWorkspaceTurn = await this.acquireWorkspaceTurn(resolvedWorkspace.cwd);
-      const preTips = proposeClosure ? await this.gitBranchTips(callCwd) : undefined;
+      // observation window. The lock KEY is the repo's COMMON git dir (realpath of `--git-common-dir`),
+      // not the bound path: two workspace roots can share ONE repository's ref store — either the
+      // same repo under two names, or two LINKED WORKTREES of one repo (distinct toplevels, same
+      // common dir). Keying by the shared ref store makes those serialize; a bound-path or toplevel
+      // key would let their pre/post windows interleave and cross-arm each other's tasks. A non-repo
+      // root has no common dir; fall back to the bound path (the tips peek fails there anyway →
+      // proposals stay off, fail closed). Snapshots run in the bound root — `for-each-ref` /
+      // `worktree list` are repo-global from any worktree, so they see the opencode isolation
+      // worktree's commits too.
+      const snapshotCwd = resolvedWorkspace?.cwd;
+      if (resolvedWorkspace !== undefined) {
+        const lockKey = (await readGitCommonDir(resolvedWorkspace.cwd)) ?? resolvedWorkspace.cwd;
+        releaseWorkspaceTurn = await this.workspaceLocks.acquire(lockKey);
+      }
+      const preTips = proposeClosure && snapshotCwd !== undefined ? await this.gitRepoTips(snapshotCwd) : undefined;
 
       let built = await args.build(record !== undefined ? "delta" : "full", record, workspaceSnapshot);
       let session: SessionSpec | undefined = sessionsOn
@@ -614,6 +671,8 @@ export class Bot {
           workspace: resolvedWorkspace,
           session,
           attachmentsDir: built.attachmentsDir,
+          callParams: args.callParams,
+          agentName: args.agentName,
         });
       let result: BackendResult;
       try {
@@ -634,7 +693,9 @@ export class Bot {
       // force-sent an old post (empty delta), and regressing the mark would re-send everything
       // after it on the next turn. Writing a fresh record here also CLEARS a consumed
       // pendingReplay (the delta this turn carried the replayed posts).
-      const sessionId = session?.resumeId ?? session?.createId;
+      // Prefer the id the backend itself reported (opencode mints its own — result.sessionId is
+      // the id that ACTUALLY served); claude never sets it, so the daemon-minted spec id stands.
+      const sessionId = result.sessionId ?? session?.resumeId ?? session?.createId;
       if (sessionsOn && sessionId !== undefined && callCwd !== undefined && built.watermark !== undefined) {
         const watermark =
           session?.resumeId !== undefined && record !== undefined
@@ -690,6 +751,7 @@ export class Bot {
           externalTranscript,
           enactedNotes,
         );
+        // The follow-up is the same turn's REAL answer, so a preset's params/agent apply to it too.
         const followUp = await this.backend.complete({
           system: followUpBase.system,
           prompt: followUpPrompt,
@@ -697,6 +759,8 @@ export class Bot {
           timeoutSec,
           workspace: resolvedWorkspace,
           attachmentsDir: followUpBase.attachmentsDir,
+          callParams: args.callParams,
+          agentName: args.agentName,
         });
         const followUpOps = followUp.ops.filter(
           (o) => o.op !== "read_channel" && !alreadyEnacted.has(JSON.stringify(o)),
@@ -707,12 +771,13 @@ export class Bot {
         finalOutcomes = [...outcomes, ...followUpOutcomes];
       }
 
-      // Still inside the per-workspace lock: no other bot turn on this cwd can move a branch between
+      // Still inside the per-repo lock: no other bot turn on this repo can move a branch between
       // the pre/post snapshots. Both snapshots must succeed; `undefined` is a failed peek, not an
       // empty repo. External human/git activity can still produce a proposal, which remains harmless
       // because the owner must explicitly confirm closure.
-      const postTips = proposeClosure && preTips !== undefined ? await this.gitBranchTips(callCwd) : undefined;
-      const commitsDetected = preTips !== undefined && postTips !== undefined && diffTips(preTips, postTips);
+      const postTips =
+        proposeClosure && preTips !== undefined && snapshotCwd !== undefined ? await this.gitRepoTips(snapshotCwd) : undefined;
+      const commitsDetected = preTips !== undefined && postTips !== undefined && diffRepoTips(preTips, postTips);
 
       const warnings = opWarnings(finalOutcomes);
       // Read AFTER enactment so a just-asked question appears and a just-answered one is gone.
@@ -721,7 +786,7 @@ export class Bot {
         finalResult.reply.trim() +
         (warnings.length > 0 ? "\n\n" + warnings.join("\n") : "") +
         this.waitingBlock(args.teamId, args.rootId) +
-        this.footer(finalResult.modelUsed);
+        this.footer(finalResult.modelUsed, args.presetName, args.callParams?.variant);
       const delivered = await args.sink(message);
       // A read_channel turn's REAL answer came from the stateless follow-up, so the session's own
       // assistant turn is only the pre-fetch "checking…" reply. Queue the delivered post for
@@ -794,16 +859,23 @@ export class Bot {
    * owner-guard, and it re-checks the same owner identity, so the invariant holds.
    */
   private async handleCloseConfirmation(post: MmPost, rootId: string, channel: MmChannel): Promise<boolean> {
-    const teamId = channel.team_id;
-    if (teamId === "") return false;
+    if (channel.team_id === "") return false;
     const armed = this.project.closePendingTaskForThread(rootId);
     if (armed === undefined || post.user_id !== armed.createdBy) return false;
     const text = (post.message ?? "").trim().toLowerCase();
     const title = defangGroupMentions(armed.title);
+    // Store writes key on the TASK's own teamId (its primary key), never the channel's CURRENT
+    // team: a channel moved between teams after arming would otherwise miss the row and swallow
+    // the owner's confirmation without a trace (explicit-errors rule).
     if (text === CLOSE_CONFIRM_TOKEN) {
-      const updated = this.project.updateTask(teamId, armed.id, { status: "done" });
+      const updated = this.project.updateTask(armed.teamId, armed.id, { status: "done" });
       if (updated === undefined) {
+        // Near-unreachable (the armed row was read just above) — but a swallowed confirmation
+        // would leave the owner believing the task closed, so say it failed.
         this.log.warn(`task ${armed.id}: owner confirmed close but the task was gone`);
+        await this.mm
+          .createPost({ channel_id: channel.id, root_id: rootId, message: `⚠️ Couldn't close **${title}** — the task no longer exists. _[${armed.id}]_` })
+          .catch((err) => this.log.error(`task ${armed.id}: failed to post close failure`, err));
         return true; // nothing to close; still don't run a backend turn for a bare token
       }
       await this.mm
@@ -813,7 +885,7 @@ export class Bot {
       return true;
     }
     if (text === CLOSE_DISMISS_TOKEN) {
-      this.project.clearClosePending(teamId, armed.id);
+      this.project.clearClosePending(armed.teamId, armed.id);
       await this.mm
         .createPost({ channel_id: channel.id, root_id: rootId, message: `👍 Keeping **${title}** open _[${armed.id}]_.` })
         .catch((err) => this.log.error(`task ${armed.id}: failed to post dismiss confirmation`, err));
@@ -835,6 +907,11 @@ export class Bot {
     teamId: string;
     outcomes: OpOutcome[];
   }): Promise<void> {
+    // ONE armed proposal per thread: closePendingTaskForThread resolves oldest-first, so a second
+    // armed task would let the owner's bare `confirm-close` silently close the WRONG task (or
+    // no-op entirely when the two owners differ). Per-thread turns are serialized (KeyedQueue),
+    // so this check-then-arm cannot race itself.
+    if (this.project.hasClosePendingForThread(args.rootId)) return;
     const candidate = this.selectClosureCandidate(args.teamId, args.rootId, args.outcomes);
     if (candidate === undefined) return; // 0 or >1 candidates → fail closed
     // Atomic: arms only an active, not-already-armed task, so a second commit-producing turn while a
@@ -842,8 +919,11 @@ export class Bot {
     if (!this.project.setClosePending(args.teamId, candidate.id)) return;
     const title = defangGroupMentions(candidate.title);
     const owner = candidate.createdByUsername || candidate.createdBy;
+    // "new commits landed", never "I pushed": the detection axis is the shared ref store
+    // (readRepoTips), which also fires on local-only and detached-HEAD commits — a push may not
+    // have happened, and the daemon must not assert repo state it hasn't verified.
     const message =
-      `✅ **${title}** looks done — I pushed a branch with new commits. ` +
+      `✅ **${title}** looks done — new commits landed in the workspace repo. ` +
       `@${owner} reply \`${CLOSE_CONFIRM_TOKEN}\` to close it, or \`${CLOSE_DISMISS_TOKEN}\` to keep it open. _[${candidate.id}]_`;
     try {
       await this.mm.createPost({ channel_id: args.channelId, root_id: args.rootId, message });
@@ -858,27 +938,47 @@ export class Bot {
 
   /**
    * Pick the single task a completed workspace turn should propose to close, or undefined (skip).
-   * Primary signal: a task the model created/updated THIS turn (structured `data.taskId` on the
-   * outcome) — race-safe when two threads share one repo, since only the thread whose model actually
-   * touched a task proposes. Fallback: exactly one open task whose ORIGIN thread is this thread
-   * (root_id) — documented as race-prone under a shared repo, hence secondary. Ambiguity (0 or >1)
-   * → undefined, fail closed.
+   * Primary signal: a task the model moved INTO `in_progress` this turn (the outcome's structured
+   * `statusSet`) — "I am working on this", the one update shape that ties the turn's commits to a
+   * task. A task_create or a detail/position-only task_update is NOT a signal: planning future
+   * work, or annotating a task, proves nothing finished (a "fix the typo and ADD a task to
+   * refactor" turn must not propose closing the brand-new refactor task). Candidates are also
+   * pinned to THIS thread (task.rootId === rootId): the proposal post, the owner's bare token
+   * (closePendingTaskForThread), the reminder, and the quiet-mode wake gate all key on the task's
+   * ORIGIN thread — arming a task rooted elsewhere would post a proposal whose confirmation the
+   * handler could never find, and later remind a thread that never saw it. Fallback: exactly one
+   * open task rooted in this thread that was NOT created this turn. Ambiguity (0 or >1) →
+   * undefined, fail closed.
    */
   private selectClosureCandidate(teamId: string, rootId: string, outcomes: OpOutcome[]): Task | undefined {
     const seen = new Set<string>();
-    const touched: Task[] = [];
+    const createdThisTurn = new Set<string>();
+    const started: Task[] = [];
+    // The model emitted an explicit "I'm working on THIS task" signal this turn (any in_progress
+    // task_update), even if it didn't qualify as a local candidate below. When true, the model has
+    // pointed at a specific task, so the "sole open task in this thread" fallback must NOT fire —
+    // arming a DIFFERENT task the model never touched (e.g. because the signalled task is rooted in
+    // another thread) would propose closing unrelated work. Fail closed instead.
+    let sawInProgressSignal = false;
     for (const o of outcomes) {
-      if ((o.op !== "task_update" && o.op !== "task_create") || !o.ok) continue;
-      if (o.data === null || typeof o.data !== "object") continue;
-      const id = (o.data as { taskId?: unknown }).taskId;
-      if (typeof id !== "string" || seen.has(id)) continue;
-      seen.add(id);
-      const t = this.project.getTask(teamId, id);
-      if (t !== undefined && t.status !== "done" && t.status !== "cancelled") touched.push(t);
+      if (!o.ok || o.data === null || typeof o.data !== "object") continue;
+      const data = o.data as { taskId?: unknown; statusSet?: unknown };
+      if (typeof data.taskId !== "string") continue;
+      if (o.op === "task_create") {
+        createdThisTurn.add(data.taskId);
+        continue;
+      }
+      if (o.op !== "task_update" || data.statusSet !== "in_progress" || seen.has(data.taskId)) continue;
+      seen.add(data.taskId);
+      sawInProgressSignal = true;
+      const t = this.project.getTask(teamId, data.taskId);
+      if (t !== undefined && !isTerminalStatus(t.status) && t.rootId === rootId) started.push(t);
     }
-    if (touched.length === 1) return touched[0];
-    if (touched.length > 1) return undefined; // model touched several — too ambiguous to auto-propose
-    const byRoot = this.project.openTasksByRoot(teamId, rootId);
+    if (started.length === 1) return started[0];
+    if (started.length > 1) return undefined; // model started several — too ambiguous to auto-propose
+    // The model named a task but none qualified as an in-thread candidate — don't guess a different one.
+    if (sawInProgressSignal) return undefined;
+    const byRoot = this.project.openTasksByRoot(teamId, rootId).filter((t) => !createdThisTurn.has(t.id));
     return byRoot.length === 1 ? byRoot[0] : undefined;
   }
 
@@ -906,8 +1006,42 @@ export class Bot {
       message: PLACEHOLDER,
     });
 
-    // Model: thread override -> channel default -> global default.
-    const model = threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
+    // Leading `@preset` reference (presets.ts): a deterministic daemon parse of the triggering
+    // post — never a model-emitted op — resolved against the live registry BEFORE model
+    // resolution. One message only: nothing is written to thread state, so the next turn reverts.
+    let preset: ResolvedPreset | undefined;
+    const presetRef = findPresetReference(post.message ?? "", this.presets.names(), me.username);
+    if (presetRef !== undefined) {
+      const resolution = resolvePresetForUse(presetRef, this.presets.get(presetRef), {
+        defaultModel: this.cfg.defaultModel,
+        resolveModel: (m) => resolveModel(m, this.cfg.allowedModels, this.cfg.modelAliases),
+        backendSupportsCallParams: this.backend.supportsCallParams,
+      });
+      if (!resolution.ok) {
+        // The user asked for a SPECIFIC configuration — declining beats silently answering with
+        // the default (a hidden substitution, F1). Zero backend calls on this path.
+        await this.mm
+          .patchPost(placeholder.id, `❌ @${presetRef}: ${resolution.reason}`)
+          .catch((err) => this.log.error("failed to patch preset decline", err));
+        // Session bookkeeping (adversarial review): the declined REQUEST enters the next delta
+        // (it's a user post past the watermark) but the daemon's ❌ patch would not (bot posts are
+        // excluded) — a resumed session would see an unanswered request and answer it on the
+        // default model, silently overriding the decline. Queue the patched placeholder for
+        // replay; no-ops when the thread has no session record. Best-effort like markReplay's
+        // other call site — the decline IS delivered at this point.
+        try {
+          this.sessions.markReplay(rootId, [placeholder.id]);
+        } catch (err) {
+          this.log.warn(`thread ${rootId}: failed to queue preset-decline replay — the session will lag the thread`, err);
+        }
+        return;
+      }
+      preset = resolution.preset;
+    }
+
+    // Model: preset one-off -> thread override -> channel default -> global default.
+    const model =
+      preset?.model ?? threadState.model ?? this.state.getChannel(channel.id).defaultModel ?? this.cfg.defaultModel;
 
     // ONE fresh-download budget for the whole turn: build() can run up to three times (initial,
     // resume-error rebuild, read_channel follow-up), and a per-call counter would multiply the
@@ -922,6 +1056,9 @@ export class Bot {
       model,
       errorLead: "I couldn't finish this",
       useSession: true,
+      callParams: preset?.params,
+      agentName: preset?.name,
+      presetName: preset?.name,
       sink: (message) => this.mm.patchPost(placeholder.id, message),
       build: async (mode, since, workspace) => {
         const useDelta = mode === "delta" && since !== undefined;
@@ -992,12 +1129,28 @@ export class Bot {
           modelAliases: this.cfg.modelAliases,
           globalInstructions: admin.globalInstructions,
           channelInstructions: admin.channelInstructions[channel.id],
+          presets: {
+            bound: this.presets.list(),
+            defaultModel: this.cfg.defaultModel,
+            backendSupportsCallParams: this.backend.supportsCallParams,
+          },
           ...this.workspacePromptContext(workspace),
           ...this.projectPromptContext(channel.team_id, rootId),
         });
         const prompt = useDelta
-          ? buildSessionDeltaPrompt({ deltaTranscript: transcript, botUsername: me.username, hasAttachments })
-          : buildUserPrompt({ transcript, botUsername: me.username, recentChannelContext, hasAttachments });
+          ? buildSessionDeltaPrompt({
+              deltaTranscript: transcript,
+              botUsername: me.username,
+              hasAttachments,
+              attachmentsHint: this.backend.attachmentsHint,
+            })
+          : buildUserPrompt({
+              transcript,
+              botUsername: me.username,
+              recentChannelContext,
+              hasAttachments,
+              attachmentsHint: this.backend.attachmentsHint,
+            });
         return {
           system,
           prompt,
@@ -1009,12 +1162,16 @@ export class Bot {
   }
 
   /**
-   * True when this turn's calls may carry the attachments Read grant: feature on, backend
-   * capable, and — for a workspace-bound channel — Read already inside the operator-granted tool
-   * set. Without that last check the attachments feature would add a tool the workspace ceiling
-   * never approved (and the bound repo's own project settings, loaded via `--setting-sources
-   * project`, could widen its scope beyond the attachments dir). Fail closed: such channels keep
-   * filename-only labels. buildClaudeArgv enforces the same rule as defense-in-depth.
+   * True when this turn may carry attachments. The workspace restriction applies only to a
+   * backend that delivers them via a scoped Read GRANT (claude — Backend.attachmentsViaReadGrant):
+   * there, a workspace-bound channel must already have Read inside the operator-granted tool set,
+   * or the attachments feature would add a tool the workspace ceiling never approved (and the
+   * bound repo's own project settings, loaded via `--setting-sources project`, could widen its
+   * scope beyond the attachments dir). Fail closed: such channels keep filename-only labels;
+   * buildClaudeArgv enforces the same rule as defense-in-depth. A backend that PUSHES files into
+   * the message instead (opencode `-f`) grants no tool, so its workspace channels keep
+   * attachments regardless of the tool set — gating them on Read there silently dropped every
+   * upload in e.g. a [Write,Bash] channel.
    *
    * Judged against deliver()'s OWN resolved-workspace snapshot (passed into build), never a fresh
    * disk read: re-resolving here raced concurrent workspace_set/clear writes, letting the
@@ -1022,7 +1179,8 @@ export class Bot {
    */
   private attachmentsAllowed(workspace: WorkspaceInvocation | undefined): boolean {
     if (!this.cfg.attachmentsEnabled || !this.backend.supportsAttachments) return false;
-    return workspace === undefined || workspaceGrantsTool(workspace, "Read");
+    if (workspace === undefined) return true;
+    return this.backend.attachmentsViaReadGrant === false || workspaceGrantsTool(workspace, "Read");
   }
 
   /**

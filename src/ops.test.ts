@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveModel, enactOps } from "./ops.ts";
+import { resolveModel, enactOps, opWarnings } from "./ops.ts";
 import type { OpContext } from "./ops.ts";
 import { buildAliases } from "./config.ts";
 import { StateStore } from "./state.ts";
@@ -13,6 +13,7 @@ import { AdminStore } from "./admin.ts";
 import { WorkspaceStore } from "./workspace.ts";
 import type { WorkspaceCeiling } from "./workspace.ts";
 import { ProjectStore } from "./project.ts";
+import { PresetStore } from "./presets.ts";
 import type { OpsMattermostClient, MmUser, MmChannel } from "./mattermost.ts";
 import type { Op } from "./prompt.ts";
 
@@ -81,6 +82,9 @@ function makeCtx(
     rootId: string;
     mm: OpsMattermostClient;
     workspaceCeiling: WorkspaceCeiling;
+    backendSupportsWorkspaces: boolean;
+    backendSupportsCallParams: boolean;
+    botUsername: string;
   }> = {},
 ): { ctx: OpContext; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "ctm-ops-"));
@@ -98,7 +102,11 @@ function makeCtx(
     admin: new AdminStore(dir),
     workspace: new WorkspaceStore(dir),
     workspaceCeiling: overrides.workspaceCeiling ?? EMPTY_CEILING,
+    backendSupportsWorkspaces: overrides.backendSupportsWorkspaces ?? true,
     project: new ProjectStore(dir),
+    presets: new PresetStore(dir),
+    backendSupportsCallParams: overrides.backendSupportsCallParams ?? true,
+    botUsername: overrides.botUsername ?? "stakeholders-tag",
   };
   return { ctx, dir };
 }
@@ -236,6 +244,110 @@ const FULL_CEILING: WorkspaceCeiling = {
   mcpCatalog: { github: { type: "stdio", command: "gh-mcp" } },
   allowedSkills: [],
 };
+
+test("workspace_set: rejected up front on a backend that can't run workspaces, nothing persisted", async () => {
+  // Guard for any backend whose supportsWorkspaces is false: binding would wedge the channel (every
+  // later turn declines at the backend, including the workspace_clear op that would undo it). Both
+  // shipped backends now support workspaces (claude natively, opencode via worktree+PWD isolation),
+  // so this exercises the guard with a synthetic backendSupportsWorkspaces=false.
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+    backendSupportsWorkspaces: false,
+  });
+  try {
+    const outcomes = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(outcomes[0].ok, false);
+    assert.match(outcomes[0].detail, /does not support workspaces/);
+    assert.equal(ctx.workspace.get("chan1"), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace_set: a ceiling-valid grant the BACKEND can't run is rejected before persisting (no wedged channel)", async () => {
+  // Both shipped backends set supportsWorkspaces=true, but opencode declines some ceiling-valid
+  // grants at call time (scoped patterns, MCP, non-toplevel roots). Persisting one would make
+  // EVERY later turn throw at the backend — including the workspace_clear needed to undo it — so
+  // the op runs the backend's own preflight (Backend.validateWorkspaceGrant) before the write.
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+  });
+  try {
+    const requests: unknown[] = [];
+    ctx.validateWorkspaceGrant = async (request) => {
+      requests.push(request);
+      return { ok: false, reason: "scoped tool patterns are not supported on the opencode backend" };
+    };
+    const rejected = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(rejected[0].ok, false);
+    assert.match(rejected[0].detail, /cannot run this grant.*scoped tool patterns/);
+    assert.equal(ctx.workspace.get("chan1"), undefined, "nothing persisted");
+    // The preflight sees the RESOLVED grant (what the backend will actually run) — resolved cwd,
+    // catalog-filtered MCP, and ceiling-defaulted skills ([] under this empty-skills ceiling), not
+    // the raw op — so a set-time verdict can't drift from the call-time one.
+    assert.deepEqual(requests, [{ cwd: "/srv/repos/app-a", tools: ["Read"], mcpServerNames: [], skills: [] }]);
+
+    ctx.validateWorkspaceGrant = async () => ({ ok: true });
+    const accepted = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(accepted[0].ok, true);
+    assert.notEqual(ctx.workspace.get("chan1"), undefined, "a runnable grant persists");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace_set: a preflight WARNING on a runnable grant reaches the POSTED reply via opWarnings (bind not blocked)", async () => {
+  const { ctx, dir } = makeCtx({
+    requesterId: "admin1",
+    mm: fakeMm({ users: [ADMIN_USER] }),
+    workspaceCeiling: FULL_CEILING,
+  });
+  try {
+    ctx.validateWorkspaceGrant = async () => ({
+      ok: true,
+      warning: "this repo has relative-path remote URL(s) (origin → ../up.git) — pushes from the isolated worktree will fail",
+    });
+    const outcomes = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(outcomes[0].ok, true, "a warning never blocks the bind");
+    assert.match(outcomes[0].detail, /workspace bound to "app-a"/);
+    assert.equal(outcomes[0].warning !== undefined, true, "warning rides the outcome, not the log-only detail");
+    // Delivery is what matters: ok-op details never reach the channel, opWarnings lines do —
+    // this is the exact line bot.ts appends to the posted reply.
+    const lines = opWarnings(outcomes);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^⚠️ workspace_set: this repo has relative-path remote URL/);
+    assert.notEqual(ctx.workspace.get("chan1"), undefined, "grant persisted despite the warning");
+
+    // And the no-warning path stays silent: no ⚠️ line, no warning field.
+    ctx.workspace.clear("chan1");
+    ctx.validateWorkspaceGrant = async () => ({ ok: true });
+    const clean = await enactOps(
+      [{ op: "workspace_set", rootName: "app-a", tools: ["Read"], mcpServers: [] }],
+      ctx,
+    );
+    assert.equal(clean[0].ok, true);
+    assert.equal(clean[0].warning, undefined);
+    assert.deepEqual(opWarnings(clean), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("workspace_set: non-admin requester is rejected, nothing persisted", async () => {
   const { ctx, dir } = makeCtx({
@@ -1002,11 +1114,230 @@ test("task_update: closing (done/cancelled) is owner-only; progress/reopen are n
     );
     assert.equal(progress[0].ok, true);
 
-    // The owner closes it, and the success outcome carries the structured task id (for auto-close).
+    // The owner closes it; the success outcome carries the structured task id AND the status this
+    // turn set (bot.ts's auto-close step keys its primary signal on statusSet === "in_progress").
     const ownerDone = await enactOps([{ op: "task_update", id: t.id, status: "done" }], ctx);
     assert.equal(ownerDone[0].ok, true);
-    assert.deepEqual(ownerDone[0].data, { taskId: t.id });
+    assert.deepEqual(ownerDone[0].data, { taskId: t.id, statusSet: "done" });
     assert.equal(ctx.project.getTask("team1", t.id)?.status, "done");
+
+    // A detail-only update reports NO statusSet — a cosmetic edit must never read as a closure signal.
+    const reopened = await enactOps([{ op: "task_update", id: t.id, status: "todo" }], ctx);
+    assert.equal(reopened[0].ok, true);
+    const detailOnly = await enactOps([{ op: "task_update", id: t.id, detail: "notes" }], ctx);
+    assert.equal(detailOnly[0].ok, true);
+    assert.deepEqual(detailOnly[0].data, { taskId: t.id });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// preset_set / preset_remove (named model presets)
+// ---------------------------------------------------------------------------
+
+const PRESET_ALLOWED = [...ALLOWED, "xai/grok-4.5"];
+
+test("preset_set: admin binds a preset (resolved model + params + neutralized description)", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  ctx.allowedModels = PRESET_ALLOWED;
+  try {
+    const outcomes = await enactOps(
+      [
+        {
+          op: "preset_set",
+          name: "Grok-Hard",
+          model: "xai/grok-4.5",
+          params: { variant: "high" },
+          description: "hard   thinking\n@channel",
+        } as Op,
+      ],
+      ctx,
+    );
+    assert.equal(outcomes[0].ok, true);
+    assert.match(outcomes[0].detail, /preset "@grok-hard" bound; model: xai\/grok-4\.5; params: variant=high/);
+    const stored = ctx.presets.get("grok-hard");
+    assert.equal(stored?.model, "xai/grok-4.5");
+    assert.deepEqual(stored?.params, { variant: "high" });
+    // collapse + defang applied: no raw newline, @channel neutralized.
+    assert.ok(!stored?.description?.includes("\n"));
+    assert.ok(!stored?.description?.includes("@channel"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: non-admin, empty-requester (routine), and stale-cache admin all reject via getUserFresh", async () => {
+  // Cached copy says admin, FRESH copy says regular — the gate must read fresh and reject.
+  const staleAdmin: MmUser = { ...REGULAR_USER, roles: "system_user system_admin" };
+  const mm = fakeMm({ users: [staleAdmin], freshUsers: [REGULAR_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "user1", mm });
+  try {
+    const [demoted] = await enactOps([{ op: "preset_set", name: "g", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(demoted.ok, false);
+    assert.match(demoted.detail, /system admin/);
+
+    ctx.requesterId = "";
+    const [routine] = await enactOps([{ op: "preset_set", name: "g", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(routine.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: reserved names, bot's own name, bad names, and substance-less rows reject", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm, botUsername: "claude" });
+  try {
+    for (const name of ["chat", "build", "plan"]) {
+      const [o] = await enactOps([{ op: "preset_set", name, model: "claude-sonnet-5" } as Op], ctx);
+      assert.equal(o.ok, false);
+      assert.match(o.detail, /reserved/);
+    }
+    const [botName] = await enactOps([{ op: "preset_set", name: "Claude", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(botName.ok, false);
+    assert.match(botName.detail, /bot's own name/);
+    const [badName] = await enactOps([{ op: "preset_set", name: "has space", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(badName.ok, false);
+    const [empty] = await enactOps([{ op: "preset_set", name: "g" } as Op], ctx);
+    assert.equal(empty.ok, false);
+    assert.match(empty.detail, /model and\/or params/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: off-allowlist model, invalid params, and params on a non-param backend reject", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  try {
+    const [offList] = await enactOps([{ op: "preset_set", name: "g", model: "xai/grok-9000" } as Op], ctx);
+    assert.equal(offList.ok, false);
+    assert.match(offList.detail, /not on the allowlist/);
+
+    const [badParams] = await enactOps(
+      [{ op: "preset_set", name: "g", params: { variant: "ultra" } } as unknown as Op],
+      ctx,
+    );
+    assert.equal(badParams.ok, false);
+    assert.match(badParams.detail, /invalid params/);
+
+    ctx.backendSupportsCallParams = false;
+    const [noSupport] = await enactOps([{ op: "preset_set", name: "g", params: { variant: "high" } } as Op], ctx);
+    assert.equal(noSupport.ok, false);
+    assert.match(noSupport.detail, /does not support call params/);
+    // Model-only presets still bind on that backend.
+    const [modelOnly] = await enactOps([{ op: "preset_set", name: "g", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(modelOnly.ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: MAX_PRESETS cap blocks new binds but not updates; alias stored resolved", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  try {
+    for (let i = 0; i < 20; i++) ctx.presets.set(`p${i}`, { model: "claude-sonnet-5" });
+    const [over] = await enactOps([{ op: "preset_set", name: "one-more", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(over.ok, false);
+    assert.match(over.detail, /at most 20 presets/);
+    // Updating an existing row is exempt from the cap — and an alias stores the RESOLVED id.
+    const [update] = await enactOps([{ op: "preset_set", name: "p0", model: "opus" } as Op], ctx);
+    assert.equal(update.ok, true);
+    assert.equal(ctx.presets.get("p0")?.model, "claude-opus-4-8");
+    assert.match(update.detail, /updated/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: username collision is a non-blocking warning; update keeps an omitted description", async () => {
+  const grokUser: MmUser = { id: "u9", username: "grok-hard", roles: "system_user" };
+  const mm = fakeMm({ users: [ADMIN_USER, grokUser], freshUsers: [ADMIN_USER, grokUser] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  try {
+    const [bound] = await enactOps(
+      [{ op: "preset_set", name: "grok-hard", model: "claude-sonnet-5", description: "hard mode" } as Op],
+      ctx,
+    );
+    assert.equal(bound.ok, true);
+    assert.match(bound.warning ?? "", /also a Mattermost username/);
+    assert.equal(opWarnings([bound]).length, 1);
+
+    const [updated] = await enactOps([{ op: "preset_set", name: "grok-hard", model: "opus" } as Op], ctx);
+    assert.equal(updated.ok, true);
+    assert.equal(ctx.presets.get("grok-hard")?.description, "hard mode");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_remove: admin-gated; removes a bound preset; explicit not-found", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER, REGULAR_USER], freshUsers: [ADMIN_USER, REGULAR_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  try {
+    ctx.presets.set("grok-hard", { model: "claude-sonnet-5" });
+
+    ctx.requesterId = "user1";
+    const [denied] = await enactOps([{ op: "preset_remove", name: "grok-hard" } as Op], ctx);
+    assert.equal(denied.ok, false);
+    assert.equal(ctx.presets.get("grok-hard") !== undefined, true);
+
+    ctx.requesterId = "admin1";
+    const [removed] = await enactOps([{ op: "preset_remove", name: "Grok-Hard" } as Op], ctx);
+    assert.equal(removed.ok, true);
+    assert.equal(ctx.presets.get("grok-hard"), undefined);
+
+    const [missing] = await enactOps([{ op: "preset_remove", name: "grok-hard" } as Op], ctx);
+    assert.equal(missing.ok, false);
+    assert.match(missing.detail, /no preset named/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set update MERGES: omitted model/params keep stored values; description-only update works; empty new preset still rejects", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  ctx.allowedModels = [...ALLOWED, "xai/grok-4.5"];
+  try {
+    await enactOps(
+      [{ op: "preset_set", name: "grok-hard", model: "xai/grok-4.5", params: { variant: "high" } } as Op],
+      ctx,
+    );
+    // Model-only update must NOT drop the stored params (the review's replace-semantics bug).
+    const [modelOnly] = await enactOps([{ op: "preset_set", name: "grok-hard", model: "claude-sonnet-5" } as Op], ctx);
+    assert.equal(modelOnly.ok, true);
+    assert.deepEqual(ctx.presets.get("grok-hard"), { model: "claude-sonnet-5", params: { variant: "high" } });
+    // Params-only update keeps the model.
+    const [paramsOnly] = await enactOps([{ op: "preset_set", name: "grok-hard", params: { variant: "low" } } as Op], ctx);
+    assert.equal(paramsOnly.ok, true);
+    assert.deepEqual(ctx.presets.get("grok-hard"), { model: "claude-sonnet-5", params: { variant: "low" } });
+    // Description-only update passes the substance rule via the merged row.
+    const [descOnly] = await enactOps([{ op: "preset_set", name: "grok-hard", description: "hard mode" } as Op], ctx);
+    assert.equal(descOnly.ok, true);
+    assert.equal(ctx.presets.get("grok-hard")?.description, "hard mode");
+    assert.equal(ctx.presets.get("grok-hard")?.model, "claude-sonnet-5");
+    // A NEW preset with only a description still rejects (nothing to merge from).
+    const [emptyNew] = await enactOps([{ op: "preset_set", name: "fresh", description: "nothing else" } as Op], ctx);
+    assert.equal(emptyNew.ok, false);
+    assert.match(emptyNew.detail, /model and\/or params/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preset_set: group-mention names (channel/all/here) are reserved and never bind", async () => {
+  const mm = fakeMm({ users: [ADMIN_USER], freshUsers: [ADMIN_USER] });
+  const { ctx, dir } = makeCtx({ requesterId: "admin1", mm });
+  try {
+    for (const name of ["channel", "all", "here", "Channel"]) {
+      const [o] = await enactOps([{ op: "preset_set", name, model: "claude-sonnet-5" } as Op], ctx);
+      assert.equal(o.ok, false, `expected "${name}" rejected`);
+      assert.match(o.detail, /reserved/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

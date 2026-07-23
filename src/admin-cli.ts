@@ -25,6 +25,18 @@ import {
   TASK_STATUSES,
   MAX_ROLE_DESCRIPTION_CHARS,
 } from "./project.ts";
+import {
+  PresetStore,
+  MAX_PRESETS,
+  MAX_PRESET_DESCRIPTION_CHARS,
+  RESERVED_PRESET_NAMES,
+  describeCallParams,
+  hasAnyParam,
+  normalizePresetName,
+  validateCallParams,
+} from "./presets.ts";
+import type { CallParams } from "./presets.ts";
+import { resolveModel } from "./ops.ts";
 import { errMessage } from "./log.ts";
 
 const USAGE = `Usage: node src/admin-cli.ts <command> [args]   (or: yarn admin <command> [args])
@@ -56,7 +68,15 @@ Commands:
   list-roles <team>                                  list a team's stakeholder role assignments (with descriptions)
   list-tasks <team>                                  list a team's project tasks + pending stakeholder questions
   set-task-status <team> <taskId> <status>           operator override: set a task's status (${TASK_STATUSES.join("/")}) —
-                                                     the ONLY close path that bypasses chat's owner-confirmation (e.g. the owner left)`;
+                                                     the ONLY close path that bypasses chat's owner-confirmation (e.g. the owner left)
+  set-preset <name> <model|-> [params|-] [description...]
+                                                     bind/update a named model preset, invoked in chat by STARTING a message
+                                                     with @<name> (one message only). params is a comma list of k=v
+                                                     (variant/reasoningEffort=none|minimal|low|medium|high|xhigh|max,
+                                                     textVerbosity=low|medium|high, temperature/top_p=0..1). "-" (or omitted
+                                                     params) = keep the existing preset's field on an update, none on a new one
+  remove-preset <name>                               remove a named model preset
+  list-presets                                       list bound model presets (plus the built-in @chat)`;
 
 function fail(message: string): never {
   console.error(`❌ ${message}`);
@@ -117,6 +137,33 @@ function csvList(value: string | undefined): string[] {
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s !== "");
+}
+
+/**
+ * The set-preset `k=v,k=v` params arg -> validated CallParams ("-"/absent/empty = none).
+ * temperature/top_p parse as numbers; every value then goes through the SAME validateCallParams
+ * the chat op uses, so the CLI can never store a row preset_set would reject.
+ */
+export function parseParamsArg(value: string | undefined): CallParams | undefined {
+  const raw = (value ?? "").trim();
+  if (raw === "" || raw === "-") return undefined;
+  const obj: Record<string, unknown> = {};
+  for (const pair of raw.split(",")) {
+    const trimmed = pair.trim();
+    if (trimmed === "") continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) fail(`params must be comma-separated k=v pairs, got "${trimmed}"`);
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    // Reject an empty value BEFORE the numeric coercion: Number("") is 0, so a typo'd
+    // "temperature=" would otherwise silently bind temperature 0 (adversarial review) — enum keys
+    // fail loudly downstream anyway; this makes every key equally loud.
+    if (val === "") fail(`params must be k=v pairs with a non-empty value, got "${trimmed}"`);
+    obj[key] = key === "temperature" || key === "top_p" ? Number(val) : val;
+  }
+  const validated = validateCallParams(obj);
+  if (!validated.ok) fail(`invalid params: ${validated.reason}`);
+  return hasAnyParam(validated.params) ? validated.params : undefined;
 }
 
 /** The operator ceiling — the shared ceilingFromConfig (workspace.ts), so the CLI validates workspace
@@ -444,6 +491,100 @@ async function main(): Promise<void> {
       const cfg = loadCfg({ requireBotToken: false });
       new WorkspaceStore(cfg.dataDir).clear(channelId);
       console.log(`channel ${channelId} workspace cleared`);
+      return;
+    }
+    case "set-preset": {
+      // Same validator chain as the chat preset_set op (ops.ts) minus the admin gate — the CLI IS
+      // the operator tier. The bot-own-name rejection is verified LIVE when a BOT_TOKEN is
+      // configured and degrades to a printed warning offline (the chat op always has the live
+      // check; a bot-named preset is a dead binding findPresetReference would never fire).
+      const nameRaw = nonEmpty(args[0], "preset name");
+      const name = normalizePresetName(nameRaw);
+      if (name === null) {
+        fail(`"${nameRaw}" is not a valid preset name (1-32 chars: lowercase letters/digits/_/-, starting with a letter or digit)`);
+      }
+      if (RESERVED_PRESET_NAMES.includes(name)) {
+        fail(`"${name}" is a reserved preset name (${RESERVED_PRESET_NAMES.join(", ")})`);
+      }
+      const cfg = loadCfg({ requireBotToken: false });
+      if (cfg.botToken !== "") {
+        let botUsername: string | undefined;
+        try {
+          botUsername = (await new MattermostClient(cfg.mattermostUrl, cfg.botToken).getMe()).username;
+        } catch {
+          console.error(`⚠️ could not verify "@${name}" against the bot's own username (Mattermost unreachable) — make sure the bot is not @${name}`);
+        }
+        if (botUsername !== undefined && name === botUsername.toLowerCase()) {
+          fail(`"@${name}" is the bot's own name — choose a different preset name`);
+        }
+      }
+      const modelRaw = nonEmpty(args[1], "model");
+      let model: string | undefined;
+      if (modelRaw !== "-") {
+        const resolved = resolveModel(modelRaw, cfg.allowedModels, cfg.modelAliases);
+        if (resolved === null) fail(`model "${modelRaw}" is not on the allowlist (${cfg.allowedModels.join(", ")})`);
+        model = resolved;
+      }
+      const params = parseParamsArg(args[2]);
+      // Mirror of ops.ts's backendSupportsCallParams gate, keyed off the configured backend
+      // (ClaudeBackend.supportsCallParams is false; OpencodeBackend's is true).
+      if (params !== undefined && cfg.backend === "claude") {
+        fail("the claude backend does not support call params — bind a model-only preset instead");
+      }
+      // Everything after the params arg is the description (no shell quoting needed) — the same
+      // collapse/cap/defang the chat op applies, since it renders into every system prompt.
+      const collapsedDesc = collapseStakeholderText(args.slice(3).join(" "));
+      if (collapsedDesc.length > MAX_PRESET_DESCRIPTION_CHARS) {
+        fail(`preset description must be at most ${MAX_PRESET_DESCRIPTION_CHARS} characters`);
+      }
+      const description = defangGroupMentions(collapsedDesc);
+      const store = new PresetStore(cfg.dataDir);
+      const existing = store.get(name);
+      if (existing === undefined && store.count() >= MAX_PRESETS) {
+        fail(`at most ${MAX_PRESETS} presets can be bound — remove one first`);
+      }
+      // UPDATE = MERGE, exactly like the chat op: "-" / omitted keeps the stored field; the
+      // substance rule runs on the merged row so a description-only update of an existing preset
+      // works while an empty NEW preset still fails.
+      const row = {
+        ...(model !== undefined ? { model } : existing?.model !== undefined ? { model: existing.model } : {}),
+        ...(params !== undefined ? { params } : existing?.params !== undefined ? { params: existing.params } : {}),
+        ...(description !== "" ? { description } : existing?.description !== undefined ? { description: existing.description } : {}),
+      };
+      if (row.model === undefined && !hasAnyParam(row.params)) {
+        fail("a preset needs a model and/or params — neither was given");
+      }
+      store.set(name, row);
+      const modelNote = row.model !== undefined ? `; model: ${row.model}` : "";
+      const paramsNote = hasAnyParam(row.params) ? `; params: ${describeCallParams(row.params)}` : "";
+      console.log(`preset "@${name}" ${existing !== undefined ? "updated" : "bound"}${modelNote}${paramsNote}`);
+      return;
+    }
+    case "remove-preset": {
+      const nameRaw = nonEmpty(args[0], "preset name");
+      const name = normalizePresetName(nameRaw);
+      if (name === null) fail(`"${nameRaw}" is not a valid preset name`);
+      const cfg = loadCfg({ requireBotToken: false });
+      if (!new PresetStore(cfg.dataDir).remove(name)) fail(`no preset named "@${name}"`);
+      console.log(`removed preset "@${name}"`);
+      return;
+    }
+    case "list-presets": {
+      const cfg = loadCfg({ requireBotToken: false });
+      const all = new PresetStore(cfg.dataDir).list();
+      console.log(`@chat (built-in) — the default model (${cfg.defaultModel}), no extra params`);
+      const names = Object.keys(all).sort();
+      for (const name of names) {
+        const p = all[name];
+        const parts: string[] = [];
+        if (p.model !== undefined) parts.push(`model ${p.model}`);
+        const paramsDesc = describeCallParams(p.params);
+        if (paramsDesc !== "") parts.push(paramsDesc);
+        // Descriptions are op-writable (semi-trusted chat content) — sanitize before the TTY.
+        const desc = p.description !== undefined && p.description !== "" ? ` — ${sanitizeForTerminal(p.description)}` : "";
+        console.log(`@${name} — ${parts.join("; ")}${desc}`);
+      }
+      if (names.length === 0) console.log("(no presets bound)");
       return;
     }
     case "set-role":

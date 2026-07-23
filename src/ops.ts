@@ -18,19 +18,30 @@ import { isSystemAdmin } from "./mattermost.ts";
 import type { AdminStore } from "./admin.ts";
 import { resolveChannelAllowed } from "./admin.ts";
 import type { WorkspaceStore, WorkspaceCeiling } from "./workspace.ts";
-import { validateWorkspaceRequest } from "./workspace.ts";
+import { validateWorkspaceRequest, resolveWorkspace } from "./workspace.ts";
 import type { ProjectStore } from "./project.ts";
 import {
   normalizeRole,
   collapseStakeholderText,
   defangGroupMentions,
   isTaskStatus,
+  isTerminalStatus,
   TASK_STATUSES,
   MAX_PENDING_PER_THREAD,
   MAX_PENDING_PER_ROLE_IN_THREAD,
   MAX_ACTIVE_TASKS,
   MAX_ROLE_DESCRIPTION_CHARS,
 } from "./project.ts";
+import type { CallParams, PresetStore, StoredPreset } from "./presets.ts";
+import {
+  MAX_PRESETS,
+  MAX_PRESET_DESCRIPTION_CHARS,
+  RESERVED_PRESET_NAMES,
+  describeCallParams,
+  hasAnyParam,
+  normalizePresetName,
+  validateCallParams,
+} from "./presets.ts";
 
 /** Resolve a model name or alias to an allowed model id, or null if not allowed. */
 export function resolveModel(
@@ -68,7 +79,30 @@ export interface OpContext {
   admin: AdminStore;
   workspace: WorkspaceStore;
   workspaceCeiling: WorkspaceCeiling;
+  /** Whether the active backend can run workspace calls at all. When false, workspace_set is
+   * rejected so a channel is never bound to a backend that declines every turn. */
+  backendSupportsWorkspaces: boolean;
+  /** Backend-specific grant preflight (Backend.validateWorkspaceGrant, bound by bot.ts); undefined
+   * when the backend runs every ceiling-valid grant (claude). Rejecting an unrunnable grant HERE —
+   * before it is persisted — closes the SET-TIME wedge: once bound, an undeclinable grant throws on
+   * every turn including the workspace_clear needed to undo it. (Post-bind drift — a later ceiling
+   * change or deleted repo — can still wedge; that residual is CLI-recoverable, see
+   * Backend.validateWorkspaceGrant.) */
+  validateWorkspaceGrant?: (request: {
+    cwd: string;
+    tools: string[];
+    mcpServerNames: string[];
+    skills?: string[];
+  }) => Promise<{ ok: true; warning?: string } | { ok: false; reason: string }>;
   project: ProjectStore;
+  /** Named model presets (presets.ts) — preset_set/preset_remove write here, admin-gated. */
+  presets: PresetStore;
+  /** Whether the active backend honors CallParams; false rejects a params-carrying preset_set
+   * up front so the store never holds params no call could use. */
+  backendSupportsCallParams: boolean;
+  /** The bot's own username — a preset may not shadow it (a leading @bot mention must keep
+   * meaning "address the bot", never "invoke a preset"). */
+  botUsername: string;
 }
 
 /**
@@ -93,6 +127,10 @@ export interface OpOutcome {
   detail: string;
   /** Structured payload beyond the display string — currently only read_channel's resolved target. */
   data?: unknown;
+  /** A non-blocking caution on a SUCCESSFUL op (e.g. workspace_set's relative-remote footgun).
+   * Rendered by opWarnings into the posted reply — detail alone is log-only for ok outcomes,
+   * so a warning buried there would never reach the channel. */
+  warning?: string;
 }
 
 async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
@@ -137,6 +175,120 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       }
       ctx.state.setChannelDefaultModel(ctx.channelId, model);
       return { op: op.op, ok: true, detail: `channel default model set to ${model}` };
+    }
+    case "preset_set":
+    case "preset_remove": {
+      if (typeof op.name !== "string" || op.name.trim() === "") {
+        return { op: op.op, ok: false, detail: "preset name must be a non-empty string" };
+      }
+      const name = normalizePresetName(op.name);
+      if (name === null) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: `"${op.name}" is not a valid preset name (1-32 chars: lowercase letters/digits/_/-, starting with a letter or digit)`,
+        };
+      }
+      // Reserved names can never be bound, so there is nothing legitimate to remove either.
+      if (RESERVED_PRESET_NAMES.includes(name)) {
+        return { op: op.op, ok: false, detail: `"${name}" is a reserved preset name (${RESERVED_PRESET_NAMES.join(", ")})` };
+      }
+      // Same live admin gate as workspace_set/role_set: the REAL requester's fresh roles, never
+      // model JSON; requesterId "" (routines/intros) fails closed.
+      const requester = await ctx.mm.getUserFresh(ctx.requesterId).catch(() => null);
+      if (requester === null || !isSystemAdmin(requester)) {
+        return { op: op.op, ok: false, detail: "only a Mattermost system admin can manage model presets" };
+      }
+      if (op.op === "preset_remove") {
+        const removed = ctx.presets.remove(name);
+        return removed
+          ? { op: op.op, ok: true, detail: `removed preset "@${name}"` }
+          : { op: op.op, ok: false, detail: `no preset named "@${name}"` };
+      }
+      // A preset shadowing the bot's own username would make a leading @bot mention ambiguous
+      // (address the bot vs invoke a preset) — findPresetReference excludes it defensively, but
+      // reject the binding here so the registry never holds a dead name.
+      if (name === ctx.botUsername.toLowerCase()) {
+        return { op: op.op, ok: false, detail: `"@${name}" is the bot's own name — choose a different preset name` };
+      }
+      if (op.model !== undefined && typeof op.model !== "string") {
+        return { op: op.op, ok: false, detail: "model must be a string when present" };
+      }
+      if (op.description !== undefined && typeof op.description !== "string") {
+        return { op: op.op, ok: false, detail: "description must be a string when present" };
+      }
+      // Store the RESOLVED allowlist id, never the raw alias — the row is re-checked against the
+      // live allowlist on every use, and a stored alias would silently re-resolve differently.
+      let model: string | undefined;
+      if (op.model !== undefined) {
+        const resolved = resolveModel(op.model, ctx.allowedModels, ctx.modelAliases);
+        if (resolved === null) {
+          return {
+            op: op.op,
+            ok: false,
+            detail: `model "${op.model}" is not on the allowlist (${ctx.allowedModels.join(", ")})`,
+          };
+        }
+        model = resolved;
+      }
+      let params: CallParams | undefined;
+      if (op.params !== undefined) {
+        const validated = validateCallParams(op.params);
+        if (!validated.ok) {
+          return { op: op.op, ok: false, detail: `invalid params: ${validated.reason}` };
+        }
+        if (hasAnyParam(validated.params)) {
+          if (!ctx.backendSupportsCallParams) {
+            return {
+              op: op.op,
+              ok: false,
+              detail: "the active backend does not support call params — bind a model-only preset instead",
+            };
+          }
+          params = validated.params;
+        }
+      }
+      // Same neutralization as role descriptions: this text renders into every system prompt and
+      // the CLI listing — collapse whitespace, cap the length, defang @channel/@all/@here.
+      const collapsedDesc = collapseStakeholderText(op.description ?? "");
+      if (collapsedDesc.length > MAX_PRESET_DESCRIPTION_CHARS) {
+        return { op: op.op, ok: false, detail: `preset description must be at most ${MAX_PRESET_DESCRIPTION_CHARS} characters` };
+      }
+      const description = defangGroupMentions(collapsedDesc);
+      const existing = ctx.presets.get(name);
+      // Cap total presets (updates exempt): every row renders into every prompt, and the registry
+      // is durable chat-writable state — the same injection-bounding posture as MAX_ACTIVE_TASKS.
+      if (existing === undefined && ctx.presets.count() >= MAX_PRESETS) {
+        return { op: op.op, ok: false, detail: `at most ${MAX_PRESETS} presets can be bound — remove one first` };
+      }
+      // UPDATE = MERGE: every omitted field keeps the stored value (role_set posture). A partial
+      // update ("point @grok-hard at the new model") must never silently drop the params or model
+      // it didn't mention — the adversarial review caught the earlier replace semantics losing
+      // durable state. The substance rule runs on the MERGED row, so a description-only update of
+      // an existing preset is fine while an empty NEW preset still rejects.
+      const row: StoredPreset = {
+        ...(model !== undefined ? { model } : existing?.model !== undefined ? { model: existing.model } : {}),
+        ...(params !== undefined ? { params } : existing?.params !== undefined ? { params: existing.params } : {}),
+        ...(description !== "" ? { description } : existing?.description !== undefined ? { description: existing.description } : {}),
+      };
+      if (row.model === undefined && !hasAnyParam(row.params)) {
+        return { op: op.op, ok: false, detail: "a preset needs a model and/or params — neither was given" };
+      }
+      // Advisory only, never authorization: a preset named like a real user makes a leading
+      // "@name" invoke the preset instead of reading as a mention — the binding admin should
+      // know, but a transient lookup failure must not block the bind.
+      const collidingUser = await ctx.mm.getUserByUsername(name).catch(() => undefined);
+      ctx.presets.set(name, row);
+      const modelNote = row.model !== undefined ? `; model: ${row.model}` : "";
+      const paramsNote = hasAnyParam(row.params) ? `; params: ${describeCallParams(row.params)}` : "";
+      return {
+        op: op.op,
+        ok: true,
+        detail: `preset "@${name}" ${existing !== undefined ? "updated" : "bound"}${modelNote}${paramsNote} — start a message with @${name} to use it once`,
+        ...(collidingUser !== undefined
+          ? { warning: `"@${name}" is also a Mattermost username — a message STARTING with @${name} will invoke the preset, not address that user` }
+          : {}),
+      };
     }
     case "routine_create": {
       if (typeof op.name !== "string" || op.name.trim() === "") {
@@ -197,6 +349,16 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       if (typeof op.rootName !== "string" || op.rootName.trim() === "") {
         return { op: op.op, ok: false, detail: "rootName must be a non-empty string" };
       }
+      // Reject up front on a backend that can't run workspaces AT ALL: binding would make every
+      // later turn in this channel decline at the backend — including the workspace_clear op needed
+      // to undo it (the backend throws before ops enact), wedging the channel until CLI intervention.
+      if (!ctx.backendSupportsWorkspaces) {
+        return {
+          op: op.op,
+          ok: false,
+          detail: "the active backend does not support workspaces — switch BACKEND to claude to use coding workspaces",
+        };
+      }
       const requester = await ctx.mm.getUserFresh(ctx.requesterId).catch(() => null);
       if (requester === null || !isSystemAdmin(requester)) {
         return { op: op.op, ok: false, detail: "only a Mattermost system admin can configure a channel workspace" };
@@ -216,12 +378,39 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       if (!validated.ok) {
         return { op: op.op, ok: false, detail: validated.reason };
       }
+      // The ceiling said the OPERATOR allows this grant; the backend must also confirm it can RUN
+      // it (opencode declines scoped patterns / MCP / an unlisted-skills Skill grant / a
+      // non-toplevel root at call time — persisting such a grant would fail every later turn in
+      // this channel, including the workspace_clear needed to undo it). Feed the preflight the
+      // RESOLVED grant (ceiling-defaulted skills, catalog-filtered MCP) — exactly what the backend
+      // sees at call time — so a runnable shape (e.g. Skill with omitted skills under a non-"*"
+      // ceiling, which resolveWorkspace fills from the ceiling) isn't falsely rejected on a
+      // raw-vs-resolved mismatch.
+      let grantWarning: string | undefined;
+      if (ctx.validateWorkspaceGrant !== undefined) {
+        const resolved = resolveWorkspace({ rootName, tools, mcpServers, skills }, ctx.workspaceCeiling);
+        // resolveWorkspace re-validates against the same ceiling that just passed, so this is
+        // defined; the fallback keeps the raw shape rather than silently skipping the preflight.
+        const runnable = await ctx.validateWorkspaceGrant(
+          resolved !== undefined
+            ? { cwd: resolved.cwd, tools: resolved.tools, mcpServerNames: resolved.mcpServerNames, skills: resolved.skills }
+            : { cwd: validated.cwd, tools, mcpServerNames: mcpServers, skills },
+        );
+        if (!runnable.ok) {
+          return { op: op.op, ok: false, detail: `the active backend cannot run this grant: ${runnable.reason}` };
+        }
+        // A runnable grant may still carry an operational footgun (e.g. relative remote URLs on
+        // opencode). Carried as OpOutcome.warning — opWarnings renders it into the POSTED reply;
+        // appended to detail it would be log-only and the binding admin would never see it.
+        grantWarning = runnable.warning;
+      }
       ctx.workspace.set(ctx.channelId, { rootName, tools, mcpServers, skills });
       const skillsNote = skills !== undefined ? `; skills: ${skills.join(", ") || "none"}` : "";
       return {
         op: op.op,
         ok: true,
         detail: `workspace bound to "${rootName}" (tools: ${tools.join(", ") || "none"}; mcp: ${mcpServers.join(", ") || "none"}${skillsNote})`,
+        ...(grantWarning !== undefined ? { warning: grantWarning } : {}),
       };
     }
     case "workspace_clear": {
@@ -457,7 +646,8 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // token-confirmed close and the operator CLI are the only other paths. Mirrors questions_override's
       // captured-id guard (requesterId === "" also rejects routine/intro deliveries, which have no human).
       if (
-        (nextStatus === "done" || nextStatus === "cancelled") &&
+        nextStatus !== undefined &&
+        isTerminalStatus(nextStatus) &&
         (ctx.requesterId === "" || ctx.requesterId !== current.createdBy)
       ) {
         return {
@@ -469,17 +659,13 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
       // Position = rank among IN-FLIGHT tasks; a task that is (or is becoming) done/cancelled
       // has no rank to move to — decline explicitly rather than pretending to reorder history.
       const statusAfter = nextStatus ?? current.status;
-      if (op.position !== undefined && (statusAfter === "done" || statusAfter === "cancelled")) {
+      if (op.position !== undefined && isTerminalStatus(statusAfter)) {
         return { op: op.op, ok: false, detail: `cannot re-position a ${statusAfter} task — only open tasks have an order` };
       }
       // Reopening a done/cancelled task re-activates it, so it must clear the SAME anti-bloat gates
       // task_create enforces — otherwise task_update is a backdoor around MAX_ACTIVE_TASKS and the
       // unique-open-title rule (the injection defense project.ts documents on those caps).
-      const reactivating =
-        nextStatus !== undefined &&
-        (current.status === "done" || current.status === "cancelled") &&
-        nextStatus !== "done" &&
-        nextStatus !== "cancelled";
+      const reactivating = nextStatus !== undefined && isTerminalStatus(current.status) && !isTerminalStatus(nextStatus);
       if (reactivating) {
         if (ctx.project.countActiveTasks(ctx.teamId) >= MAX_ACTIVE_TASKS) {
           return {
@@ -502,11 +688,14 @@ async function enactOne(op: Op, ctx: OpContext): Promise<OpOutcome> {
         return { op: op.op, ok: false, detail: `no task with id "${id}" in this project` };
       }
       const positionNote = op.position !== undefined ? `, position ${updated.position}` : "";
+      // statusSet tells bot.ts's auto-close step WHICH status this turn set (when it set one):
+      // taskId alone can't distinguish "started working on it" (in_progress — the one shape that
+      // ties this turn's commits to the task) from a cosmetic detail/position edit.
       return {
         op: op.op,
         ok: true,
         detail: `task [${updated.id}] "${updated.title}" updated (status: ${updated.status}${positionNote})`,
-        data: { taskId: updated.id },
+        data: nextStatus !== undefined ? { taskId: updated.id, statusSet: nextStatus } : { taskId: updated.id },
       };
     }
     case "ask_stakeholders": {
@@ -725,7 +914,13 @@ export async function enactOps(ops: Op[], ctx: OpContext): Promise<OpOutcome[]> 
   return outcomes;
 }
 
-/** Format rejected outcomes as warning lines for the reply. */
+/** Format rejected outcomes — plus non-blocking warnings on SUCCESSFUL ops — as warning lines for
+ * the reply. Ok-outcome details are log-only, so a caution must ride the `warning` field to ever
+ * reach the channel. */
 export function opWarnings(outcomes: OpOutcome[]): string[] {
-  return outcomes.filter((o) => !o.ok).map((o) => `⚠️ ${o.op}: ${o.detail}`);
+  const rejected = outcomes.filter((o) => !o.ok).map((o) => `⚠️ ${o.op}: ${o.detail}`);
+  const cautions = outcomes
+    .filter((o) => o.ok && o.warning !== undefined)
+    .map((o) => `⚠️ ${o.op}: ${o.warning}`);
+  return [...rejected, ...cautions];
 }
