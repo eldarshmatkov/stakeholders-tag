@@ -2,8 +2,8 @@
 
 An independent reimplementation of the working model of Anthropic's **Claude Tag** (the `@Claude`
 teammate for Slack, announced 2026-06: https://www.anthropic.com/news/introducing-claude-tag),
-built for **Mattermost** and powered by the **Claude Code subscription** via headless `claude -p`
-calls — no API key billing.
+built for **Mattermost** and powered by headless CLI backends: `claude -p` on a Claude Code
+subscription (the default) or `opencode run` with OpenAI OAuth or another supported provider.
 
 ## Reference: what Claude Tag is
 
@@ -59,12 +59,12 @@ public docs:
 | Spend limits / billing | Uses the flat Claude Code subscription; `BOT_TIMEOUT_SEC` bounds runaway calls | ✅ adapted |
 | Dynamic display name "Claude [task…]" | Static bot name; task shown in the thinking placeholder | ⚠️ adapted |
 | Owner/Admin scoping (org → workspace → channel) + custom instructions that outrank channel memory | `admin.json` (`src/admin.ts`), edited only via `yarn admin` (`src/admin-cli.ts`): `channelPolicy` (open/allowlist) + `allowedChannels`/`allowedTeams` gate where the bot operates; `globalInstructions` (everywhere) and `channelInstructions[channelId]` (outranks memory) are injected into every system prompt. DMs always exempt. First-run-only env-var bootstrap (`CHANNEL_POLICY`/`ALLOWED_CHANNELS`/`ALLOWED_TEAMS`/`GLOBAL_INSTRUCTIONS`), CLI-only thereafter | ✅ parity |
-| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted tool/MCP subset, running real Claude Code (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"; both backends — claude via `skillOverrides`, opencode via an agent-level `permission.skill` rule map). Both backends run workspaces — the opencode backend via physical repo isolation (a stripped git worktree of the bound repo, `env.PWD` pinned to it), declining scoped-`Bash`/MCP grants (and `Skill` without an explicit skills allowlist) it can't express safely | ➕ extension beyond Claude Tag parity |
+| Agent proxy / sandboxed tool execution (beyond chat) | Chat-driven, admin-gated **workspaces** (`src/workspace.ts`): a channel can be bound to one operator-approved directory with a granted backend-supported tool/MCP/skill subset, running the selected coding backend (not the tool-less path) for that channel. Gated by a live Mattermost `system_admin` role check (never model-asserted) + a hard operator ceiling (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog, env/file-only, restart-required). Per-channel skill allowlists narrow which repo skills a channel may invoke (see "Per-channel skills"; both backends — claude via `skillOverrides`, opencode via an agent-level `permission.skill` rule map). Both backends run workspaces — the opencode backend via project-config/worktree isolation (a stripped git worktree of the bound repo, `env.PWD` pinned to it), declining scoped-`Bash`/MCP grants (and `Skill` without an explicit skills allowlist) it can't express safely. A `Bash` grant on either backend is arbitrary shell as the daemon OS account, not filesystem isolation | ➕ extension beyond Claude Tag parity |
 | — | Cross-channel reads: a `read_channel` op lets the bot pull recent context from another channel it already belongs to (never one it isn't a member of; DMs excluded) | ➕ extension beyond Claude Tag parity |
 | — | Stakeholder roles + decision questions (`src/project.ts`): admins assign team-scoped roles (product/design/backend/…) via admin-gated ops or CLI; when a request involves decisions owned by *other* roles, the bot asks the role-holders in-thread (@mentions resolved from ground truth), records durable pending questions, and proceeds only when they answer or the requester explicitly overrides | ➕ extension beyond Claude Tag parity |
 | — | Project relevance layer (`src/project.ts`, SQLite): project = Mattermost team; in-flight tasks (status, explicit ordering, dependencies) and the decision log (answered questions) are injected into every turn in the team's channels, so new requests are evaluated against work already in progress — across all of the team's channels, not per-channel | ➕ extension beyond Claude Tag parity |
 | Claude "works in a session" per thread | Per-thread **CLI session resume** (`src/sessions.ts`): the first turn creates a persistent `claude` session (`--session-id <uuid>`), later turns `--resume` it and send only the posts the session hasn't seen; the Mattermost thread stays the source of truth (lost/GC'd sessions rebuild transparently from the full transcript). On opencode the ids are CLI-minted (`ses_…`, returned via `BackendResult.sessionId`) and resumed with `--session`. `SESSIONS_ENABLED=false` restores the stateless-per-turn mode | ✅ parity (both backends) |
-| Files shared in the thread are read | Post **attachments** (`src/attachments.ts`): files on prompt-visible posts are downloaded to a per-thread dir and the model gets access to exactly those files — claude via a Read grant scoped to that dir, opencode by attaching them to the message (`-f`); text, images, and PDFs all work (verified live on claude); per-file size + per-turn count caps, every skipped file named explicitly in the transcript. `ATTACHMENTS_ENABLED=false` restores filename-only labels | ✅ parity (both backends) |
+| Files shared in the thread are read | Post **attachments** (`src/attachments.ts`): files on prompt-visible posts are downloaded to a per-thread dir and the model gets access to exactly those files — claude via a Read grant scoped to that dir, opencode by attaching them to the message (`-f`); text, images, and PDFs work (PDFs verified live on claude and on opencode with `openai/gpt-5.6-terra`); per-file size + per-turn count caps, every skipped file named explicitly in the transcript. `ATTACHMENTS_ENABLED=false` restores filename-only labels | ✅ parity (both backends) |
 
 ## Architecture
 
@@ -92,8 +92,9 @@ bot daemon (Node ≥22, TypeScript, ZERO runtime deps)
 
 ### The trust boundary (modeled on Claude Tag's proxy idea)
 
-The LLM is **never given tools, credentials, or shell access**. Each turn it receives the thread
-transcript + channel memory and must return JSON matching a schema:
+Outside an explicitly enabled workspace, the LLM is given **no general tools, credentials, or
+shell access**. Attachment turns are the narrow file-delivery exception described below. Each
+turn receives the thread transcript + channel memory and must return JSON matching a schema:
 
 ```json
 { "reply": "markdown…",
@@ -103,7 +104,9 @@ transcript + channel memory and must return JSON matching a schema:
 
 The daemon validates every op (model allowlist, cron syntax, name lookups) and enacts only valid
 ones — the same *model-emits-intent / trusted-boundary-enacts* split Claude Tag implements with its
-agent proxy. Prompt injection in a channel can at worst produce a bad reply or a rejected op.
+agent proxy. In a tool-less channel, prompt injection is bounded to a bad reply or accepted
+chat-level operations within their validation caps. A workspace deliberately widens this boundary
+to its granted tools; `Bash` grants arbitrary shell as the daemon's OS account.
 
 **`admin.json` is a categorically different, fully-trusted layer — deliberately NOT an op.** Where
 memory is a semi-trusted, chat-settable "curated note" (an LLM op, subject to the same prompt-
@@ -139,10 +142,13 @@ never added to (a confused-deputy leak this project's own adversarial security r
 DMs are excluded entirely, even by raw id, so a DM's content can never be pulled into an unrelated
 channel's context. Once a channel has an active
 workspace grant, tool-enabled runs apply to **any member's message there**, not just the admin's —
-admins gate the setup, not each individual turn. On the claude backend those calls run with
+admins gate the setup, not each individual turn. A granted `Bash` tool is not confined to the
+workspace root: it can execute arbitrary commands and read files or credentials accessible to the
+daemon's OS account. The workspace ceiling controls which capability can be granted; it is not
+filesystem isolation. On the claude backend those calls run with
 `--setting-sources project` + `--permission-mode dontAsk`, so the bot host's own personal Claude
 config never leaks in and anything outside the granted tools is denied without ever prompting or
-hanging. The opencode backend runs workspaces too, via physical repo isolation — a stripped git
+hanging. The opencode backend runs workspaces too, via project-config/worktree isolation — a stripped git
 worktree of the bound repo with `env.PWD` pinned to it — declining only the grants it can't express
 safely (`Skill`/scoped-`Bash`/MCP); see "Backends".
 
@@ -304,7 +310,8 @@ prompt-visible post carries files, the **daemon** (never the model) downloads th
 it already reads — into `DATA_DIR/attachments/<threadKey>/`, and the claude backend adds
 `--tools Read --allowedTools "Read(//<that dir>/**)" --permission-mode dontAsk
 --setting-sources project` so the model can open **only that thread's files** (text, images,
-PDFs — image reading verified live). `--setting-sources project` is on EVERY tool-granting call,
+PDFs — verified live on claude; opencode PDF delivery is verified separately with
+`openai/gpt-5.6-terra`). `--setting-sources project` is on EVERY tool-granting call,
 not only workspace ones: without it the daemon host's personal `~/.claude/settings.json` applies,
 and a host-level `permissions.allow: ["Read"]` would pre-approve every path under dontAsk (allow
 rules union — the scoped rule only adds, never restricts); the attachment-only cwd is the empty
@@ -358,7 +365,7 @@ paths instead.
 
 ### Backends
 
-1. **`claude`** (primary): `claude -p --output-format json --json-schema <schema> --tools ""
+1. **`claude`** (default): `claude -p --output-format json --json-schema <schema> --tools ""
    --model $CLAUDE_MODEL --system-prompt <…>` — runs on the Claude Code
    **subscription** (OAuth token / keychain), no API-key billing. Cheap models (Haiku) for E2E.
    Plus exactly one of: `--session-id <uuid>` (new thread session) / `--resume <uuid>` (later
@@ -384,7 +391,7 @@ paths instead.
    with top-level `permission` denies as defense-in-depth. Every tool-less call runs in an
    isolated cwd (`DATA_DIR/opencode-cwd`, a real git repo so opencode's project-config walk-up
    stops there). **Workspace (tool-using) channels run in a stripped, isolated git worktree of
-   the bound repo** — see "opencode workspaces via physical repo isolation" below. Only grants
+   the bound repo** — see "opencode workspaces via project-config/worktree isolation" below. Only grants
    opencode can't express safely (scoped `Bash`, MCP, `Skill` without an explicit skills
    allowlist, a root that isn't a git-repo toplevel) decline — at `workspace_set` time
    (`Backend.validateWorkspaceGrant`, so a fresh unrunnable grant is never persisted — closing the
@@ -398,7 +405,7 @@ paths instead.
    `{file:~/.ssh/id_rsa}` would exfiltrate a host file into a reply. Ordinary JSON braces in the
    schema examples are untouched.
 
-   **opencode workspaces via physical repo isolation** (`src/backend/opencode-workspace.ts`):
+   **opencode workspaces via project-config/worktree isolation** (`src/backend/opencode-workspace.ts`):
    opencode discovers and DEEP-MERGES a project `opencode.json` / `.opencode/` (and auto-loads
    `.opencode/plugin/*.ts`) by walking up from the run cwd to the nearest git root, and project
    config **outranks** the daemon's `OPENCODE_CONFIG` (verified live 1.17.18 — neither `--pure` nor
@@ -411,7 +418,12 @@ paths instead.
    spawn — so no committed-or-planted config re-enables tools and no plugin auto-executes. Tracked
    strip entries are first marked `skip-worktree`, so a repo that COMMITS `AGENTS.md`/`opencode.json`
    never shows the strip as a `deleted:` the model's own `git add -A && git commit` would stage
-   (merging that would silently remove real files). A CLEAN reused worktree is re-detached at the
+   (merging that would silently remove real files). The daemon's own Git bookkeeping treats the
+   repository's Git config as untrusted too: every helper removes `BOT_TOKEN`, `.env`-sourced keys,
+   and ambient `GIT_*`; ignores global/system config; disables hooks, fsmonitor, recursive
+   submodules, and auto-maintenance; then discovers and neutralizes every configured
+   clean/smudge/process filter at command scope. Filter discovery or override failure declines the
+   operation instead of spawning Git unsafely. A CLEAN reused worktree is re-detached at the
    repo's current HEAD whenever it is strictly behind OR a prior turn's own `git checkout` left it
    parked on a branch — the branch ref keeps those commits reachable, and without the re-detach
    every later turn on the repo silently answers from that branch instead of the repo tip (found
@@ -424,7 +436,10 @@ paths instead.
    (never a decline): a bound repo whose remote URL is a RELATIVE path (`../origin.git`) — git
    resolves those against the process cwd, so pushes succeed from the repo itself but fail from
    the isolation worktree (`findRelativeRemotes`; read-only channels are unaffected, hence warn
-   not block). The bound root must be the
+   not block). This isolation prevents project configuration from overriding the daemon's
+   per-call tool policy and provides a deterministic working tree; it is **not an OS filesystem
+   sandbox**. If `Bash` is granted, the model can leave the worktree and access anything the
+   daemon's OS account can access. The bound root must be the
    repo **toplevel** (a subdir root would check out — and expose — the entire repository; claude
    confines the same grant to the subdir, so subdir roots are claude-only). A second
    axis matters: opencode resolves TOOL file operations from the **`PWD` env var**, not `getcwd()`
@@ -457,7 +472,8 @@ paths instead.
    project `opencode.json` in cwd overrides the per-call config — the daemon-authored
    `tools: {"*": false}` agent config PLUS the isolated git-repo cwd are together what hold the
    tool-less trust boundary, verified live (no tool definitions offered, no tool events); a
-   Bash-granted workspace turn is arbitrary shell, so both sibling-injection surfaces are re-guarded
+   Bash-granted workspace turn is arbitrary shell as the daemon OS account — including the ability
+   to read accessible host files and credentials — so both sibling-injection surfaces are re-guarded
    FAIL-CLOSED every spawn — the `opencode-cwd` `.git` walk-up barrier is re-asserted/recreated
    (`ensureToolLessBarrier`; a bare `.git` FILE doesn't count, so validity is
    `rev-parse --is-inside-work-tree`) and the pinned `HOME`/`XDG_CONFIG_HOME` (`DATA_DIR/opencode-home`,
@@ -479,9 +495,11 @@ ops[], modelUsed, sessionId?}` — the footer shows `modelUsed`, so what's displ
 answered. The opencode backend requires `provider/model` ids; anything else (e.g. a bare Claude
 model id from a thread override) throws an explicit error instead of substituting the configured
 default. Children are spawned with `BOT_TOKEN` and every `.env`-sourced key scrubbed from the
-environment (`src/config.ts`'s `dotenvKeys` tracks exactly which keys `.env` supplied), so a
-Bash-granted workspace can't exfiltrate operator secrets held in `.env`; variables the operator
-exported in their own shell are preserved, since the CLI needs `HOME`/`PATH`.
+inherited environment (`src/config.ts`'s `dotenvKeys` tracks exactly which keys `.env` supplied);
+variables the operator exported in their own shell are preserved, since the CLI needs
+`HOME`/`PATH`. This prevents direct inherited-variable exposure only. It is not filesystem
+isolation: a Bash-granted workspace can read `.env` itself, backend auth stores, SSH keys, or any
+other credential file accessible to the daemon's OS account.
 
 ### Named model presets (`src/presets.ts`)
 
@@ -679,4 +697,5 @@ bot.
   next turn still answers via the rebuild), attachments (upload text/image → bot reads content;
   oversized file → explicit note). Additionally, the backend session+attachment path was verified
   live against `claude` 2.1.207 outside Mattermost (create with a Read grant → resume recalls the
-  file's content → missing-session resume classifies as `SessionResumeError`).
+  file's content → missing-session resume classifies as `SessionResumeError`), and PDF delivery was
+  verified through opencode `1.17.18` on `openai/gpt-5.6-terra`.

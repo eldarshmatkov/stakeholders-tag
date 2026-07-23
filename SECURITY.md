@@ -2,7 +2,7 @@
 
 ## Trust boundary
 
-Ordinary conversation calls run the LLM backend (`claude -p`, or the `opencode` fallback)
+Ordinary conversation calls run the selected LLM backend (`claude -p` or `opencode run`)
 **tool-less**: no shell, network, or filesystem tools, and no credentials in the prompt. Two
 explicit opt-ins widen that default: attachment turns may receive `Read` scoped to one thread's
 download directory, and an admin-bound workspace may receive only its operator-approved tools,
@@ -13,8 +13,12 @@ Prompt injection is bounded, not harmless. Outside a workspace it may produce a 
 accepted chat-level state changes such as capped memory, routines, tasks, and stakeholder
 questions; identity, membership, model, and size limits are enforced by the daemon. Inside a
 workspace it can exercise the tools that the operator deliberately granted to every participant
-in that channel. It cannot expand the workspace/operator ceiling, rewrite `admin.json`, or make an
-admin-gated change without a fresh Mattermost `system_admin` check.
+in that channel. A `Bash` grant is arbitrary shell execution as the daemon's operating-system
+account: it is not confined to the bound root and can read or modify files and credentials
+accessible to that account. The daemon will not accept an op that expands the configured grant,
+rewrites `admin.json`, or makes an admin-gated change without a fresh Mattermost `system_admin`
+check. Those op checks do not sandbox a granted shell, which may directly alter any writable
+configuration or data file the daemon account can reach.
 
 Admin controls are a separate, more-trusted layer by design: channel/team allowlisting and
 system-prompt instructions (`admin.json`) are **config/CLI-only** and are never LLM-settable —
@@ -24,7 +28,7 @@ section of [docs/DESIGN.md](docs/DESIGN.md) for the full write-up.
 
 ## Workspaces and skills
 
-A channel can be opted into **real Claude Code capabilities** (a workspace grant), gated by a live
+A channel can be opted into **real coding-backend capabilities** (a workspace grant), gated by a live
 Mattermost `system_admin` check and a hard, env-only operator ceiling
 (`WORKSPACE_ROOTS`/`WORKSPACE_ALLOWED_TOOLS`/`WORKSPACE_ALLOWED_SKILLS`/MCP catalog). Skills add two
 gates on top: the `Skill` tool must be granted for a channel to invoke any skill at all, and a
@@ -50,11 +54,17 @@ facts, verified live and worth knowing:
   the `"*": "deny"` key must come first (top-level placement silently does not enforce — verified
   live). `Skill` without an explicit per-channel allowlist declines on opencode.
 
-Backend subprocesses do not receive `BOT_TOKEN` or variables that the daemon loaded from `.env`.
+Backend subprocesses do not inherit `BOT_TOKEN` or variables that the daemon loaded from `.env`.
 Variables already exported in the daemon's parent environment remain available because the CLI
-needs values such as `HOME` and `PATH`; do not launch the daemon with unrelated provider, cloud, or
-deployment secrets exported. Keep those in `.env` where the subprocess scrub can remove them, or
-run the daemon under a dedicated service account with an intentionally minimal environment.
+needs values such as `HOME` and `PATH`. This scrub prevents direct exposure through the inherited
+environment only; it is **not filesystem isolation** and does not make an on-disk `.env` secret
+from a granted shell. A Bash-enabled turn can read `.env`, SSH keys, provider auth files, cloud
+credentials, and any other file readable by the daemon's OS account, then include that data in a
+command, model context, or reply.
+
+Run the daemon under a dedicated service account with an intentionally minimal environment,
+filesystem permissions, and credentials. Do not grant `Bash` in channels whose participants
+should not have that account's effective file and shell access.
 
 ## Reporting a vulnerability
 
